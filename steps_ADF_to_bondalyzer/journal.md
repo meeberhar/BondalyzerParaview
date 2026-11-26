@@ -245,3 +245,37 @@ server stays up (port 8921 test).  158 tests, ruff, mypy all pass.
 - If server-side rendering is ever required (e.g. PNG export), use
   `vtkExport`-style offscreen with Metal backend on Apple Silicon, or run on
   a machine where OpenGL2 offscreen works.
+
+---
+
+## 2026-11-26 — BoxViewer native window fallback (pvpython)
+
+### Why
+
+`trame_viewer.py` documents running under ParaView's bundled Python
+(`/Applications/ParaView-6.2.0-RC1.app/Contents/bin/pvpython`).  Checked that
+environment: pvpython is Python 3.12.7 x86_64 with VTK 9.7.0 (same VTK as
+the repo venv) and **no trame** — so `trame_viewer.py` there uses its
+`run_native_vtk_window` fallback, not the web app.  Key discovery: **on-screen
+OpenGL works fine** on this machine (macOS 26, Intel); only *offscreen*
+rendering crashes.  BoxViewer's scene builder renders cleanly under pvpython.
+
+### Change
+
+- New `boxviewer/native.py`: `create_native_scene()` (window + interactor +
+  orientation widget + `build_scene`, returns a `NativeScene` bundle that
+  keeps every VTK object referenced) and `run_native_window()` (prints the
+  status line, `Render()`, `interactor.Start()`).  `sys.argv` is normalised
+  at import for pvpython compatibility.
+- `BoxViewer.py`: `--native` flag forces the window; when trame is missing
+  the CLI falls back to the native window automatically (files required in
+  that mode) instead of exiting with an error.
+- `tests/conftest.py`: added `MINI_SETUP`/`mini_setup` fixture;
+  `tests/test_native.py`: 4 tests (scene contents, on-screen window,
+  missing-file and bad-file paths).  Suite: 162 passed.
+
+### Verified
+
+- `pvpython BoxViewer.py Arwen/Arwen_TS.run densftest.text` → prints the
+  fallback notice + status line, window opens and stays alive.
+- venv `--native` → same, with trame installed.

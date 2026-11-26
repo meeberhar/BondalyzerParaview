@@ -16,11 +16,26 @@ A browser opens with the scene. Both paths are optional — the toolbar's
 **Open .run** / **Open setup** buttons pick files at runtime, **Reload**
 re-reads both from disk (handy while editing `densftest.text`).
 
-Flags: `--server` (browser stays closed), `--port PORT`.
+Flags: `--server` (browser stays closed), `--port PORT`, `--native`
+(native desktop VTK window instead of the web app).
 
 Rendering uses `VtkLocalView`: the server streams scene geometry and the
 browser renders it with vtk.js (no server-side OpenGL, which segfaults with
 VTK 9.7 wheels on macOS 26 — see `../journal.md`).
+
+## Native window (no trame)
+
+Without trame installed — e.g. under ParaView's bundled Python — BoxViewer
+falls back to an interactive desktop VTK window (same pattern as
+`trame_viewer.py`):
+
+```bash
+/Applications/ParaView-6.2.0-RC1.app/Contents/bin/pvpython BoxViewer.py \
+    Arwen/Arwen_TS.run densftest.text
+```
+
+Both file arguments are required in native mode (no toolbar). `--native`
+forces the window even when trame is installed.
 
 ## What you see
 
@@ -41,5 +56,6 @@ VTK 9.7 wheels on macOS 26 — see `../journal.md`).
 | `bonds.py` | `BondOrders` parsing, geometric fallback, `resolve_bonds`. |
 | `scene.py` | Pure VTK scene builder (headless-testable, no trame).      |
 | `app.py`   | trame application: layout, toolbar, file dialogs, status.  |
+| `native.py`| Native desktop VTK window fallback (no trame / `--native`). |
 
 Geometry, setup-file parsing, and box maths are reused from `boxmaker/`.

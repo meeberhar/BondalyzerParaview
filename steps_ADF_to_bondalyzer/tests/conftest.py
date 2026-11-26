@@ -21,7 +21,7 @@ STEPS_DIR = Path(__file__).resolve().parent.parent
 if str(STEPS_DIR) not in sys.path:
     sys.path.insert(0, str(STEPS_DIR))
 
-__all__ = ["MINI_DECK", "arwen_deck", "mini_deck"]
+__all__ = ["MINI_DECK", "MINI_SETUP", "arwen_deck", "mini_deck", "mini_setup"]
 
 #: A four-atom AMS deck in the shape a real ``.run`` file has.
 #:
@@ -63,6 +63,23 @@ def mini_deck(tmp_path: Path) -> Path:
     """Write :data:`MINI_DECK` to a temporary file and return its path."""
     path = tmp_path / "mini.deck"
     path.write_text(MINI_DECK, encoding="utf-8")
+    return path
+
+
+#: A densfsetup parameter file selecting the bonded C pair of :data:`MINI_DECK`.
+MINI_SETUP = """atom list = C1, C2
+v1 = 1 0 0
+v2 = 0 1 0
+v3 = 0 0 1
+pad = 1.0
+"""
+
+
+@pytest.fixture
+def mini_setup(tmp_path: Path) -> Path:
+    """Write :data:`MINI_SETUP` to a temporary file and return its path."""
+    path = tmp_path / "mini.text"
+    path.write_text(MINI_SETUP, encoding="utf-8")
     return path
 
 

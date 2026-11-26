@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """BoxViewer command line entry point.
 
-Interactive trame view of the atoms of an ADF/AMS ``.run`` file (ball-and-stick,
+Interactive view of the atoms of an ADF/AMS ``.run`` file (ball-and-stick,
 CPK colors) with the BoxMaker box drawn around the subset selected in a
 ``densfsetup`` parameter file.  Subset atoms get cyan outlines.
 
+With trame installed, this starts a web app (vtk.js renders in the browser).
+Without trame (e.g. under ParaView's ``pvpython``), it falls back to a native
+desktop VTK window; ``--native`` forces that window even when trame exists.
+
 Usage::
 
-    python BoxViewer.py [path-to-.run] [path-to-densfsetup] [-p PORT] [--server]
+    python BoxViewer.py [path-to-.run] [path-to-densfsetup]
+                        [-p PORT] [--server] [--native]
 
-Both positional arguments are optional; the viewer can also open files from its
-toolbar.  ``--server`` starts the web server without opening a browser.
+Both positional arguments are optional in web mode (files can be opened from
+the toolbar) and required in native mode.  ``--server`` starts the web server
+without opening a browser.
 """
 
 from __future__ import annotations
@@ -59,13 +65,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="start the server without opening a browser",
     )
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help="force the native desktop VTK window (no trame/web server)",
+    )
     args = parser.parse_args(argv)
 
-    if not TRAME_AVAILABLE:
-        print(
-            "BoxViewer: trame is not installed. Run `uv sync` first.", file=sys.stderr
-        )
-        return 1
+    if args.native or not TRAME_AVAILABLE:
+        if not TRAME_AVAILABLE and not args.native:
+            print(
+                "[BoxViewer] trame not installed; falling back to the native "
+                "VTK window."
+            )
+        from boxviewer.native import run_native_window
+
+        return run_native_window(args.runfile, args.setupfile)
 
     run_viewer(
         run_path=args.runfile,
