@@ -1,0 +1,41 @@
+# BoxViewer
+
+Interactive 3D check of a BoxMaker result: the molecule from a `.run` file
+(ball-and-stick, CPK colours) with the padded box drawn around the selected
+atom subset. Built with [trame](https://kitware.github.io/trame/) on the
+same architecture as `BondalyzerParaView/trame_viewer.py`.
+
+## Run
+
+```bash
+cd steps_ADF_to_bondalyzer
+uv run python BoxViewer.py Arwen/Arwen_TS.run densftest.text
+```
+
+A browser opens with the scene. Both paths are optional — the toolbar's
+**Open .run** / **Open setup** buttons pick files at runtime, **Reload**
+re-reads both from disk (handy while editing `densftest.text`).
+
+Flags: `--server` (browser stays closed), `--port PORT`.
+
+## What you see
+
+- **Atoms**: spheres at covalent radii (Cordero), CPK colours.
+- **Bonds**: tubes from the deck's `BondOrders` block when present,
+  otherwise a geometric cutoff (1.15 x sum of covalent radii). The status
+  bar reports which source was used.
+- **Box**: orange frame at the BoxMaker origin with the three edge lengths,
+  oriented along the normalised `v1/v2/v3`.
+- **Subset**: selected atoms get a cyan shell; the **Subset** switch shows
+  only them (plus the box).
+
+## Modules
+
+| File       | Responsibility                                             |
+|------------|------------------------------------------------------------|
+| `style.py` | Covalent radii, CPK colours, scales, box/outline colours.  |
+| `bonds.py` | `BondOrders` parsing, geometric fallback, `resolve_bonds`. |
+| `scene.py` | Pure VTK scene builder (headless-testable, no trame).      |
+| `app.py`   | trame application: layout, toolbar, file dialogs, status.  |
+
+Geometry, setup-file parsing, and box maths are reused from `boxmaker/`.

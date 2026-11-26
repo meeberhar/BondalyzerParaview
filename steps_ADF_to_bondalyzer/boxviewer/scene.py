@@ -1,0 +1,297 @@
+"""Build the VTK scene: ball-and-stick molecule plus the BoxMaker box.
+
+Pure VTK, no trame: :func:`build_scene` adds actors to a supplied
+``vtkRenderer`` and returns handles for toggling and teardown, so the scene can
+be built headless in tests and streamed by trame in the app.
+
+Actor groups (values are lists of ``vtkActor``):
+
+- ``atoms``: one glyph actor per element (sphere glyphs scaled by covalent
+  radius, CPK colors), the ball-and-stick convention of
+  ``BondalyzerParaView/trame_viewer.py``.
+- ``bonds``: one tube actor over the bond line segments.
+- ``outlines``: enlarged, front-face-culled cyan spheres on the subset atoms;
+  culling leaves only the back-face silhouette, which reads as an outline.
+- ``box``: twelve tube edges of the fitted box.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from boxmaker.atoms import AtomSelection
+from boxmaker.box import Box
+from boxmaker.runfile import Atom, RunfileGeometry
+from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+from vtkmodules.vtkFiltersCore import vtkGlyph3D, vtkTubeFilter
+from vtkmodules.vtkFiltersSources import vtkSphereSource
+from vtkmodules.vtkRenderingCore import (
+    vtkActor,
+    vtkPolyDataMapper,
+    vtkRenderer,
+)
+
+from boxviewer.style import (
+    BALL_AND_STICK_SCALE,
+    BOND_COLOR,
+    BOND_TUBE_RADIUS,
+    BOX_COLOR,
+    BOX_TUBE_RADIUS,
+    OUTLINE_COLOR,
+    OUTLINE_SCALE,
+    get_covalent_radius,
+    get_cpk_color,
+)
+
+__all__ = ["BOX_EDGES", "SceneActors", "build_scene", "clear_scene"]
+
+#: The 12 edges of a hexahedron as corner-index pairs, matching the corner
+#: order of :meth:`boxmaker.box.Box.corners`
+#: (000, 100, 010, 110, 001, 101, 011, 111).
+BOX_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),  # edges along axis 1
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),  # edges along axis 2
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),  # edges along axis 3
+)
+
+#: Sphere tessellation, same as trame_viewer.
+_SPHERE_RESOLUTION: int = 24
+
+
+@dataclass
+class SceneActors:
+    """Actors created by :func:`build_scene`, grouped for toggling.
+
+    Attributes:
+        atoms: Ball actors, one per element present.
+        bonds: Stick actor (empty list when there are no bonds).
+        outlines: Cyan silhouette actors over the subset atoms.
+        box: The box edge actor.
+    """
+
+    atoms: list[vtkActor] = field(default_factory=list)
+    bonds: list[vtkActor] = field(default_factory=list)
+    outlines: list[vtkActor] = field(default_factory=list)
+    box: list[vtkActor] = field(default_factory=list)
+
+    def all(self) -> list[vtkActor]:
+        """Return every actor in the scene."""
+        return [*self.atoms, *self.bonds, *self.outlines, *self.box]
+
+    def set_visible(self, group: str, visible: bool) -> None:
+        """Show or hide one named group (``atoms``/``bonds``/``outlines``/``box``).
+
+        Raises:
+            KeyError: If ``group`` is not a known group name.
+        """
+        if group not in ("atoms", "bonds", "outlines", "box"):
+            raise KeyError(f"unknown actor group {group!r}")
+        for actor in getattr(self, group):
+            actor.SetVisibility(bool(visible))
+
+
+def _atom_scale(atom: Atom) -> float:
+    """Return the sphere diameter for ``atom`` (vtkSphereSource r=0.5)."""
+    return 2.0 * get_covalent_radius(atom.symbol) * BALL_AND_STICK_SCALE
+
+
+def _points_of(atoms: Sequence[Atom]) -> vtkPoints:
+    """Return a ``vtkPoints`` with one point per atom, in the given order."""
+    points = vtkPoints()
+    for atom in atoms:
+        points.InsertNextPoint(atom.xyz[0], atom.xyz[1], atom.xyz[2])
+    return points
+
+
+def _sphere_glyph_actor(
+    atoms: Sequence[Atom],
+    scale: float,
+    color: tuple[float, float, float],
+    outline: bool,
+) -> vtkActor:
+    """Return a sphere-glyph actor over ``atoms``.
+
+    Args:
+        atoms: Atoms to mark (positions are read from ``atom.xyz``).
+        scale: Sphere diameter in angstroms.
+        color: RGB in 0-1.
+        outline: When ``True``, render only the back-face silhouette (cyan
+            outline trick) with lighting suppressed.
+    """
+    poly = vtkPolyData()
+    poly.SetPoints(_points_of(atoms))
+
+    sphere = vtkSphereSource()
+    sphere.SetRadius(0.5)
+    sphere.SetThetaResolution(_SPHERE_RESOLUTION)
+    sphere.SetPhiResolution(_SPHERE_RESOLUTION)
+
+    glyph = vtkGlyph3D()
+    glyph.SetSourceConnection(sphere.GetOutputPort())
+    glyph.SetInputData(poly)
+    glyph.ScalingOn()
+    glyph.SetScaleModeToDataScalingOff()
+    glyph.SetScaleFactor(scale)
+
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputConnection(glyph.GetOutputPort())
+    mapper.ScalarVisibilityOff()
+
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    prop = actor.GetProperty()
+    prop.SetColor(*color)
+    if outline:
+        prop.FrontfaceCullingOn()
+        prop.SetAmbient(1.0)
+        prop.SetDiffuse(0.0)
+        prop.SetSpecular(0.0)
+    else:
+        prop.SetAmbient(0.35)
+        prop.SetDiffuse(0.75)
+        prop.SetSpecular(0.5)
+        prop.SetSpecularPower(40)
+    return actor
+
+
+def _lines_actor(
+    points: vtkPoints,
+    edges: Sequence[tuple[int, int]],
+    radius: float,
+    color: tuple[float, float, float],
+) -> vtkActor:
+    """Return a tube actor for ``edges`` (index pairs into ``points``)."""
+    lines = vtkCellArray()
+    for first, second in edges:
+        line = vtkIdList()
+        line.InsertNextId(first)
+        line.InsertNextId(second)
+        lines.InsertNextCell(line)
+
+    poly = vtkPolyData()
+    poly.SetPoints(points)
+    poly.SetLines(lines)
+
+    tube = vtkTubeFilter()
+    tube.SetInputData(poly)
+    tube.SetRadius(radius)
+    tube.SetNumberOfSides(12)
+
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputConnection(tube.GetOutputPort())
+    mapper.ScalarVisibilityOff()
+
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    prop = actor.GetProperty()
+    prop.SetColor(*color)
+    prop.SetAmbient(0.35)
+    prop.SetDiffuse(0.75)
+    prop.SetSpecular(0.5)
+    prop.SetSpecularPower(40)
+    return actor
+
+
+def _group_by_element(atoms: Sequence[Atom]) -> dict[str, list[Atom]]:
+    """Return atoms bucketed by element symbol, preserving file order."""
+    groups: dict[str, list[Atom]] = {}
+    for atom in atoms:
+        groups.setdefault(atom.symbol, []).append(atom)
+    return groups
+
+
+def build_scene(
+    renderer: vtkRenderer,
+    geometry: RunfileGeometry,
+    selection: AtomSelection,
+    box: Box,
+    bonds: Sequence[tuple[int, int]],
+) -> SceneActors:
+    """Add the molecule and box actors to ``renderer``.
+
+    Args:
+        renderer: Target renderer (cleared by the caller if needed).
+        geometry: All atoms of the molecule.
+        selection: The subset the box was fitted to.
+        box: The fitted box.
+        bonds: Bonded 1-based index pairs.
+
+    Returns:
+        The created :class:`SceneActors`.
+    """
+    scene = SceneActors()
+
+    # Atoms: one actor per element so each CPK color is a plain actor color.
+    for symbol, atoms in _group_by_element(geometry.atoms).items():
+        red, green, blue = get_cpk_color(symbol)
+        actor = _sphere_glyph_actor(
+            atoms,
+            scale=_atom_scale(atoms[0]),
+            color=(red / 255.0, green / 255.0, blue / 255.0),
+            outline=False,
+        )
+        renderer.AddActor(actor)
+        scene.atoms.append(actor)
+
+    # Bonds: line segments between bonded atoms, as tubes.
+    if bonds:
+        points = vtkPoints()
+        index_to_point: dict[int, int] = {}
+        for atom in geometry.atoms:
+            index_to_point[atom.index] = points.InsertNextPoint(
+                atom.xyz[0], atom.xyz[1], atom.xyz[2]
+            )
+        edges = [
+            (index_to_point[first], index_to_point[second])
+            for first, second in bonds
+            if first in index_to_point and second in index_to_point
+        ]
+        if edges:
+            actor = _lines_actor(points, edges, BOND_TUBE_RADIUS, BOND_COLOR)
+            renderer.AddActor(actor)
+            scene.bonds.append(actor)
+
+    # Subset outlines: enlarged cyan silhouettes, grouped by element so the
+    # enlargement follows each element's atom scale.
+    for symbol, atoms in _group_by_element(selection.atoms).items():
+        actor = _sphere_glyph_actor(
+            atoms,
+            scale=OUTLINE_SCALE * _atom_scale(atoms[0]),
+            color=OUTLINE_COLOR,
+            outline=True,
+        )
+        renderer.AddActor(actor)
+        scene.outlines.append(actor)
+
+    # Box: 12 edges of the fitted box.
+    corners = box.corners()
+    box_points = vtkPoints()
+    for corner in corners:
+        box_points.InsertNextPoint(float(corner[0]), float(corner[1]), float(corner[2]))
+    box_actor = _lines_actor(box_points, BOX_EDGES, BOX_TUBE_RADIUS, BOX_COLOR)
+    renderer.AddActor(box_actor)
+    scene.box.append(box_actor)
+
+    renderer.ResetCamera()
+    return scene
+
+
+def clear_scene(renderer: vtkRenderer, scene: SceneActors) -> None:
+    """Remove ``scene``'s actors from ``renderer`` and empty the group lists."""
+    for actor in scene.all():
+        renderer.RemoveActor(actor)
+    scene.atoms.clear()
+    scene.bonds.clear()
+    scene.outlines.clear()
+    scene.box.clear()

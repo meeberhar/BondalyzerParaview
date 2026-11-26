@@ -1,0 +1,381 @@
+"""Trame application: interactive viewer for molecule + BoxMaker box.
+
+Follows the structure of ``BondalyzerParaView/trame_viewer.py``: an offscreen
+``vtkRenderWindow`` with a persistent renderer and orientation widget, a trame
+server streaming it through ``VtkRemoteView``, and controller triggers that
+rebuild the scene.  The scene itself comes from :mod:`boxviewer.scene`, and all
+file parsing from the :mod:`boxmaker` package.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from boxmaker.atoms import AtomSelectionError, parse_atom_list
+from boxmaker.box import BoxGeometryError, compute_box
+from boxmaker.runfile import RunfileError, parse_runfile
+from boxmaker.setupfile import SetupFileError, parse_setup
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
+from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
+from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
+from vtkmodules.vtkRenderingCore import (
+    vtkRenderer,
+    vtkRenderWindow,
+    vtkRenderWindowInteractor,
+)
+
+from boxviewer.bonds import resolve_bonds
+from boxviewer.scene import SceneActors, build_scene, clear_scene
+
+try:
+    from trame.app import get_server
+    from trame.ui.vuetify3 import SinglePageLayout
+    from trame.widgets import html
+    from trame.widgets import vuetify3 as v3
+    from trame.widgets.vtk import VtkRemoteView
+
+    TRAME_AVAILABLE = True
+except ImportError:  # pragma: no cover - exercised only without trame
+    TRAME_AVAILABLE = False
+
+__all__ = [
+    "TRAME_AVAILABLE",
+    "load_scene_inputs",
+    "open_native_file_dialog",
+    "run_viewer",
+]
+
+#: Errors that are shown in the status bar instead of raised to the user.
+_USER_ERRORS = (
+    RunfileError,
+    SetupFileError,
+    AtomSelectionError,
+    BoxGeometryError,
+    OSError,
+    ValueError,
+)
+
+
+def open_native_file_dialog(
+    prompt: str = "Select a file", initial_dir: str | None = None
+) -> str | None:
+    """Open a native OS file dialog (macOS/Windows/Linux) via subprocess.
+
+    The same dependency-free approach as ``trame_viewer.open_native_file_dialog``.
+
+    Args:
+        prompt: Dialog title text.
+        initial_dir: Directory the dialog opens in.
+
+    Returns:
+        The chosen path, or ``None`` when cancelled or unavailable.
+    """
+    init_path = os.path.abspath(initial_dir or os.getcwd())
+    if not os.path.isdir(init_path):
+        init_path = os.path.dirname(init_path) or os.getcwd()
+
+    if sys.platform == "darwin":
+        script = (
+            f'set defaultPath to POSIX file "{init_path}"\n'
+            "try\n"
+            f'    set chosenFile to choose file with prompt "{prompt}" '
+            "default location defaultPath\n"
+            "    return POSIX path of chosenFile\n"
+            "on error\n"
+            '    return ""\n'
+            "end try"
+        )
+        commands: list[list[str]] = [["osascript", "-e", script]]
+    elif sys.platform == "win32":  # pragma: no cover - not our platform
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$f = New-Object System.Windows.Forms.OpenFileDialog;"
+            f'$f.Title = "{prompt}";'
+            f'$f.InitialDirectory = "{init_path}";'
+            '$f.Filter = "All Files (*.*)|*.*";'
+            "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+            "{ Write-Output $f.FileName }"
+        )
+        commands = [["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]]
+    else:
+        commands = []
+        if shutil.which("zenity"):
+            commands.append(
+                [
+                    "zenity",
+                    "--file-selection",
+                    f"--title={prompt}",
+                    f"--filename={init_path}/",
+                ]
+            )
+        if shutil.which("kdialog"):
+            commands.append(
+                ["kdialog", "--title", prompt, "--getopenfilename", init_path]
+            )
+
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=120, check=False
+            )
+            out = result.stdout.strip()
+            if out and os.path.exists(out):
+                return out
+        except Exception as exc:  # pragma: no cover - dialog is best effort
+            print(f"[BoxViewer] file dialog notice: {exc}")
+    return None
+
+
+def load_scene_inputs(run_path: Path, setup_path: Path) -> tuple[Any, ...]:
+    """Run the BoxMaker pipeline for the viewer.
+
+    Args:
+        run_path: ``.run`` geometry file.
+        setup_path: ``densfsetup`` parameter file.
+
+    Returns:
+        ``(geometry, setup, selection, box, bonds, bond_source)``.
+
+    Raises:
+        boxmaker errors: Propagated for the caller to present.
+    """
+    geometry = parse_runfile(run_path)
+    setup = parse_setup(setup_path)
+    selection = parse_atom_list(setup.atom_list, geometry)
+    box = compute_box(
+        selection.atoms,
+        setup.v1,
+        setup.v2,
+        setup.v3,
+        pad=setup.pad,
+        orthotol=setup.orthotol,
+    )
+    bonds, bond_source = resolve_bonds(geometry)
+    return geometry, setup, selection, box, bonds, bond_source
+
+
+def _init_render_context() -> tuple[
+    vtkRenderer, vtkRenderWindow, vtkRenderWindowInteractor
+]:
+    """Create the offscreen render window, renderer, and orientation widget."""
+    renderer = vtkRenderer()
+    renderer.TwoSidedLightingOn()
+    renderer.SetBackground(0.12, 0.13, 0.16)
+    renderer.SetBackground2(0.20, 0.22, 0.26)
+    renderer.SetGradientBackground(True)
+
+    render_window = vtkRenderWindow()
+    render_window.AddRenderer(renderer)
+    render_window.SetSize(1200, 800)
+    render_window.SetWindowName("BoxViewer")
+    render_window.SetOffScreenRendering(1)
+
+    interactor = vtkRenderWindowInteractor()
+    interactor.SetRenderWindow(render_window)
+    interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
+    interactor.Initialize()
+
+    axes = vtkAxesActor()
+    axes.SetShaftTypeToCylinder()
+    axes.SetCylinderRadius(0.03)
+    widget = vtkOrientationMarkerWidget()
+    widget.SetOrientationMarker(axes)
+    widget.SetInteractor(interactor)
+    widget.SetViewport(0.85, 0.85, 0.99, 0.99)
+    widget.SetEnabled(1)
+    widget.InteractiveOff()
+    return renderer, render_window, interactor
+
+
+def run_viewer(
+    run_path: Path | None = None,
+    setup_path: Path | None = None,
+    port: int | None = None,
+    open_browser: bool = True,
+) -> None:
+    """Launch the trame viewer.
+
+    Args:
+        run_path: Initial ``.run`` file, if any.
+        setup_path: Initial ``densfsetup`` file, if any.
+        port: Server port; ``None`` lets trame choose.
+        open_browser: Open a browser window on start.
+
+    Raises:
+        RuntimeError: If trame is not installed.
+    """
+    if not TRAME_AVAILABLE:  # pragma: no cover - trame is a project dependency
+        raise RuntimeError("trame is not installed; run `uv sync` first")
+
+    renderer, render_window, _interactor = _init_render_context()
+    scene = SceneActors()
+
+    server = get_server("boxviewer")
+    state, ctrl = server.state, server.controller
+
+    state.run_file = str(run_path) if run_path else ""
+    state.setup_file = str(setup_path) if setup_path else ""
+    state.status_text = "No scene loaded"
+    state.status_ok = True
+    state.has_scene = False
+    state.show_box = True
+    state.show_outlines = True
+
+    def refresh_view() -> None:
+        """Push the render window to the browser if the view is mounted."""
+        update: Callable[[], None] | None = getattr(ctrl, "view_update", None)
+        if callable(update):
+            try:
+                update()
+            except Exception:
+                pass
+
+    def rebuild() -> None:
+        """Reload both files and rebuild the scene, reporting via status."""
+        run_text, setup_text = state.run_file, state.setup_file
+        if not run_text or not setup_text:
+            state.status_text = "Load a .run file and a parameter file"
+            state.status_ok = True
+            refresh_view()
+            return
+        try:
+            geometry, setup, selection, box, bonds, bond_source = load_scene_inputs(
+                Path(run_text), Path(setup_text)
+            )
+            clear_scene(renderer, scene)
+            build_scene(renderer, geometry, selection, box, bonds)
+        except _USER_ERRORS as exc:
+            state.status_text = f"Error: {exc}"
+            state.status_ok = False
+            refresh_view()
+            return
+        state.status_text = (
+            f"{geometry.source.name}: {len(geometry.atoms)} atoms, "
+            f"{len(bonds)} bonds ({bond_source})  |  box around "
+            f"{', '.join(selection.labels)}  pad={setup.pad:g} A  "
+            f"origin=({box.origin[0]:.3f}, {box.origin[1]:.3f}, {box.origin[2]:.3f})  "
+            f"lengths=({box.lengths[0]:.3f}, {box.lengths[1]:.3f}, {box.lengths[2]:.3f})"
+        )
+        state.status_ok = True
+        state.has_scene = True
+        scene.set_visible("box", bool(state.show_box))
+        scene.set_visible("outlines", bool(state.show_outlines))
+        refresh_view()
+
+    def pick(kind: str) -> None:
+        """Open a file dialog for ``kind`` ('run' or 'setup') and reload."""
+        prompt = (
+            "Select ADF/AMS .run geometry file"
+            if kind == "run"
+            else "Select densfsetup parameter file"
+        )
+        start = os.path.dirname(getattr(state, f"{kind}_file") or os.getcwd())
+        chosen = open_native_file_dialog(prompt, start)
+        if chosen:
+            setattr(state, f"{kind}_file", chosen)
+            rebuild()
+
+    @state.change("show_box")
+    def _on_show_box(show_box: bool, **_kwargs: object) -> None:
+        scene.set_visible("box", bool(show_box))
+        refresh_view()
+
+    @state.change("show_outlines")
+    def _on_show_outlines(show_outlines: bool, **_kwargs: object) -> None:
+        scene.set_visible("outlines", bool(show_outlines))
+        refresh_view()
+
+    @ctrl.add("open_run")
+    def _on_open_run() -> None:
+        pick("run")
+
+    @ctrl.add("open_setup")
+    def _on_open_setup() -> None:
+        pick("setup")
+
+    @ctrl.add("reload_scene")
+    def _on_reload() -> None:
+        rebuild()
+
+    @ctrl.add("reset_camera")
+    def _on_reset_camera() -> None:
+        renderer.ResetCamera()
+        refresh_view()
+
+    with SinglePageLayout(server) as layout:
+        layout.title.set_text("BoxViewer - molecule + densf box")
+        with layout.toolbar:
+            v3.VSpacer()
+            v3.VBtn(
+                "Open .run",
+                variant="outlined",
+                size="small",
+                prepend_icon="mdi-atom",
+                click=ctrl.open_run,
+            )
+            v3.VBtn(
+                "Open setup",
+                variant="outlined",
+                size="small",
+                prepend_icon="mdi-file-cog-outline",
+                click=ctrl.open_setup,
+            )
+            v3.VBtn(
+                "Reload",
+                variant="tonal",
+                size="small",
+                prepend_icon="mdi-refresh",
+                click=ctrl.reload_scene,
+            )
+            v3.VDivider(vertical=True, classes="mx-2")
+            v3.VSwitch(
+                v_model=("show_box",),
+                on_icon="mdi-cube-outline",
+                off_icon="mdi-cube-off-outline",
+                label="Box",
+                density="compact",
+                hide_details=True,
+            )
+            v3.VSwitch(
+                v_model=("show_outlines",),
+                on_icon="mdi-target",
+                off_icon="mdi-target-variant",
+                label="Subset",
+                density="compact",
+                hide_details=True,
+            )
+            v3.VSpacer()
+            v3.VBtn(
+                icon="mdi-camera-retake",
+                variant="text",
+                size="small",
+                tooltip="Reset camera",
+                click=ctrl.reset_camera,
+            )
+        with layout.content:
+            with html.Div(style="position: relative; width: 100%; height: 100%;"):
+                view = VtkRemoteView(render_window, interactive_ratio=1.0)
+                ctrl.view_update = view.update
+            with html.Div(
+                style=(
+                    "position: fixed; bottom: 0; left: 0; right: 0; padding: 6px 12px;"
+                    "font: 12px/1.4 monospace; color: #eee;"
+                    "background: rgba(20,22,26,0.85);"
+                )
+            ):
+                html.Span(
+                    "{{ status_text }}",
+                    style=("color: (${status_ok ? '#9fdc9f' : '#ff8080'});"),
+                )
+
+    if run_path and setup_path:
+        rebuild()
+
+    print(f"[BoxViewer] {state.status_text}")
+    server.start(port=port, open_browser=open_browser)

@@ -133,3 +133,65 @@ tests can compare text.
 Grid spacing and point counts from a `spacing` key, then assembly of a real
 `densf` deck (`ADFFILE`, `OUTPUTFILE`, `GRID`, fields), bohr support, and
 optionally running `densf`.
+
+---
+
+## 2026-07-29 — BoxViewer: trame visualisation of atoms + box
+
+### Goal
+
+Interactive 3D check of BoxMaker output: ball-and-stick molecule from the
+`.run` file with the padded box (from the densfsetup file) drawn around the
+selected subset. Built with the same architecture as
+`BondalyzerParaView/trame_viewer.py` (module-level style dicts, trame
+`SinglePageLayout` + `VtkRemoteView`, controller/state callbacks).
+
+### Components (`boxviewer/`)
+
+- `style.py` — `COVALENT_RADII` (Cordero, copied from trame_viewer),
+  `CPK_COLORS`, `BALL_AND_STICK_SCALE = 1.05`, bond cutoff factor 1.15,
+  outline scale 1.15, box/outline colours.
+- `bonds.py` — `parse_bond_orders` (depth-aware `BondOrders` block parser,
+  same nesting discipline as `boxmaker.runfile`), `detect_bonds` (geometric
+  fallback), `resolve_bonds` (file bonds, else geometric; source reported).
+- `scene.py` — pure VTK, headless-testable: per-element sphere glyph actors
+  (CPK colours), bond tubes (half at midpoint), cyan subset outlines
+  (enlarged spheres + front-face culling), box as 12 tube edges.
+- `app.py` — trame app: Open .run / Open setup (native dialogs), Reload,
+  Box/Subset toggles, Reset camera, status line. Errors update the status
+  and keep the last good scene.
+- `BoxViewer.py` — CLI: `uv run python BoxViewer.py [run] [setup]
+  [--server] [--port]`.
+
+### Decisions
+
+- Bonds: `BondOrders` block when present (Arwen decks carry it), geometric
+  fallback otherwise; status line reports which was used.
+- Subset emphasis: all atoms keep CPK colours; selected atoms get a cyan
+  shell (scale 1.15, front-face culled) — no transparency.
+- Minimal UI first: no PNG export, no labels, no file browser.
+
+### Discoveries
+
+- `state.trigger("name")` is `None` before the layout is built; wire
+  callbacks with `@state.change("key")` (parameter name must equal the
+  state key) and `@ctrl.add("name")` instead of `state.add_controller`.
+- `vtkTubeFilter` emits `NumberOfSides` (12) cells per input line — tests
+  must count tube *cells*, not edges.
+- Glyph point-data arrays must be built with sequential point ids; using
+  `atom.index - 1` breaks for subset glyphs (out-of-range tuples).
+- VTK's typed stubs expose `GetProducer()` as `vtkAlgorithm`; narrow with
+  `isinstance` before `GetOutput()` for mypy.
+- Live smoke test: server answers HTTP 200 and the status line reads
+  "33 atoms, 33 bonds (file) | box around B23, C26, C28, C30 ...".
+
+### Tests
+
+`tests/test_style.py`, `tests/test_bonds.py`, `tests/test_scene.py` (29 new;
+suite total 158). Scene tests render offscreen and pick at box-edge midpoints
+(orange pixels) and empty space (background) to prove the box is visible.
+
+### Next steps
+
+- Grid slicing inside the box; Densf grid spacing input; densf deck assembly.
+- Optional: PNG export, atom labels, colour-by-element toggle.

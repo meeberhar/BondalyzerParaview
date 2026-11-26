@@ -1,0 +1,21 @@
+# densfsetup parameter file for BoxMaker
+#
+# Box around the reacting B-C centre of Arwen_TS.run.
+# Atom numbers are 1-based global indices in the Atoms block
+# (index = line number - 7 in Arwen_TS.run).  The element symbol
+# in front of each number is checked against the file.
+
+atom list = B23, C26, C28, C30
+
+# Box edge directions, in the native xyz frame of the .run file.
+# Must be mutually orthogonal; they are normalised automatically.
+v1 = 1 0 0
+v2 = 0 1 0
+v3 = 0 0 1
+
+# Empty margin on every side, angstrom (default 1.0).
+pad = 1.0
+
+# Where to write the box file.  Comment this out to use the default
+# <dir of .run>/<stem of .run>_box.grid
+output = ./densftest_box.grid
