@@ -2,9 +2,10 @@
 
 Follows the structure of ``BondalyzerParaView/trame_viewer.py``: an offscreen
 ``vtkRenderWindow`` with a persistent renderer and orientation widget, a trame
-server streaming it through ``VtkRemoteView``, and controller triggers that
-rebuild the scene.  The scene itself comes from :mod:`boxviewer.scene`, and all
-file parsing from the :mod:`boxmaker` package.
+server streaming the scene through ``VtkLocalView`` (vtk.js renders in the
+browser), and controller triggers that rebuild the scene.  The scene itself
+comes from :mod:`boxviewer.scene`, and all file parsing from the
+:mod:`boxmaker` package.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ try:
     from trame.ui.vuetify3 import SinglePageLayout
     from trame.widgets import html
     from trame.widgets import vuetify3 as v3
-    from trame.widgets.vtk import VtkRemoteView
+    from trame.widgets.vtk import VtkLocalView
 
     TRAME_AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised only without trame
@@ -161,9 +162,15 @@ def load_scene_inputs(run_path: Path, setup_path: Path) -> tuple[Any, ...]:
 
 
 def _init_render_context() -> tuple[
-    vtkRenderer, vtkRenderWindow, vtkRenderWindowInteractor
+    vtkRenderer, vtkRenderWindow, vtkRenderWindowInteractor, vtkOrientationMarkerWidget
 ]:
-    """Create the offscreen render window, renderer, and orientation widget."""
+    """Create the offscreen render window, renderer, interactor, and orientation widget.
+
+    The widget (and the interactor) must stay referenced by the caller for the
+    life of the app: VTK keeps only raw pointers to the widget's internal
+    renderer, so letting it be garbage-collected crashes the first offscreen
+    render (segfault inside ``vtkWindowToImageFilter``).
+    """
     renderer = vtkRenderer()
     renderer.TwoSidedLightingOn()
     renderer.SetBackground(0.12, 0.13, 0.16)
@@ -190,7 +197,7 @@ def _init_render_context() -> tuple[
     widget.SetViewport(0.85, 0.85, 0.99, 0.99)
     widget.SetEnabled(1)
     widget.InteractiveOff()
-    return renderer, render_window, interactor
+    return renderer, render_window, interactor, widget
 
 
 def run_viewer(
@@ -213,7 +220,11 @@ def run_viewer(
     if not TRAME_AVAILABLE:  # pragma: no cover - trame is a project dependency
         raise RuntimeError("trame is not installed; run `uv sync` first")
 
-    renderer, render_window, _interactor = _init_render_context()
+    renderer, render_window, interactor, orientation_widget = _init_render_context()
+    # Keep the interactor and orientation widget referenced for the life of the
+    # server (VTK holds only raw pointers internally; GC'ing them segfaults the
+    # first browser render).
+    _context_refs = (interactor, orientation_widget)
     scene = SceneActors()
 
     server = get_server("boxviewer")
@@ -360,19 +371,21 @@ def run_viewer(
             )
         with layout.content:
             with html.Div(style="position: relative; width: 100%; height: 100%;"):
-                view = VtkRemoteView(render_window, interactive_ratio=1.0)
+                # VtkLocalView streams the scene geometry to the browser and
+                # renders with vtk.js.  VtkRemoteView (server-side OpenGL
+                # capture) segfaults in vtkWindowToImageFilter on macOS 26 +
+                # VTK 9.7, so the local view is used for reliability.
+                view = VtkLocalView(render_window, widgets=[orientation_widget])
                 ctrl.view_update = view.update
-            with html.Div(
+        with layout.footer:
+            html.Div(
+                v_text="status_text",
                 style=(
-                    "position: fixed; bottom: 0; left: 0; right: 0; padding: 6px 12px;"
-                    "font: 12px/1.4 monospace; color: #eee;"
-                    "background: rgba(20,22,26,0.85);"
-                )
-            ):
-                html.Span(
-                    "{{ status_text }}",
-                    style=("color: (${status_ok ? '#9fdc9f' : '#ff8080'});"),
-                )
+                    "width: 100%; padding: 4px 12px; font: 12px/1.4 monospace;"
+                    "color: (${status_ok ? '#9fdc9f' : '#ff8080'});"
+                    "white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
+                ),
+            )
 
     if run_path and setup_path:
         rebuild()

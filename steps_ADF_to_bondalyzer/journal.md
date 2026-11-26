@@ -195,3 +195,53 @@ suite total 158). Scene tests render offscreen and pick at box-edge midpoints
 
 - Grid slicing inside the box; Densf grid spacing input; densf deck assembly.
 - Optional: PNG export, atom labels, colour-by-element toggle.
+
+---
+
+## 2026-11-26 — BoxViewer fix: "Connection closed" (server segfault)
+
+### Symptom
+
+Browser opened the trame page, then showed "Connection closed" with a
+spinner. The server process died with `SIGSEGV` the moment a browser
+connected.
+
+### Root cause (diagnosed via macOS crash reports)
+
+Faulting stack on every connect:
+`vtkWebApplication::StillRenderToBuffer -> vtkWindowToImageFilter::RequestData
+-> memmove` at a null pixel buffer.  A minimal trame app with a single cone
+reproduced it, and the existing `BondalyzerParaView/trame_viewer.py` crashes
+the same way on this machine — so it is **environmental, not app code**:
+Intel MacBook Pro, macOS 26.6, x86_64 Python 3.12, VTK 9.7.0 wheels —
+server-side offscreen OpenGL2 rendering (used by `VtkRemoteView`) is broken
+in this combination.
+
+Bisecting showed plain `vtkRenderWindow.Render()` + `vtkWindowToImageFilter`
+crashes even for a bare cone; the BoxViewer scene itself renders fine in
+isolation.
+
+### Fix
+
+- Switched the view widget from `VtkRemoteView` to **`VtkLocalView`**: the
+  server streams scene geometry (JSON) and the browser renders with vtk.js.
+  No server-side OpenGL is used, so the segfault path is gone.
+- The `vtkOrientationMarkerWidget` is passed to `VtkLocalView(widgets=[...])`
+  and kept referenced by `run_viewer` (VTK stores raw pointers; GC'ing the
+  widget/interactor is unsafe).
+- Status line moved into `layout.footer` (the old fixed-position div inside
+  `layout.content` was squeezed into a vertical strip by the flex layout).
+
+### Verified live
+
+Browser connects, molecule + box render, Box/Subset switches toggle actors,
+server stays up (port 8921 test).  158 tests, ruff, mypy all pass.
+
+### Notes for future work
+
+- vtk.js local rendering supports the standard pipeline we use (glyphs,
+  tubes, per-actor colors).  Picking-based features (atom click) would need
+  `picking_modes` on the local view.
+- If server-side rendering is ever required (e.g. PNG export), use
+  `vtkExport`-style offscreen with Metal backend on Apple Silicon, or run on
+  a machine where OpenGL2 offscreen works.

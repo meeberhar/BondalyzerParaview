@@ -18,6 +18,10 @@ re-reads both from disk (handy while editing `densftest.text`).
 
 Flags: `--server` (browser stays closed), `--port PORT`.
 
+Rendering uses `VtkLocalView`: the server streams scene geometry and the
+browser renders it with vtk.js (no server-side OpenGL, which segfaults with
+VTK 9.7 wheels on macOS 26 — see `../journal.md`).
+
 ## What you see
 
 - **Atoms**: spheres at covalent radii (Cordero), CPK colours.
