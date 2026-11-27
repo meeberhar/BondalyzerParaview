@@ -375,3 +375,40 @@ not affect the rendered molecule.
   subset shells; switching Atoms off hides atoms while leaving other groups
   visible.
 - Targeted tests: 21 passed; Ruff and mypy passed.
+
+---
+
+## 2026-11-27 — BoxViewer: thinner bond tubes
+
+Reduced the bond tube radius from 0.12 Å to 0.09 Å, reducing tube diameter
+to 75% of its former size. Added a scene regression assertion and updated the
+BoxViewer README. Targeted scene tests, Ruff, and mypy pass.
+
+---
+
+## 2026-11-27 — BoxViewer: click-to-toggle atom selection
+
+### Behavior
+
+- Clicking an atom toggles its 1-based index in the live selection. Clicking
+  bonds, box edges, subset shells, or the background does not change it.
+- The fitted box, cyan subset shells, selected-atom list, and displayed origin
+  and lengths update immediately. Removing the last selected atom falls back
+  to the full molecule.
+- The live selection does not modify the loaded setup file; Reload restores the
+  file's original selection. DensF input generation remains a future action.
+- Structured state values `selected_atom_indices`, `box_origin`, `box_lengths`,
+  and `box_pad` retain the current selection and fitted box parameters for that
+  future action.
+
+### Implementation and verification
+
+- Enabled `VtkLocalView` point picking and mapped each atom actor's VTK
+  reference ID plus picked world position to its nearest source atom.
+- Marked bonds, box edges, and subset outlines non-pickable, and rebuilt the
+  scene without resetting the camera after a selection change.
+- Added unit tests for actor/world-position mapping, toggling, full-molecule
+  fallback, and fitted-box changes. Live browser test added and removed an atom
+  and confirmed the selected labels and box dimensions updated.
+- Validation: 178 BoxViewer/BoxMaker tests passed; Ruff, mypy, and
+  `git diff --check` passed.

@@ -185,8 +185,8 @@ BOND_CUTOFF_FACTOR: Final[float] = 1.15
 #: Subset emphasis: outline sphere is this multiple of the atom sphere.
 OUTLINE_SCALE: Final[float] = 1.15
 
-#: Tube radii in angstroms.
-BOND_TUBE_RADIUS: Final[float] = 0.12
+#: Tube radii in angstroms. Bond tubes are 75% of their former diameter.
+BOND_TUBE_RADIUS: Final[float] = 0.09
 BOX_TUBE_RADIUS: Final[float] = 0.035
 
 #: Box edges (orange) and subset outlines (cyan), as 0-1 RGB.

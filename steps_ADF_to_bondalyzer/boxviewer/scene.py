@@ -78,12 +78,14 @@ class SceneActors:
         bonds: Stick actor (empty list when there are no bonds).
         outlines: Cyan silhouette actors over the subset atoms.
         box: The box edge actor.
+        atom_groups: Pickable ball actor and the atoms represented by it.
     """
 
     atoms: list[vtkActor] = field(default_factory=list)
     bonds: list[vtkActor] = field(default_factory=list)
     outlines: list[vtkActor] = field(default_factory=list)
     box: list[vtkActor] = field(default_factory=list)
+    atom_groups: list[tuple[vtkActor, tuple[Atom, ...]]] = field(default_factory=list)
     # (glyph filter, base scale factor) for every sphere-glyph actor, so
     # :meth:`set_atom_scale` can rescale atoms and outlines together.
     _glyphs: list[tuple[vtkGlyph3D, float]] = field(default_factory=list)
@@ -188,6 +190,7 @@ def _sphere_glyph_actor(
     prop = actor.GetProperty()
     prop.SetColor(*color)
     if outline:
+        actor.PickableOff()
         prop.FrontfaceCullingOn()
         prop.SetAmbient(1.0)
         prop.SetDiffuse(0.0)
@@ -229,6 +232,7 @@ def _lines_actor(
 
     actor = vtkActor()
     actor.SetMapper(mapper)
+    actor.PickableOff()
     prop = actor.GetProperty()
     prop.SetColor(*color)
     prop.SetAmbient(0.35)
@@ -252,6 +256,7 @@ def build_scene(
     selection: AtomSelection,
     box: Box,
     bonds: Sequence[tuple[int, int]],
+    reset_camera: bool = True,
 ) -> SceneActors:
     """Add the molecule and box actors to ``renderer``.
 
@@ -261,6 +266,7 @@ def build_scene(
         selection: The subset the box was fitted to.
         box: The fitted box.
         bonds: Bonded 1-based index pairs.
+        reset_camera: Reset the renderer camera to include the new scene.
 
     Returns:
         The created :class:`SceneActors`.
@@ -279,6 +285,7 @@ def build_scene(
         )
         renderer.AddActor(actor)
         scene.atoms.append(actor)
+        scene.atom_groups.append((actor, tuple(atoms)))
         scene._glyphs.append((glyph, base_scale))
 
     # Bonds: line segments between bonded atoms, as tubes.
@@ -322,7 +329,8 @@ def build_scene(
     renderer.AddActor(box_actor)
     scene.box.append(box_actor)
 
-    renderer.ResetCamera()
+    if reset_camera:
+        renderer.ResetCamera()
     return scene
 
 
@@ -334,4 +342,5 @@ def clear_scene(renderer: vtkRenderer, scene: SceneActors) -> None:
     scene.bonds.clear()
     scene.outlines.clear()
     scene.box.clear()
+    scene.atom_groups.clear()
     scene._glyphs.clear()

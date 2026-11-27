@@ -8,15 +8,76 @@ imports cleanly with or without trame installed.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from boxmaker.atoms import parse_atom_list
+from boxmaker.box import compute_box
+from boxmaker.runfile import parse_runfile
 from boxviewer.app import (
     ATOM_SCALE_MAX,
     ATOM_SCALE_MIN,
     ATOM_SCALE_STEP,
     TRAME_AVAILABLE,
     VISIBILITY_SWITCHES,
+    atom_selection_for_indices,
+    resolve_atom_pick,
+    toggle_atom_selection,
 )
 from boxviewer.scene import SceneActors
+
+
+def test_atom_selection_toggle_adds_and_removes_atoms() -> None:
+    """Clicking an atom toggles membership in the sorted live selection."""
+    assert toggle_atom_selection((1, 3), 2, (1, 2, 3)) == (1, 2, 3)
+    assert toggle_atom_selection((1, 2, 3), 2, (1, 2, 3)) == (1, 3)
+
+
+def test_removing_last_atom_selects_full_molecule() -> None:
+    """Removing the final selected atom restores the full-molecule selection."""
+    assert toggle_atom_selection((2,), 2, (1, 2, 3)) == (1, 2, 3)
+
+
+def test_atom_selection_toggle_rejects_invalid_index() -> None:
+    """Only indices from the loaded molecule may be toggled."""
+    with pytest.raises(ValueError, match="not in the molecule"):
+        toggle_atom_selection((1,), 4, (1, 2, 3))
+
+
+def test_selection_indices_recompute_box(mini_deck: Path) -> None:
+    """Changing live indices changes the fitted box without setup-file edits."""
+    geometry = parse_runfile(mini_deck)
+    setup = parse_atom_list("C1, C2", geometry)
+    selected = atom_selection_for_indices(geometry, setup.indices)
+    all_indices = tuple(atom.index for atom in geometry.atoms)
+    expanded_indices = toggle_atom_selection(setup.indices, 3, all_indices)
+    expanded = atom_selection_for_indices(geometry, expanded_indices)
+    before = compute_box(selected.atoms, (1, 0, 0), (0, 1, 0), (0, 0, 1), pad=1.0)
+    after = compute_box(expanded.atoms, (1, 0, 0), (0, 1, 0), (0, 0, 1), pad=1.0)
+    assert before != after
+
+
+def test_atom_pick_resolves_atom_from_actor_and_world_position(mini_deck: Path) -> None:
+    """A picked atom actor and surface point resolve to the nearest atom."""
+    geometry = parse_runfile(mini_deck)
+    atom = geometry.by_index(2)
+    assert (
+        resolve_atom_pick(
+            {"remoteId": "actor-17", "worldPosition": atom.xyz},
+            {"actor-17": (geometry.by_index(1), atom)},
+        )
+        == atom.index
+    )
+
+
+def test_atom_pick_ignores_non_atom_or_incomplete_events() -> None:
+    """Bonds, boxes, background and malformed pick events do not toggle atoms."""
+    assert (
+        resolve_atom_pick({"id": 99, "worldPosition": (0.0, 0.0, 0.0)}, {"17": ()})
+        is None
+    )
+    assert resolve_atom_pick({"id": 17}, {"17": ()}) is None
+    assert resolve_atom_pick(None, {"17": ()}) is None
 
 
 def test_visibility_switches_map_to_scene_groups() -> None:

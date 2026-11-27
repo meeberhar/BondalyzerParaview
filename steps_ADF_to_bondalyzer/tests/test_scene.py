@@ -11,6 +11,7 @@ from boxmaker.runfile import parse_runfile
 from boxmaker.setupfile import parse_setup_text
 from boxviewer.bonds import resolve_bonds
 from boxviewer.scene import BOX_EDGES, SceneActors, build_scene, clear_scene
+from boxviewer.style import BOND_TUBE_RADIUS
 from vtkmodules.vtkCommonDataModel import vtkPolyData
 from vtkmodules.vtkFiltersCore import vtkGlyph3D, vtkTubeFilter
 from vtkmodules.vtkFiltersSources import vtkSphereSource
@@ -100,6 +101,25 @@ def test_bond_actor_has_one_tube_per_bond(scene_inputs: tuple) -> None:
     poly = _upstream_polydata(scene.bonds[0])
     # vtkTubeFilter tessellates each line into TUBE_SIDES quads.
     assert poly.GetNumberOfCells() == len(bonds) * TUBE_SIDES
+    mapper = scene.bonds[0].GetMapper()
+    connection = mapper.GetInputConnection(0, 0)
+    assert connection is not None
+    tube = connection.GetProducer()
+    assert isinstance(tube, vtkTubeFilter)
+    assert BOND_TUBE_RADIUS == pytest.approx(0.12 * 0.75)
+    assert tube.GetRadius() == pytest.approx(BOND_TUBE_RADIUS)
+
+
+def test_only_atom_actors_are_pickable(scene_inputs: tuple) -> None:
+    """Picking selects atoms, never bonds, subset shells, or box edges."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    assert scene.atom_groups
+    assert all(actor.GetPickable() for actor in scene.atoms)
+    assert all(not actor.GetPickable() for actor in scene.bonds)
+    assert all(not actor.GetPickable() for actor in scene.outlines)
+    assert all(not actor.GetPickable() for actor in scene.box)
 
 
 def test_box_edges_are_a_closed_hexahedron() -> None:

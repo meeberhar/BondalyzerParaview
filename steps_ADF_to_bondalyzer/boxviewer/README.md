@@ -43,9 +43,20 @@ forces the window even when trame is installed.
   the paths of the loaded files, and a **Reset camera** button. The top
   bar keeps the file buttons so there is room for future options.
 - **Atoms**: spheres at covalent radii (Cordero), CPK colours.
+- **Click selection**: click an atom sphere to add it to or remove it from the
+  live atom list. The fitted box and cyan subset shells update immediately.
+  Removing the last selected atom restores the full molecule. The selection is
+  kept in the viewer and does not modify the loaded setup file; Reload restores
+  the setup file's original atom list.
+- **Selected atoms / fitted box**: the drawer shows the active atom labels,
+  box origin, and edge lengths. These live values are available for a future
+  densF input-file action in the `selected_atom_indices`, `box_origin`,
+  `box_lengths`, and `box_pad` application state values; file generation is
+  not currently performed.
 - **Bonds**: tubes from the deck's `BondOrders` block when present,
   otherwise a geometric cutoff (1.15 x sum of covalent radii). The status
-  bar reports which source was used.
+  bar reports which source was used. Bond tube diameters are 75% of the
+  previous size.
 - **Box**: orange frame at the BoxMaker origin with the three edge lengths,
   oriented along the normalised `v1/v2/v3`.
 - **Subset**: selected atoms get a cyan shell; the **Subset** switch shows

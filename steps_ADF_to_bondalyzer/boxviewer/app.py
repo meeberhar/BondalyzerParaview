@@ -15,14 +15,14 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from boxmaker.atoms import AtomSelectionError, parse_atom_list
+from boxmaker.atoms import AtomSelection, AtomSelectionError, parse_atom_list
 from boxmaker.box import BoxGeometryError, compute_box
-from boxmaker.runfile import RunfileError, parse_runfile
-from boxmaker.setupfile import SetupFileError, parse_setup
+from boxmaker.runfile import Atom, RunfileError, RunfileGeometry, parse_runfile
+from boxmaker.setupfile import Setup, SetupFileError, parse_setup
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
 from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
@@ -41,6 +41,7 @@ try:
     from trame.widgets import html
     from trame.widgets import vuetify3 as v3
     from trame.widgets.vtk import VtkLocalView
+    from trame_vtk import reference_id
 
     TRAME_AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised only without trame
@@ -48,9 +49,12 @@ except ImportError:  # pragma: no cover - exercised only without trame
 
 __all__ = [
     "TRAME_AVAILABLE",
+    "atom_selection_for_indices",
     "load_scene_inputs",
     "open_native_file_dialog",
+    "resolve_atom_pick",
     "run_viewer",
+    "toggle_atom_selection",
 ]
 
 #: Actor groups the drawer offers a visibility switch for, as
@@ -181,6 +185,98 @@ def load_scene_inputs(run_path: Path, setup_path: Path) -> tuple[Any, ...]:
     return geometry, setup, selection, box, bonds, bond_source
 
 
+def toggle_atom_selection(
+    selected_indices: Sequence[int],
+    clicked_index: int,
+    all_indices: Sequence[int],
+) -> tuple[int, ...]:
+    """Toggle one atom, falling back to the full molecule if selection empties.
+
+    Args:
+        selected_indices: Current selected 1-based atom indices.
+        clicked_index: The atom index clicked in the viewer.
+        all_indices: Every valid 1-based atom index in the molecule.
+
+    Returns:
+        Sorted selected indices after applying the toggle.
+
+    Raises:
+        ValueError: If the molecule is empty or ``clicked_index`` is invalid.
+    """
+    available = set(all_indices)
+    if not available:
+        raise ValueError("cannot select atoms from an empty molecule")
+    if clicked_index not in available:
+        raise ValueError(f"clicked atom index {clicked_index} is not in the molecule")
+
+    selected = set(selected_indices)
+    if clicked_index in selected:
+        selected.remove(clicked_index)
+        if not selected:
+            selected = available
+    else:
+        selected.add(clicked_index)
+    return tuple(sorted(selected))
+
+
+def atom_selection_for_indices(
+    geometry: RunfileGeometry, selected_indices: Sequence[int]
+) -> AtomSelection:
+    """Build an ``AtomSelection`` for a set of valid molecule indices."""
+    selected = set(selected_indices)
+    atoms = tuple(atom for atom in geometry.atoms if atom.index in selected)
+    if not atoms or len(atoms) != len(selected):
+        raise ValueError("selected atom indices must be valid and non-empty")
+    return AtomSelection(atoms=atoms, included=tuple(atom.index for atom in atoms))
+
+
+def resolve_atom_pick(
+    pick_info: object,
+    actor_atoms: Mapping[str, Sequence[Atom]],
+) -> int | None:
+    """Map a vtk.js atom-actor pick to the nearest atom in its glyph group.
+
+    The vtk.js pick includes the actor's VTK reference ID and surface position.
+    Grouping actors by element means the surface position is needed to identify
+    the atom within that actor.
+
+    Args:
+        pick_info: Payload emitted by ``VtkLocalView``'s ``click`` event.
+        actor_atoms: Actor reference ID to the atoms represented by that actor.
+
+    Returns:
+        The picked atom's 1-based index, or ``None`` for non-atom/unrecognized
+        picks.
+    """
+    if not isinstance(pick_info, Mapping):
+        return None
+
+    actor_id: object = pick_info.get("id")
+    if actor_id is None:
+        actor_id = pick_info.get("propID")
+    if actor_id is None:
+        remote_id = pick_info.get("remoteId")
+        if isinstance(remote_id, Mapping):
+            actor_id = remote_id.get("id")
+        else:
+            actor_id = remote_id
+    if actor_id is None:
+        return None
+
+    atoms = actor_atoms.get(str(actor_id))
+    world_position = pick_info.get("worldPosition")
+    if not atoms or not isinstance(world_position, Sequence) or len(world_position) < 3:
+        return None
+    try:
+        point = tuple(float(world_position[i]) for i in range(3))
+    except (TypeError, ValueError):
+        return None
+    return min(
+        atoms,
+        key=lambda atom: sum((atom.xyz[axis] - point[axis]) ** 2 for axis in range(3)),
+    ).index
+
+
 def _init_render_context() -> tuple[
     vtkRenderer, vtkRenderWindow, vtkRenderWindowInteractor, vtkOrientationMarkerWidget
 ]:
@@ -255,9 +351,22 @@ def run_viewer(
     state.status_text = "No scene loaded"
     state.status_ok = True
     state.has_scene = False
+    state.selected_atoms_text = "No atoms selected"
+    state.box_info_text = "No fitted box"
+    state.selected_atom_indices = []
+    state.box_origin = []
+    state.box_lengths = []
+    state.box_pad = None
     for state_key, *_rest in VISIBILITY_SWITCHES:
         setattr(state, state_key, True)
     state.atom_scale = 1.0
+
+    geometry: RunfileGeometry | None = None
+    setup: Setup | None = None
+    bonds: Sequence[tuple[int, int]] = ()
+    bond_source = "none"
+    selected_indices: tuple[int, ...] = ()
+    atom_actor_ids: dict[str, Sequence[Atom]] = {}
 
     def refresh_view() -> None:
         """Push the render window to the browser if the view is mounted."""
@@ -300,9 +409,58 @@ def run_viewer(
             }
         )
 
+    def render_selection(reset_camera: bool) -> None:
+        """Recompute the box and rebuild actors from the live atom selection."""
+        nonlocal scene
+        if geometry is None or setup is None:
+            return
+        selection = atom_selection_for_indices(geometry, selected_indices)
+        box = compute_box(
+            selection.atoms,
+            setup.v1,
+            setup.v2,
+            setup.v3,
+            pad=setup.pad,
+            orthotol=setup.orthotol,
+        )
+        clear_scene(renderer, scene)
+        scene = build_scene(
+            renderer, geometry, selection, box, bonds, reset_camera=reset_camera
+        )
+        scene.set_atom_scale(float(state.atom_scale or 1.0))
+        apply_visibility()
+
+        actor_ids: dict[str, Sequence[Atom]] = {}
+        for actor, atoms in scene.atom_groups:
+            object_id = reference_id(actor)
+            if object_id:
+                actor_ids[object_id] = atoms
+        atom_actor_ids.clear()
+        atom_actor_ids.update(actor_ids)
+
+        state.selected_atoms_text = ", ".join(selection.labels)
+        state.selected_atom_indices = list(selection.indices)
+        state.box_origin = list(box.origin)
+        state.box_lengths = list(box.lengths)
+        state.box_pad = setup.pad
+        state.box_info_text = (
+            f"Origin ({box.origin[0]:.3f}, {box.origin[1]:.3f}, "
+            f"{box.origin[2]:.3f}) A; lengths "
+            f"({box.lengths[0]:.3f}, {box.lengths[1]:.3f}, "
+            f"{box.lengths[2]:.3f}) A"
+        )
+        state.status_text = (
+            f"{geometry.source.name}: {len(geometry.atoms)} atoms, "
+            f"{len(selection)} selected, {len(bonds)} bonds ({bond_source})  |  "
+            f"box pad={setup.pad:g} A"
+        )
+        state.status_ok = True
+        state.has_scene = True
+        refresh_view()
+
     def rebuild() -> None:
         """Reload both files and rebuild the scene, reporting via status."""
-        nonlocal scene
+        nonlocal geometry, setup, bonds, bond_source, selected_indices
         run_text, setup_text = state.run_file, state.setup_file
         if not run_text or not setup_text:
             state.status_text = "Load a .run file and a parameter file"
@@ -310,28 +468,46 @@ def run_viewer(
             refresh_view()
             return
         try:
-            geometry, setup, selection, box, bonds, bond_source = load_scene_inputs(
-                Path(run_text), Path(setup_text)
-            )
-            clear_scene(renderer, scene)
-            scene = build_scene(renderer, geometry, selection, box, bonds)
+            (
+                loaded_geometry,
+                loaded_setup,
+                selection,
+                _box,
+                loaded_bonds,
+                loaded_bond_source,
+            ) = load_scene_inputs(Path(run_text), Path(setup_text))
+            geometry = loaded_geometry
+            setup = loaded_setup
+            bonds = loaded_bonds
+            bond_source = loaded_bond_source
+            selected_indices = selection.indices
+            render_selection(reset_camera=True)
         except _USER_ERRORS as exc:
             state.status_text = f"Error: {exc}"
             state.status_ok = False
             refresh_view()
             return
-        state.status_text = (
-            f"{geometry.source.name}: {len(geometry.atoms)} atoms, "
-            f"{len(bonds)} bonds ({bond_source})  |  box around "
-            f"{', '.join(selection.labels)}  pad={setup.pad:g} A  "
-            f"origin=({box.origin[0]:.3f}, {box.origin[1]:.3f}, {box.origin[2]:.3f})  "
-            f"lengths=({box.lengths[0]:.3f}, {box.lengths[1]:.3f}, {box.lengths[2]:.3f})"
-        )
-        state.status_ok = True
-        state.has_scene = True
-        scene.set_atom_scale(float(state.atom_scale or 1.0))
-        apply_visibility()
-        refresh_view()
+
+    @ctrl.add("atom_clicked")
+    def _on_atom_clicked(pick_info: object = None, **_kwargs: object) -> None:
+        """Toggle the picked atom and update the live box."""
+        nonlocal selected_indices
+        if geometry is None:
+            return
+        atom_index = resolve_atom_pick(pick_info, atom_actor_ids)
+        if atom_index is None:
+            return
+        try:
+            selected_indices = toggle_atom_selection(
+                selected_indices,
+                atom_index,
+                tuple(atom.index for atom in geometry.atoms),
+            )
+            render_selection(reset_camera=False)
+        except _USER_ERRORS as exc:
+            state.status_text = f"Error updating atom selection: {exc}"
+            state.status_ok = False
+            refresh_view()
 
     def pick(kind: str) -> None:
         """Open a file dialog for ``kind`` ('run' or 'setup') and reload."""
@@ -457,6 +633,19 @@ def run_viewer(
                     title=("setup_file",),
                 )
                 v3.VDivider(classes="my-3")
+                v3.VListSubheader("Selected atoms", classes="px-0 text-uppercase")
+                html.Div(
+                    v_text="selected_atoms_text",
+                    classes="text-caption text-grey",
+                    style="white-space: normal; overflow-wrap: anywhere;",
+                )
+                v3.VListSubheader("Fitted box", classes="px-0 text-uppercase")
+                html.Div(
+                    v_text="box_info_text",
+                    classes="text-caption text-grey",
+                    style="white-space: normal;",
+                )
+                v3.VDivider(classes="my-3")
                 v3.VBtn(
                     "Reset camera",
                     variant="outlined",
@@ -471,7 +660,12 @@ def run_viewer(
                 # renders with vtk.js.  VtkRemoteView (server-side OpenGL
                 # capture) segfaults in vtkWindowToImageFilter on macOS 26 +
                 # VTK 9.7, so the local view is used for reliability.
-                view = VtkLocalView(render_window, widgets=[orientation_widget])
+                view = VtkLocalView(
+                    render_window,
+                    widgets=[orientation_widget],
+                    picking_modes="['click']",
+                    click=(ctrl.atom_clicked, "[$event]"),
+                )
                 ctrl.view_update = view.update
         with layout.footer:
             html.Div(
