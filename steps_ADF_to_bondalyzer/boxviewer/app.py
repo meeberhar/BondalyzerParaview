@@ -237,6 +237,7 @@ def run_viewer(
     state.has_scene = False
     state.show_box = True
     state.show_outlines = True
+    state.atom_scale = 1.0
 
     def refresh_view() -> None:
         """Push the render window to the browser if the view is mounted."""
@@ -275,6 +276,7 @@ def run_viewer(
         )
         state.status_ok = True
         state.has_scene = True
+        scene.set_atom_scale(float(state.atom_scale or 1.0))
         scene.set_visible("box", bool(state.show_box))
         scene.set_visible("outlines", bool(state.show_outlines))
         refresh_view()
@@ -300,6 +302,11 @@ def run_viewer(
     @state.change("show_outlines")
     def _on_show_outlines(show_outlines: bool, **_kwargs: object) -> None:
         scene.set_visible("outlines", bool(show_outlines))
+        refresh_view()
+
+    @state.change("atom_scale")
+    def _on_atom_scale(atom_scale: float, **_kwargs: object) -> None:
+        scene.set_atom_scale(float(atom_scale or 1.0))
         refresh_view()
 
     @ctrl.add("open_run")
@@ -360,6 +367,18 @@ def run_viewer(
                 label="Subset",
                 density="compact",
                 hide_details=True,
+            )
+            v3.VDivider(vertical=True, classes="mx-2")
+            v3.VSlider(
+                v_model=("atom_scale",),
+                min=0.2,
+                max=2.0,
+                step=0.05,
+                label="Atom size",
+                thumb_label="always",
+                density="compact",
+                classes="ml-2",
+                style="max-width: 170px;",
             )
             v3.VSpacer()
             v3.VBtn(

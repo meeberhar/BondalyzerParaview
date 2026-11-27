@@ -279,3 +279,25 @@ rendering crashes.  BoxViewer's scene builder renders cleanly under pvpython.
 - `pvpython BoxViewer.py Arwen/Arwen_TS.run densftest.text` → prints the
   fallback notice + status line, window opens and stays alive.
 - venv `--native` → same, with trame installed.
+
+---
+
+## 2026-11-26 — BoxViewer: atom-size slider
+
+- `SceneActors` now records `(vtkGlyph3D, base_scale_factor)` for every
+  sphere-glyph actor (atoms and subset outlines) and exposes
+  `set_atom_scale(factor)` / `atom_scale`; the factor multiplies each
+  element's CPK base diameter, so relative sizes are preserved.  Bonds and
+  the box are untouched.
+- trame toolbar: `VSlider` bound to state key `atom_scale` (0.2–2.0,
+  step 0.05, `thumb_label="always"`); `@state.change("atom_scale")` calls
+  `scene.set_atom_scale` + `view.update`.  `rebuild()` re-applies the
+  current slider value to the fresh scene.
+- Tests: 4 new in `test_scene.py` (default 1.0, factor applied to all
+  glyphs, single-atom bounds double with the scale, rescale after
+  `clear_scene` is a no-op).  Suite: 166 passed.
+- Verified live: slider at 1.50 grows balls + cyan shells, 0.50 shrinks
+  them; bonds/box unchanged; server stable.
+- Note: glyph bounds include atom-center spread, so the bounds-doubling
+  test uses a single-atom selection (outline glyph) where width == sphere
+  diameter.

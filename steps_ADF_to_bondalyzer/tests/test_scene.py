@@ -197,3 +197,63 @@ def test_real_deck_scene(arwen_deck: Path) -> None:
     assert len(scene.outlines) == 2  # B, C
     assert len(scene.bonds) == 1
     assert renderer.GetActors().GetNumberOfItems() == len(scene.all())
+
+
+def test_atom_scale_defaults_to_one(scene_inputs: tuple) -> None:
+    """A freshly built scene reports scale 1.0 (CPK sizes)."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    assert scene.atom_scale == 1.0
+
+
+def test_set_atom_scale_scales_glyphs(scene_inputs: tuple) -> None:
+    """set_atom_scale multiplies every atom/outline glyph factor."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    base_factors = [glyph.GetScaleFactor() for glyph, _ in scene._glyphs]
+    assert base_factors and all(f > 0 for f in base_factors)
+
+    scene.set_atom_scale(2.0)
+    assert scene.atom_scale == 2.0
+    for (glyph, base), before in zip(scene._glyphs, base_factors):
+        assert glyph.GetScaleFactor() == pytest.approx(base * 2.0)
+        assert base == pytest.approx(before)
+
+    scene.set_atom_scale(0.5)
+    for glyph, base in scene._glyphs:
+        assert glyph.GetScaleFactor() == pytest.approx(base * 0.5)
+
+
+def test_set_atom_scale_changes_glyph_geometry(mini_deck: Path) -> None:
+    """For a single atom, the glyph bounds width equals the sphere diameter."""
+    geometry = parse_runfile(mini_deck)
+    setup = parse_setup_text("atom list = 1\nv1 = 1 0 0\nv2 = 0 1 0\nv3 = 0 0 1\n")
+    selection = parse_atom_list(setup.atom_list, geometry)
+    box = compute_box(selection.atoms, setup.v1, setup.v2, setup.v3, pad=setup.pad)
+    bonds, _source = resolve_bonds(geometry)
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+
+    # First outline glyph is the single selected C atom (one point).
+    glyph = scene._glyphs[len(scene.atoms)][0]
+    glyph.Update()
+    bounds = glyph.GetOutput().GetBounds()
+    width_before = bounds[1] - bounds[0]
+
+    scene.set_atom_scale(2.0)
+    glyph.Update()
+    bounds = glyph.GetOutput().GetBounds()
+    width_after = bounds[1] - bounds[0]
+    assert width_after == pytest.approx(2.0 * width_before)
+
+
+def test_scale_survives_clear_scene(scene_inputs: tuple) -> None:
+    """clear_scene drops glyph handles; rescaling afterwards is a no-op."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    clear_scene(renderer, scene)
+    scene.set_atom_scale(1.5)  # must not raise
+    assert scene.atom_scale == 1.5

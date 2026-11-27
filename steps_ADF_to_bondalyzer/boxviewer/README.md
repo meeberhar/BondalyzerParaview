@@ -47,6 +47,8 @@ forces the window even when trame is installed.
   oriented along the normalised `v1/v2/v3`.
 - **Subset**: selected atoms get a cyan shell; the **Subset** switch shows
   only them (plus the box).
+- **Atom size**: toolbar slider (0.2–2.0, default 1.0) scales the atom and
+  outline spheres; bonds and the box keep their size.
 
 ## Modules
 

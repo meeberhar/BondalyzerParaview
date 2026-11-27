@@ -84,6 +84,10 @@ class SceneActors:
     bonds: list[vtkActor] = field(default_factory=list)
     outlines: list[vtkActor] = field(default_factory=list)
     box: list[vtkActor] = field(default_factory=list)
+    # (glyph filter, base scale factor) for every sphere-glyph actor, so
+    # :meth:`set_atom_scale` can rescale atoms and outlines together.
+    _glyphs: list[tuple[vtkGlyph3D, float]] = field(default_factory=list)
+    _scale: float = 1.0
 
     def all(self) -> list[vtkActor]:
         """Return every actor in the scene."""
@@ -99,6 +103,22 @@ class SceneActors:
             raise KeyError(f"unknown actor group {group!r}")
         for actor in getattr(self, group):
             actor.SetVisibility(bool(visible))
+
+    def set_atom_scale(self, factor: float) -> None:
+        """Scale all atom (and outline) spheres by ``factor`` relative to CPK.
+
+        Args:
+            factor: Multiplier applied to each glyph's base diameter; 1.0 is
+                the default covalent-radius rendering.
+        """
+        self._scale = float(factor)
+        for glyph, base in self._glyphs:
+            glyph.SetScaleFactor(base * self._scale)
+
+    @property
+    def atom_scale(self) -> float:
+        """The current atom size multiplier (1.0 = CPK default)."""
+        return self._scale
 
 
 def _atom_scale(atom: Atom) -> float:
@@ -119,8 +139,8 @@ def _sphere_glyph_actor(
     scale: float,
     color: tuple[float, float, float],
     outline: bool,
-) -> vtkActor:
-    """Return a sphere-glyph actor over ``atoms``.
+) -> tuple[vtkActor, vtkGlyph3D]:
+    """Return a sphere-glyph actor over ``atoms`` and its glyph filter.
 
     Args:
         atoms: Atoms to mark (positions are read from ``atom.xyz``).
@@ -162,7 +182,7 @@ def _sphere_glyph_actor(
         prop.SetDiffuse(0.75)
         prop.SetSpecular(0.5)
         prop.SetSpecularPower(40)
-    return actor
+    return actor, glyph
 
 
 def _lines_actor(
@@ -235,14 +255,16 @@ def build_scene(
     # Atoms: one actor per element so each CPK color is a plain actor color.
     for symbol, atoms in _group_by_element(geometry.atoms).items():
         red, green, blue = get_cpk_color(symbol)
-        actor = _sphere_glyph_actor(
+        base_scale = _atom_scale(atoms[0])
+        actor, glyph = _sphere_glyph_actor(
             atoms,
-            scale=_atom_scale(atoms[0]),
+            scale=base_scale,
             color=(red / 255.0, green / 255.0, blue / 255.0),
             outline=False,
         )
         renderer.AddActor(actor)
         scene.atoms.append(actor)
+        scene._glyphs.append((glyph, base_scale))
 
     # Bonds: line segments between bonded atoms, as tubes.
     if bonds:
@@ -265,14 +287,16 @@ def build_scene(
     # Subset outlines: enlarged cyan silhouettes, grouped by element so the
     # enlargement follows each element's atom scale.
     for symbol, atoms in _group_by_element(selection.atoms).items():
-        actor = _sphere_glyph_actor(
+        base_scale = OUTLINE_SCALE * _atom_scale(atoms[0])
+        actor, glyph = _sphere_glyph_actor(
             atoms,
-            scale=OUTLINE_SCALE * _atom_scale(atoms[0]),
+            scale=base_scale,
             color=OUTLINE_COLOR,
             outline=True,
         )
         renderer.AddActor(actor)
         scene.outlines.append(actor)
+        scene._glyphs.append((glyph, base_scale))
 
     # Box: 12 edges of the fitted box.
     corners = box.corners()
@@ -295,3 +319,4 @@ def clear_scene(renderer: vtkRenderer, scene: SceneActors) -> None:
     scene.bonds.clear()
     scene.outlines.clear()
     scene.box.clear()
+    scene._glyphs.clear()
