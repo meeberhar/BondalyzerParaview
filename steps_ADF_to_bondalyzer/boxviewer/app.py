@@ -10,6 +10,7 @@ comes from :mod:`boxviewer.scene`, and all file parsing from the
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -36,7 +37,7 @@ from boxviewer.scene import SceneActors, build_scene, clear_scene
 
 try:
     from trame.app import get_server
-    from trame.ui.vuetify3 import SinglePageLayout
+    from trame.ui.vuetify3 import SinglePageWithDrawerLayout
     from trame.widgets import html
     from trame.widgets import vuetify3 as v3
     from trame.widgets.vtk import VtkLocalView
@@ -51,6 +52,25 @@ __all__ = [
     "open_native_file_dialog",
     "run_viewer",
 ]
+
+#: Actor groups the drawer offers a visibility switch for, as
+#: ``(state key, group name, label, on icon, off icon)``.
+VISIBILITY_SWITCHES: tuple[tuple[str, str, str, str, str], ...] = (
+    ("show_atoms", "atoms", "Atoms", "mdi-circle", "mdi-circle-outline"),
+    ("show_bonds", "bonds", "Bonds", "mdi-link", "mdi-link-variant-off"),
+    ("show_outlines", "outlines", "Subset", "mdi-target", "mdi-target-variant"),
+    ("show_box", "box", "Box", "mdi-cube-outline", "mdi-cube-off-outline"),
+)
+
+#: Atom-size slider range (multiplier on the CPK/covalent sphere size).
+ATOM_SCALE_MIN: float = 0.2
+ATOM_SCALE_MAX: float = 2.0
+ATOM_SCALE_STEP: float = 0.05
+
+#: Seconds a slider drag must be quiet before the scene is pushed to the
+#: browser.  Each push re-tessellates and re-streams the glyph geometry, so
+#: coalescing the drag events keeps the slider responsive.
+VIEW_PUSH_DEBOUNCE_S: float = 0.12
 
 #: Errors that are shown in the status bar instead of raised to the user.
 _USER_ERRORS = (
@@ -235,8 +255,8 @@ def run_viewer(
     state.status_text = "No scene loaded"
     state.status_ok = True
     state.has_scene = False
-    state.show_box = True
-    state.show_outlines = True
+    for state_key, *_rest in VISIBILITY_SWITCHES:
+        setattr(state, state_key, True)
     state.atom_scale = 1.0
 
     def refresh_view() -> None:
@@ -247,6 +267,41 @@ def run_viewer(
                 update()
             except Exception:
                 pass
+
+    push_timer: dict[str, asyncio.TimerHandle | None] = {"handle": None}
+
+    def schedule_view_push(delay: float = VIEW_PUSH_DEBOUNCE_S) -> None:
+        """Coalesce a burst of updates (a slider drag) into one scene push.
+
+        Every push re-tessellates the glyphs and re-streams the geometry, so
+        pushing on each of the dozens of drag events makes the slider feel
+        dead.  The push runs once the value has been quiet for ``delay``.
+        Outside the server event loop (e.g. during startup) the push is
+        immediate.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            refresh_view()
+            return
+        pending = push_timer["handle"]
+        if pending is not None:
+            pending.cancel()
+        push_timer["handle"] = loop.call_later(delay, _flush_view_push)
+
+    def _flush_view_push() -> None:
+        """Run the debounced push."""
+        push_timer["handle"] = None
+        refresh_view()
+
+    def apply_visibility() -> None:
+        """Push every visibility switch in the drawer onto the scene."""
+        scene.set_group_visibility(
+            {
+                group: bool(getattr(state, state_key))
+                for state_key, group, *_rest in VISIBILITY_SWITCHES
+            }
+        )
 
     def rebuild() -> None:
         """Reload both files and rebuild the scene, reporting via status."""
@@ -277,8 +332,7 @@ def run_viewer(
         state.status_ok = True
         state.has_scene = True
         scene.set_atom_scale(float(state.atom_scale or 1.0))
-        scene.set_visible("box", bool(state.show_box))
-        scene.set_visible("outlines", bool(state.show_outlines))
+        apply_visibility()
         refresh_view()
 
     def pick(kind: str) -> None:
@@ -294,20 +348,22 @@ def run_viewer(
             setattr(state, f"{kind}_file", chosen)
             rebuild()
 
-    @state.change("show_box")
-    def _on_show_box(show_box: bool, **_kwargs: object) -> None:
-        scene.set_visible("box", bool(show_box))
-        refresh_view()
+    def make_visibility_handler(state_key: str, group: str) -> Callable[..., None]:
+        """Return the ``state.change`` handler for one visibility switch."""
 
-    @state.change("show_outlines")
-    def _on_show_outlines(show_outlines: bool, **_kwargs: object) -> None:
-        scene.set_visible("outlines", bool(show_outlines))
-        refresh_view()
+        def _handler(**_kwargs: object) -> None:
+            scene.set_visible(group, bool(getattr(state, state_key)))
+            refresh_view()
+
+        return _handler
+
+    for _key, _group, _label, _on, _off in VISIBILITY_SWITCHES:
+        state.change(_key)(make_visibility_handler(_key, _group))
 
     @state.change("atom_scale")
     def _on_atom_scale(atom_scale: float, **_kwargs: object) -> None:
         scene.set_atom_scale(float(atom_scale or 1.0))
-        refresh_view()
+        schedule_view_push()
 
     @ctrl.add("open_run")
     def _on_open_run() -> None:
@@ -326,10 +382,9 @@ def run_viewer(
         renderer.ResetCamera()
         refresh_view()
 
-    with SinglePageLayout(server) as layout:
-        layout.title.set_text("BoxViewer - molecule + densf box")
+    with SinglePageWithDrawerLayout(server, show_drawer=True, width=300) as layout:
+        layout.title.set_text("BoxViewer")
         with layout.toolbar:
-            v3.VSpacer()
             v3.VBtn(
                 "Open .run",
                 variant="outlined",
@@ -351,35 +406,6 @@ def run_viewer(
                 prepend_icon="mdi-refresh",
                 click=ctrl.reload_scene,
             )
-            v3.VDivider(vertical=True, classes="mx-2")
-            v3.VSwitch(
-                v_model=("show_box",),
-                on_icon="mdi-cube-outline",
-                off_icon="mdi-cube-off-outline",
-                label="Box",
-                density="compact",
-                hide_details=True,
-            )
-            v3.VSwitch(
-                v_model=("show_outlines",),
-                on_icon="mdi-target",
-                off_icon="mdi-target-variant",
-                label="Subset",
-                density="compact",
-                hide_details=True,
-            )
-            v3.VDivider(vertical=True, classes="mx-2")
-            v3.VSlider(
-                v_model=("atom_scale",),
-                min=0.2,
-                max=2.0,
-                step=0.05,
-                label="Atom size",
-                thumb_label="always",
-                density="compact",
-                classes="ml-2",
-                style="max-width: 170px;",
-            )
             v3.VSpacer()
             v3.VBtn(
                 icon="mdi-camera-retake",
@@ -388,6 +414,59 @@ def run_viewer(
                 tooltip="Reset camera",
                 click=ctrl.reset_camera,
             )
+        with layout.drawer:
+            with html.Div(classes="pa-3"):
+                v3.VListSubheader("Display", classes="px-0 text-uppercase")
+                for _key, _group, label, on_icon, off_icon in VISIBILITY_SWITCHES:
+                    v3.VSwitch(
+                        v_model=(_key,),
+                        on_icon=on_icon,
+                        off_icon=off_icon,
+                        label=label,
+                        color="primary",
+                        density="compact",
+                        hide_details=True,
+                    )
+                v3.VDivider(classes="my-3")
+                v3.VListSubheader("Atom size", classes="px-0 text-uppercase")
+                # No inline `label`: the label above the slider keeps the full
+                # drawer width for the track, so the thumb is easy to grab.
+                v3.VSlider(
+                    v_model=("atom_scale",),
+                    min=ATOM_SCALE_MIN,
+                    max=ATOM_SCALE_MAX,
+                    step=ATOM_SCALE_STEP,
+                    color="primary",
+                    thumb_label="always",
+                    density="compact",
+                    hide_details=True,
+                    classes="mt-4",
+                )
+                html.Div(
+                    v_text="'x' + Number(atom_scale).toFixed(2) + ' of CPK radii'",
+                    classes="text-caption text-grey mt-1",
+                )
+                v3.VDivider(classes="my-3")
+                v3.VListSubheader("Files", classes="px-0 text-uppercase")
+                html.Div(
+                    v_text="run_file || 'no .run file'",
+                    classes="text-caption text-grey text-truncate",
+                    title=("run_file",),
+                )
+                html.Div(
+                    v_text="setup_file || 'no parameter file'",
+                    classes="text-caption text-grey text-truncate",
+                    title=("setup_file",),
+                )
+                v3.VDivider(classes="my-3")
+                v3.VBtn(
+                    "Reset camera",
+                    variant="outlined",
+                    size="small",
+                    block=True,
+                    prepend_icon="mdi-camera-retake",
+                    click=ctrl.reset_camera,
+                )
         with layout.content:
             with html.Div(style="position: relative; width: 100%; height: 100%;"):
                 # VtkLocalView streams the scene geometry to the browser and

@@ -139,6 +139,21 @@ def test_visibility_toggles(scene_inputs: tuple) -> None:
         scene.set_visible("nope", True)
 
 
+def test_set_group_visibility_applies_map(scene_inputs: tuple) -> None:
+    """A visibility map is applied to every named group at once."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    scene.set_group_visibility({"atoms": False, "bonds": False, "box": True})
+    assert all(actor.GetVisibility() == 0 for actor in scene.atoms)
+    assert all(actor.GetVisibility() == 0 for actor in scene.bonds)
+    assert all(actor.GetVisibility() == 1 for actor in scene.box)
+    # Groups absent from the map keep their state.
+    assert all(actor.GetVisibility() == 1 for actor in scene.outlines)
+    with pytest.raises(KeyError):
+        scene.set_group_visibility({"nope": True})
+
+
 def test_outline_actors_use_frontface_culling(scene_inputs: tuple) -> None:
     """The cyan outline trick relies on front-face culling being on."""
     geometry, selection, box, bonds = scene_inputs

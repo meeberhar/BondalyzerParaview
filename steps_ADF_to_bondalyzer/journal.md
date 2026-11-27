@@ -301,3 +301,50 @@ rendering crashes.  BoxViewer's scene builder renders cleanly under pvpython.
 - Note: glyph bounds include atom-center spread, so the bounds-doubling
   test uses a single-atom selection (outline glyph) where width == sphere
   diameter.
+
+---
+
+## 2026-11-26 — BoxViewer: slider fix + left options drawer
+
+### Symptom
+
+The atom-size slider "was not responding", and the toolbar was getting
+crowded.
+
+### Diagnosis (live, with Playwright against the running server)
+
+- The toolbar `VSlider` was squeezed to a **35 px track** (the inline
+  "Atom size" label + `max-width: 170px` + flex toolbar).  Grabbing a 20 px
+  thumb inside a 35 px track is nearly impossible, so the widget read as
+  dead; keyboard/drag worked when hit precisely.
+- Each `state.change("atom_scale")` pushed a full scene update
+  synchronously; measured cost ~10-20 ms per push (glyph re-tessellation +
+  geometry stream), which adds lag during drags.
+
+### Fix
+
+- `app.py`: switched `SinglePageLayout` -> `SinglePageWithDrawerLayout`
+  (300 px, starts open, hamburger toggles it).  The drawer holds a
+  **Display** section (Atoms / Bonds / Subset / Box switches, from the new
+  `VISIBILITY_SWITCHES` table), the **Atom size** slider (full drawer
+  width: 244 px track, ~7x easier to grab), a live `x1.00 of CPK radii`
+  readout, the loaded **Files** paths, and **Reset camera**.  The toolbar
+  keeps Open .run / Open setup / Reload + camera button, leaving room for
+  future options.
+- Slider pushes are now **debounced** (`schedule_view_push`,
+  `VIEW_PUSH_DEBOUNCE_S = 0.12`): the glyph scale applies immediately
+  server-side, and the browser push is coalesced via
+  `asyncio.loop.call_later` so a drag triggers one scene stream.
+- New `SceneActors.set_group_visibility(map)` applies the whole switch
+  state after a rebuild (replaces the per-group calls for box/outlines;
+  atoms/bonds switches are new).
+- Tests: `test_set_group_visibility_applies_map` (test_scene.py) and
+  `tests/test_app_ui.py` (switch table maps to real scene groups, slider
+  range brackets 1.0).  Suite: 171 passed.
+
+### Verified live
+
+Track click, thumb drag, keyboard arrows, and rapid drag bursts all move
+the slider and the scene (balls + cyan shells scale, bonds/box unchanged);
+switches hide/show each group; Reload re-applies scale + visibility;
+server stable.

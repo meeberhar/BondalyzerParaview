@@ -104,6 +104,20 @@ class SceneActors:
         for actor in getattr(self, group):
             actor.SetVisibility(bool(visible))
 
+    def set_group_visibility(self, visible: dict[str, bool]) -> None:
+        """Apply a whole visibility map at once (used when a scene is rebuilt).
+
+        Args:
+            visible: Mapping of group name (``atoms``/``bonds``/``outlines``/
+                ``box``) to its desired visibility.  Groups absent from the
+                map keep their current state.
+
+        Raises:
+            KeyError: If a key is not a known group name.
+        """
+        for group, flag in visible.items():
+            self.set_visible(group, bool(flag))
+
     def set_atom_scale(self, factor: float) -> None:
         """Scale all atom (and outline) spheres by ``factor`` relative to CPK.
 

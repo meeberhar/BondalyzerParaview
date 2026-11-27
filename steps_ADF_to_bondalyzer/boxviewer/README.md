@@ -15,7 +15,6 @@ uv run python BoxViewer.py Arwen/Arwen_TS.run densftest.text
 A browser opens with the scene. Both paths are optional — the toolbar's
 **Open .run** / **Open setup** buttons pick files at runtime, **Reload**
 re-reads both from disk (handy while editing `densftest.text`).
-
 Flags: `--server` (browser stays closed), `--port PORT`, `--native`
 (native desktop VTK window instead of the web app).
 
@@ -39,6 +38,10 @@ forces the window even when trame is installed.
 
 ## What you see
 
+- **Left drawer** (collapsible with the hamburger icon): visibility
+  switches for **Atoms / Bonds / Subset / Box**, the **Atom size** slider,
+  the paths of the loaded files, and a **Reset camera** button. The top
+  bar keeps the file buttons so there is room for future options.
 - **Atoms**: spheres at covalent radii (Cordero), CPK colours.
 - **Bonds**: tubes from the deck's `BondOrders` block when present,
   otherwise a geometric cutoff (1.15 x sum of covalent radii). The status
@@ -47,8 +50,10 @@ forces the window even when trame is installed.
   oriented along the normalised `v1/v2/v3`.
 - **Subset**: selected atoms get a cyan shell; the **Subset** switch shows
   only them (plus the box).
-- **Atom size**: toolbar slider (0.2–2.0, default 1.0) scales the atom and
-  outline spheres; bonds and the box keep their size.
+- **Atom size**: drawer slider (0.2–2.0, default 1.0) scales the atom and
+  outline spheres; bonds and the box keep their size. The scene push is
+  debounced (~0.12 s after the drag settles) so dragging stays smooth —
+  each push re-tessellates and re-streams the glyph geometry.
 
 ## Modules
 
@@ -57,7 +62,7 @@ forces the window even when trame is installed.
 | `style.py` | Covalent radii, CPK colours, scales, box/outline colours.  |
 | `bonds.py` | `BondOrders` parsing, geometric fallback, `resolve_bonds`. |
 | `scene.py` | Pure VTK scene builder (headless-testable, no trame).      |
-| `app.py`   | trame application: layout, toolbar, file dialogs, status.  |
+| `app.py`   | trame application: toolbar, left drawer, file dialogs, status. |
 | `native.py`| Native desktop VTK window fallback (no trame / `--native`). |
 
 Geometry, setup-file parsing, and box maths are reused from `boxmaker/`.
