@@ -128,6 +128,7 @@ class SceneActors:
         self._scale = float(factor)
         for glyph, base in self._glyphs:
             glyph.SetScaleFactor(base * self._scale)
+            glyph.Update()
 
     @property
     def atom_scale(self) -> float:

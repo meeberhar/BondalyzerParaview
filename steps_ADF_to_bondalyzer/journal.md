@@ -348,3 +348,30 @@ Track click, thumb drag, keyboard arrows, and rapid drag bursts all move
 the slider and the scene (balls + cyan shells scale, bonds/box unchanged);
 switches hide/show each group; Reload re-applies scale + visibility;
 server stable.
+
+---
+
+## 2026-11-27 — BoxViewer: wire controls to rebuilt scene
+
+### Symptom
+
+The drawer displayed and accepted slider/switch changes, but those controls did
+not affect the rendered molecule.
+
+### Diagnosis and fix
+
+- `rebuild()` added actors to the renderer but discarded the `SceneActors`
+  returned by `build_scene()`.  The app-level `scene` handle therefore stayed
+  empty, so atom scaling and visibility callbacks had no actors to update.
+- `rebuild()` now replaces the captured handle with the newly built scene.
+  Existing scale and visibility settings are then applied to the live actors.
+- `SceneActors.set_atom_scale()` explicitly updates each glyph filter before
+  the local view serializes its geometry.  `refresh_view()` no longer silently
+  discards view-update errors.
+
+### Verification
+
+- Live BoxViewer: moving the slider to 2.00 visibly enlarges the atoms and
+  subset shells; switching Atoms off hides atoms while leaving other groups
+  visible.
+- Targeted tests: 21 passed; Ruff and mypy passed.

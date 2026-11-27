@@ -263,10 +263,7 @@ def run_viewer(
         """Push the render window to the browser if the view is mounted."""
         update: Callable[[], None] | None = getattr(ctrl, "view_update", None)
         if callable(update):
-            try:
-                update()
-            except Exception:
-                pass
+            update()
 
     push_timer: dict[str, asyncio.TimerHandle | None] = {"handle": None}
 
@@ -305,6 +302,7 @@ def run_viewer(
 
     def rebuild() -> None:
         """Reload both files and rebuild the scene, reporting via status."""
+        nonlocal scene
         run_text, setup_text = state.run_file, state.setup_file
         if not run_text or not setup_text:
             state.status_text = "Load a .run file and a parameter file"
@@ -316,7 +314,7 @@ def run_viewer(
                 Path(run_text), Path(setup_text)
             )
             clear_scene(renderer, scene)
-            build_scene(renderer, geometry, selection, box, bonds)
+            scene = build_scene(renderer, geometry, selection, box, bonds)
         except _USER_ERRORS as exc:
             state.status_text = f"Error: {exc}"
             state.status_ok = False
