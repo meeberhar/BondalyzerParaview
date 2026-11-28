@@ -25,7 +25,6 @@ from boxmaker.runfile import Atom, RunfileError, RunfileGeometry, parse_runfile
 from boxmaker.setupfile import Setup, SetupFileError, parse_setup
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
-from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
 from vtkmodules.vtkRenderingCore import (
     vtkRenderer,
     vtkRenderWindow,
@@ -33,7 +32,12 @@ from vtkmodules.vtkRenderingCore import (
 )
 
 from boxviewer.bonds import resolve_bonds
-from boxviewer.scene import SceneActors, build_scene, clear_scene
+from boxviewer.scene import (
+    SceneActors,
+    build_scene,
+    clear_scene,
+    create_orientation_widget,
+)
 
 try:
     from trame.app import get_server
@@ -304,15 +308,7 @@ def _init_render_context() -> tuple[
     interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
     interactor.Initialize()
 
-    axes = vtkAxesActor()
-    axes.SetShaftTypeToCylinder()
-    axes.SetCylinderRadius(0.03)
-    widget = vtkOrientationMarkerWidget()
-    widget.SetOrientationMarker(axes)
-    widget.SetInteractor(interactor)
-    widget.SetViewport(0.85, 0.85, 0.99, 0.99)
-    widget.SetEnabled(1)
-    widget.InteractiveOff()
+    widget = create_orientation_widget(interactor)
     return renderer, render_window, interactor, widget
 
 
@@ -667,6 +663,17 @@ def run_viewer(
                     click=(ctrl.atom_clicked, "[$event]"),
                 )
                 ctrl.view_update = view.update
+                with html.Div(
+                    style=(
+                        "position: absolute; top: 26%; right: 1%; width: 25%;"
+                        "display: flex; justify-content: space-around;"
+                        "font-weight: 700; text-shadow: 0 1px 3px #000;"
+                        "pointer-events: none;"
+                    )
+                ):
+                    html.Span("x", style="color: #ff0000;")
+                    html.Span("y", style="color: #ffff00;")
+                    html.Span("z", style="color: #008000;")
         with layout.footer:
             html.Div(
                 v_text="status_text",

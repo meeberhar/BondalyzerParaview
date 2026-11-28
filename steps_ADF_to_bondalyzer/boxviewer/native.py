@@ -15,7 +15,6 @@ from pathlib import Path
 
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
-from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
 from vtkmodules.vtkRenderingCore import (
     vtkRenderer,
     vtkRenderWindow,
@@ -23,7 +22,7 @@ from vtkmodules.vtkRenderingCore import (
 )
 
 from boxviewer.app import _USER_ERRORS, load_scene_inputs
-from boxviewer.scene import SceneActors, build_scene
+from boxviewer.scene import SceneActors, build_scene, create_orientation_widget
 
 __all__ = ["NativeScene", "create_native_scene", "run_native_window"]
 
@@ -90,15 +89,7 @@ def create_native_scene(run_path: Path, setup_path: Path) -> NativeScene:
     interactor.SetRenderWindow(render_window)
     interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
 
-    axes = vtkAxesActor()
-    axes.SetShaftTypeToCylinder()
-    axes.SetCylinderRadius(0.03)
-    widget = vtkOrientationMarkerWidget()
-    widget.SetOrientationMarker(axes)
-    widget.SetInteractor(interactor)
-    widget.SetViewport(0.85, 0.85, 0.99, 0.99)
-    widget.SetEnabled(1)
-    widget.InteractiveOff()
+    widget = create_orientation_widget(interactor)
 
     scene = SceneActors()
     build_scene(renderer, geometry, selection, box, bonds)

@@ -43,6 +43,9 @@ forces the window even when trame is installed.
   the paths of the loaded files, and a **Reset camera** button. The top
   bar keeps the file buttons so there is room for future options.
 - **Atoms**: spheres at covalent radii (Cordero), CPK colours.
+- **Coordinate widget**: the larger upper-right axes marker is accompanied by
+  an **x / y / z** color key in the browser; the native VTK window labels the
+  axes directly.
 - **Click selection**: click an atom sphere to add it to or remove it from the
   live atom list. The fitted box and cyan subset shells update immediately.
   Removing the last selected atom restores the full molecule. The selection is

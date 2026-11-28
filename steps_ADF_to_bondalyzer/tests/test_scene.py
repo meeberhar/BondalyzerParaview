@@ -10,12 +10,24 @@ from boxmaker.box import compute_box
 from boxmaker.runfile import parse_runfile
 from boxmaker.setupfile import parse_setup_text
 from boxviewer.bonds import resolve_bonds
-from boxviewer.scene import BOX_EDGES, SceneActors, build_scene, clear_scene
+from boxviewer.scene import (
+    BOX_EDGES,
+    ORIENTATION_WIDGET_VIEWPORT,
+    SceneActors,
+    build_scene,
+    clear_scene,
+    create_orientation_widget,
+)
 from boxviewer.style import BOND_TUBE_RADIUS
 from vtkmodules.vtkCommonDataModel import vtkPolyData
 from vtkmodules.vtkFiltersCore import vtkGlyph3D, vtkTubeFilter
 from vtkmodules.vtkFiltersSources import vtkSphereSource
-from vtkmodules.vtkRenderingCore import vtkActor, vtkRenderer
+from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
+from vtkmodules.vtkRenderingCore import (
+    vtkActor,
+    vtkRenderer,
+    vtkRenderWindowInteractor,
+)
 
 SETUP_TEXT = "atom list = 1-3\nv1 = 1 0 0\nv2 = 0 1 0\nv3 = 0 0 1\npad = 1.0\n"
 
@@ -120,6 +132,21 @@ def test_only_atom_actors_are_pickable(scene_inputs: tuple) -> None:
     assert all(not actor.GetPickable() for actor in scene.bonds)
     assert all(not actor.GetPickable() for actor in scene.outlines)
     assert all(not actor.GetPickable() for actor in scene.box)
+
+
+def test_orientation_widget_is_larger_and_axes_are_lowercase() -> None:
+    """The upper-right coordinate widget is larger and labels x, y, and z."""
+    interactor = vtkRenderWindowInteractor()
+    widget = create_orientation_widget(interactor)
+    axes = widget.GetOrientationMarker()
+    assert isinstance(axes, vtkAxesActor)
+    assert axes.GetXAxisLabelText() == "x"
+    assert axes.GetYAxisLabelText() == "y"
+    assert axes.GetZAxisLabelText() == "z"
+    assert widget.GetViewport() == pytest.approx(ORIENTATION_WIDGET_VIEWPORT)
+    assert ORIENTATION_WIDGET_VIEWPORT[2] - ORIENTATION_WIDGET_VIEWPORT[0] == 0.25
+    assert ORIENTATION_WIDGET_VIEWPORT[3] - ORIENTATION_WIDGET_VIEWPORT[1] == 0.25
+    widget.SetEnabled(0)
 
 
 def test_box_edges_are_a_closed_hexahedron() -> None:

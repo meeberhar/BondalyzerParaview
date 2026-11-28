@@ -412,3 +412,14 @@ BoxViewer README. Targeted scene tests, Ruff, and mypy pass.
   and confirmed the selected labels and box dimensions updated.
 - Validation: 178 BoxViewer/BoxMaker tests passed; Ruff, mypy, and
   `git diff --check` passed.
+
+---
+
+## 2026-11-28 — BoxViewer: enlarge and label coordinate widget
+
+Expanded the upper-right axes marker from a 14% to a 25% viewport square and
+set the axis captions to lowercase `x`, `y`, and `z`. Centralized widget
+construction so both Trame and native BoxViewer modes use the same size. Since
+vtk.js does not render `vtkAxesActor` captions in the browser, added an x/y/z
+color key directly below its marker in the Trame view; the native VTK window
+retains the axis captions. Added a unit test for marker dimensions and labels.

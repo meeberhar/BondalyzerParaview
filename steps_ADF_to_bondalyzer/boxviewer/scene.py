@@ -27,10 +27,13 @@ from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 from vtkmodules.vtkFiltersCore import vtkGlyph3D, vtkTubeFilter
 from vtkmodules.vtkFiltersSources import vtkSphereSource
+from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
+from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkPolyDataMapper,
     vtkRenderer,
+    vtkRenderWindowInteractor,
 )
 
 from boxviewer.style import (
@@ -45,7 +48,14 @@ from boxviewer.style import (
     get_cpk_color,
 )
 
-__all__ = ["BOX_EDGES", "SceneActors", "build_scene", "clear_scene"]
+__all__ = [
+    "BOX_EDGES",
+    "ORIENTATION_WIDGET_VIEWPORT",
+    "SceneActors",
+    "build_scene",
+    "clear_scene",
+    "create_orientation_widget",
+]
 
 #: The 12 edges of a hexahedron as corner-index pairs, matching the corner
 #: order of :meth:`boxmaker.box.Box.corners`
@@ -67,6 +77,42 @@ BOX_EDGES: tuple[tuple[int, int], ...] = (
 
 #: Sphere tessellation, same as trame_viewer.
 _SPHERE_RESOLUTION: int = 24
+
+# The 25% square view occupies the upper-right corner of the viewer.
+ORIENTATION_WIDGET_VIEWPORT: tuple[float, float, float, float] = (
+    0.74,
+    0.74,
+    0.99,
+    0.99,
+)
+
+
+def create_orientation_widget(
+    interactor: vtkRenderWindowInteractor,
+) -> vtkOrientationMarkerWidget:
+    """Create the upper-right coordinate widget with lowercase axis labels.
+
+    Args:
+        interactor: Render-window interactor used by the widget.
+
+    Returns:
+        An enabled, non-interactive orientation widget. The 25% viewport
+        square is larger and easier to read than VTK's default-sized marker.
+    """
+    axes = vtkAxesActor()
+    axes.SetShaftTypeToCylinder()
+    axes.SetCylinderRadius(0.03)
+    axes.SetXAxisLabelText("x")
+    axes.SetYAxisLabelText("y")
+    axes.SetZAxisLabelText("z")
+
+    widget = vtkOrientationMarkerWidget()
+    widget.SetOrientationMarker(axes)
+    widget.SetInteractor(interactor)
+    widget.SetViewport(*ORIENTATION_WIDGET_VIEWPORT)
+    widget.SetEnabled(1)
+    widget.InteractiveOff()
+    return widget
 
 
 @dataclass
