@@ -663,17 +663,6 @@ def run_viewer(
                     click=(ctrl.atom_clicked, "[$event]"),
                 )
                 ctrl.view_update = view.update
-                with html.Div(
-                    style=(
-                        "position: absolute; top: 26%; right: 1%; width: 25%;"
-                        "display: flex; justify-content: space-around;"
-                        "font-weight: 700; text-shadow: 0 1px 3px #000;"
-                        "pointer-events: none;"
-                    )
-                ):
-                    html.Span("x", style="color: #ff0000;")
-                    html.Span("y", style="color: #ffff00;")
-                    html.Span("z", style="color: #008000;")
         with layout.footer:
             html.Div(
                 v_text="status_text",

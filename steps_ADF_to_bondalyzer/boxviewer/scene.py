@@ -23,18 +23,20 @@ from dataclasses import dataclass, field
 from boxmaker.atoms import AtomSelection
 from boxmaker.box import Box
 from boxmaker.runfile import Atom, RunfileGeometry
-from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints, vtkUnsignedCharArray
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
-from vtkmodules.vtkFiltersCore import vtkGlyph3D, vtkTubeFilter
-from vtkmodules.vtkFiltersSources import vtkSphereSource
+from vtkmodules.vtkCommonTransforms import vtkTransform
+from vtkmodules.vtkFiltersCore import vtkAppendPolyData, vtkGlyph3D, vtkTubeFilter
+from vtkmodules.vtkFiltersGeneral import vtkTransformFilter
+from vtkmodules.vtkFiltersSources import vtkArrowSource, vtkSphereSource
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
-from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkPolyDataMapper,
     vtkRenderer,
     vtkRenderWindowInteractor,
 )
+from vtkmodules.vtkRenderingFreeType import vtkVectorText
 
 from boxviewer.style import (
     BALL_AND_STICK_SCALE,
@@ -78,40 +80,96 @@ BOX_EDGES: tuple[tuple[int, int], ...] = (
 #: Sphere tessellation, same as trame_viewer.
 _SPHERE_RESOLUTION: int = 24
 
-# The 25% square view occupies the upper-right corner of the viewer.
+# The 37.5% square view occupies the upper-right corner of the viewer.
 ORIENTATION_WIDGET_VIEWPORT: tuple[float, float, float, float] = (
-    0.74,
-    0.74,
+    0.615,
+    0.615,
     0.99,
     0.99,
 )
 
 
+def _append_colored_geometry(
+    appender: vtkAppendPolyData,
+    source: vtkArrowSource | vtkVectorText,
+    transform: vtkTransform,
+    color: tuple[int, int, int],
+) -> None:
+    """Append one transformed, uniformly colored geometry piece."""
+    transformed = vtkTransformFilter()
+    transformed.SetInputConnection(source.GetOutputPort())
+    transformed.SetTransform(transform)
+    transformed.Update()
+
+    polydata = vtkPolyData()
+    polydata.DeepCopy(transformed.GetOutput())
+    colors = vtkUnsignedCharArray()
+    colors.SetName("AxisColors")
+    colors.SetNumberOfComponents(3)
+    colors.SetNumberOfTuples(polydata.GetNumberOfCells())
+    for cell_id in range(polydata.GetNumberOfCells()):
+        colors.SetTypedTuple(cell_id, color)
+    polydata.GetCellData().SetScalars(colors)
+    appender.AddInputData(polydata)
+
+
 def create_orientation_widget(
     interactor: vtkRenderWindowInteractor,
 ) -> vtkOrientationMarkerWidget:
-    """Create the upper-right coordinate widget with lowercase axis labels.
+    """Create a large upper-right orientation widget with attached axis labels.
 
     Args:
         interactor: Render-window interactor used by the widget.
 
     Returns:
-        An enabled, non-interactive orientation widget. The 25% viewport
-        square is larger and easier to read than VTK's default-sized marker.
+        An enabled, non-interactive orientation widget. Its 37.5% viewport
+        square is 150% of the previous marker size. Axis arrows and their
+        lowercase labels share one geometry actor, so labels follow rotations.
     """
-    axes = vtkAxesActor()
-    axes.SetShaftTypeToCylinder()
-    axes.SetCylinderRadius(0.03)
-    axes.SetXAxisLabelText("x")
-    axes.SetYAxisLabelText("y")
-    axes.SetZAxisLabelText("z")
+    geometry = vtkAppendPolyData()
+    axis_specs: tuple[
+        tuple[str, tuple[int, int, int], tuple[float, float, float], str],
+        ...,
+    ] = (
+        ("x", (255, 0, 0), (1.08, -0.08, 0.0), "x"),
+        ("y", (255, 255, 0), (-0.08, 1.08, 0.0), "y"),
+        ("z", (0, 128, 0), (0.12, 0.12, 1.08), "z"),
+    )
+    for axis, color, label_position, label in axis_specs:
+        arrow = vtkArrowSource()
+        arrow.SetShaftRadius(0.03)
+        arrow.SetTipRadius(0.09)
+        arrow.SetTipLength(0.2)
+        arrow.Update()
+
+        arrow_transform = vtkTransform()
+        if axis == "y":
+            arrow_transform.RotateZ(90)
+        elif axis == "z":
+            arrow_transform.RotateY(-90)
+        _append_colored_geometry(geometry, arrow, arrow_transform, color)
+
+        text = vtkVectorText()
+        text.SetText(label)
+        text_transform = vtkTransform()
+        text_transform.Translate(*label_position)
+        text_transform.Scale(0.2, 0.2, 0.2)
+        _append_colored_geometry(geometry, text, text_transform, color)
+
+    geometry.Update()
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputConnection(geometry.GetOutputPort())
+    mapper.SetScalarModeToUseCellData()
+    mapper.SetColorModeToDirectScalars()
+    actor = vtkActor()
+    actor.SetMapper(mapper)
 
     widget = vtkOrientationMarkerWidget()
-    widget.SetOrientationMarker(axes)
+    widget.SetOrientationMarker(actor)
     widget.SetInteractor(interactor)
     widget.SetViewport(*ORIENTATION_WIDGET_VIEWPORT)
-    widget.SetEnabled(1)
     widget.InteractiveOff()
+    widget.SetEnabled(1)
     return widget
 
 

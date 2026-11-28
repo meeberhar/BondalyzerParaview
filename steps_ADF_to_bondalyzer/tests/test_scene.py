@@ -22,7 +22,6 @@ from boxviewer.style import BOND_TUBE_RADIUS
 from vtkmodules.vtkCommonDataModel import vtkPolyData
 from vtkmodules.vtkFiltersCore import vtkGlyph3D, vtkTubeFilter
 from vtkmodules.vtkFiltersSources import vtkSphereSource
-from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkRenderer,
@@ -135,17 +134,29 @@ def test_only_atom_actors_are_pickable(scene_inputs: tuple) -> None:
 
 
 def test_orientation_widget_is_larger_and_axes_are_lowercase() -> None:
-    """The upper-right coordinate widget is larger and labels x, y, and z."""
+    """The orientation marker contains enlarged, attached axis label geometry."""
     interactor = vtkRenderWindowInteractor()
     widget = create_orientation_widget(interactor)
-    axes = widget.GetOrientationMarker()
-    assert isinstance(axes, vtkAxesActor)
-    assert axes.GetXAxisLabelText() == "x"
-    assert axes.GetYAxisLabelText() == "y"
-    assert axes.GetZAxisLabelText() == "z"
+    marker = widget.GetOrientationMarker()
+    assert isinstance(marker, vtkActor)
+    mapper = marker.GetMapper()
+    assert mapper is not None
+    mapper.Update()
+    polydata = mapper.GetInput()
+    assert isinstance(polydata, vtkPolyData)
+    assert polydata.GetNumberOfCells() > 0
+    colors = polydata.GetCellData().GetScalars()
+    assert colors is not None
+    assert colors.GetName() == "AxisColors"
+    assert {
+        tuple(colors.GetTuple3(index)) for index in range(colors.GetNumberOfTuples())
+    } == {(255.0, 0.0, 0.0), (255.0, 255.0, 0.0), (0.0, 128.0, 0.0)}
+    assert polydata.GetBounds()[1] > 1.0
+    assert polydata.GetBounds()[3] > 1.0
+    assert polydata.GetBounds()[5] > 1.0
     assert widget.GetViewport() == pytest.approx(ORIENTATION_WIDGET_VIEWPORT)
-    assert ORIENTATION_WIDGET_VIEWPORT[2] - ORIENTATION_WIDGET_VIEWPORT[0] == 0.25
-    assert ORIENTATION_WIDGET_VIEWPORT[3] - ORIENTATION_WIDGET_VIEWPORT[1] == 0.25
+    assert ORIENTATION_WIDGET_VIEWPORT[2] - ORIENTATION_WIDGET_VIEWPORT[0] == 0.375
+    assert ORIENTATION_WIDGET_VIEWPORT[3] - ORIENTATION_WIDGET_VIEWPORT[1] == 0.375
     widget.SetEnabled(0)
 
 

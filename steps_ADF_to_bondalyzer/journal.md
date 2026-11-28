@@ -419,7 +419,14 @@ BoxViewer README. Targeted scene tests, Ruff, and mypy pass.
 
 Expanded the upper-right axes marker from a 14% to a 25% viewport square and
 set the axis captions to lowercase `x`, `y`, and `z`. Centralized widget
-construction so both Trame and native BoxViewer modes use the same size. Since
-vtk.js does not render `vtkAxesActor` captions in the browser, added an x/y/z
-color key directly below its marker in the Trame view; the native VTK window
-retains the axis captions. Added a unit test for marker dimensions and labels.
+construction so both Trame and native BoxViewer modes use the same size. The
+vtk.js view did not render `vtkAxesActor` captions, so the Trame view initially
+used a static color key below the marker.
+
+### Follow-up
+
+Replaced the static key with colored 3D arrow and text geometry in one marker
+actor, positioning each lowercase label at its axis end. Because the labels
+are part of the marker geometry, they rotate with the axes in browser and
+native views. Increased the marker viewport by 50%, from 25% to 37.5% square.
+Updated tests and documentation.
