@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -11,10 +12,33 @@ from read_t41 import (
     T41Geometry,
     T41ReadError,
     format_geometry,
+    format_json,
     main,
     parse_labels,
     read_geometry,
 )
+
+
+def _install_fake_plams(
+    monkeypatch: pytest.MonkeyPatch, values: dict[str, object]
+) -> None:
+    """Install a ``scm.plams`` stub whose ``KFReader`` returns ``values``."""
+
+    class FakeKFReader:
+        """Minimal stand-in for AMS's KFReader."""
+
+        def __init__(self, path: str) -> None:
+            pass
+
+        def read(self, section: str, variable: str) -> object:
+            return values[variable]
+
+    plams = ModuleType("scm.plams")
+    plams.KFReader = FakeKFReader  # type: ignore[attr-defined]
+    scm = ModuleType("scm")
+    scm.__path__ = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "scm", scm)
+    monkeypatch.setitem(sys.modules, "scm.plams", plams)
 
 
 def test_parse_labels_from_padded_rkf_string() -> None:
@@ -139,6 +163,85 @@ def test_format_geometry_prints_labels_and_coordinate_triples() -> None:
     assert "  2     H" in text
     assert "     1.000000000" in text
     assert "    -3.000000000" in text
+
+
+def test_format_json_emits_the_records_as_one_object() -> None:
+    """The bridge contract keeps labels, flat coordinates and the unit."""
+    geometry = T41Geometry(
+        labels=("C", "H"),
+        xyznuc=(1.0, 2.0, 3.0, -1.0, -2.0, -3.0),
+        unit_of_length=1.0,
+    )
+
+    payload = json.loads(format_json(geometry, "sample.t41"))
+
+    assert payload == {
+        "labels": ["C", "H"],
+        "nnuc": 2,
+        "source": "sample.t41",
+        "unit_of_length": 1.0,
+        "xyznuc": [1.0, 2.0, 3.0, -1.0, -2.0, -3.0],
+    }
+
+
+def test_format_json_keeps_missing_unit_as_null() -> None:
+    """A file without ``unit of length`` round-trips as JSON null."""
+    geometry = T41Geometry(labels=("C",), xyznuc=(0.0, 0.0, 0.0), unit_of_length=None)
+
+    payload = json.loads(format_json(geometry, "sample.t41"))
+
+    assert payload["unit_of_length"] is None
+
+
+def test_cli_json_flag_prints_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--json`` selects the machine-readable output."""
+    file_path = tmp_path / "mini.t41"
+    file_path.touch()
+    _install_fake_plams(
+        monkeypatch,
+        {
+            "nnuc": 2,
+            "labels": "C".ljust(160) + "B".ljust(160),
+            "xyznuc": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            "unit of length": 1.0,
+        },
+    )
+
+    assert main(["--json", str(file_path)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["nnuc"] == 2
+    assert payload["labels"] == ["C", "B"]
+    assert payload["xyznuc"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+
+def test_cli_without_flag_keeps_text_table(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The documented default output stays the human-readable table."""
+    file_path = tmp_path / "mini.t41"
+    file_path.touch()
+    _install_fake_plams(
+        monkeypatch,
+        {
+            "nnuc": 1,
+            "labels": "C".ljust(160),
+            "xyznuc": [0.0, 0.0, 0.0],
+            "unit of length": 1.0,
+        },
+    )
+
+    assert main([str(file_path)]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.startswith("File: ")
+    assert "Geometry/labels:" in captured.out
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(captured.out)
 
 
 def test_cli_reports_missing_file(capsys: pytest.CaptureFixture[str]) -> None:

@@ -5,6 +5,9 @@ available, for example::
 
     "$AMSBIN/amspython" steps_ADF_to_bondalyzer/read_t41.py molecule.t41
 
+``--json`` writes the same records as one JSON object, which is the form
+BoxViewer's T41 bridge reads.
+
 The reported ``xyznuc`` values are the raw values stored in the file; no unit
 conversion or coordinate reordering is performed.
 """
@@ -12,6 +15,7 @@ conversion or coordinate reordering is performed.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -23,6 +27,7 @@ __all__ = [
     "T41Geometry",
     "T41ReadError",
     "format_geometry",
+    "format_json",
     "main",
     "parse_labels",
     "read_geometry",
@@ -225,12 +230,43 @@ def format_geometry(geometry: T41Geometry, source: str | Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def format_json(geometry: T41Geometry, source: str | Path) -> str:
+    """Render the geometry records as a single JSON object.
+
+    This is the machine-readable form consumed by BoxViewer's T41 bridge, so
+    the values are emitted exactly as stored (no unit conversion) and the
+    ``xyznuc`` array stays flat, three values per nucleus.
+
+    Args:
+        geometry: Parsed T41 geometry.
+        source: Source filename recorded in the output.
+
+    Returns:
+        A JSON document with ``source``, ``nnuc``, ``labels``, ``xyznuc`` and
+        ``unit_of_length`` keys, terminated by a newline.
+    """
+    payload = {
+        "source": str(source),
+        "nnuc": len(geometry.labels),
+        "labels": list(geometry.labels),
+        "xyznuc": list(geometry.xyznuc),
+        "unit_of_length": geometry.unit_of_length,
+    }
+    return json.dumps(payload, sort_keys=True) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the command-line argument parser."""
     parser = argparse.ArgumentParser(
         description="Display Geometry/labels and Geometry/xyznuc from a T41/RKF file."
     )
     parser.add_argument("file", type=Path, help="path to the .t41 or RKF file")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print the records as one JSON object instead of a text table",
+    )
     return parser
 
 
@@ -249,7 +285,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except T41ReadError as exc:
         print(f"read_t41: error: {exc}", file=sys.stderr)
         return 1
-    sys.stdout.write(format_geometry(geometry, args.file))
+    if args.as_json:
+        sys.stdout.write(format_json(geometry, args.file))
+    else:
+        sys.stdout.write(format_geometry(geometry, args.file))
     return 0
 
 
