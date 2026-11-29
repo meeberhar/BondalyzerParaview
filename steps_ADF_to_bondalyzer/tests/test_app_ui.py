@@ -18,6 +18,8 @@ from boxviewer.app import (
     ATOM_SCALE_MAX,
     ATOM_SCALE_MIN,
     ATOM_SCALE_STEP,
+    GRID_DIVISIONS_MAX,
+    GRID_DIVISIONS_MIN,
     TRAME_AVAILABLE,
     VISIBILITY_SWITCHES,
     atom_selection_for_indices,
@@ -103,6 +105,12 @@ def test_atom_scale_slider_range() -> None:
     """Slider bounds bracket 1.0 (CPK default) on a positive step."""
     assert ATOM_SCALE_MIN < 1.0 < ATOM_SCALE_MAX
     assert ATOM_SCALE_STEP > 0.0
+
+
+def test_grid_division_slider_range() -> None:
+    """The x-axis grid division slider spans the requested inclusive range."""
+    assert GRID_DIVISIONS_MIN == 50
+    assert GRID_DIVISIONS_MAX == 300
 
 
 @pytest.mark.skipif(not TRAME_AVAILABLE, reason="trame is not installed")

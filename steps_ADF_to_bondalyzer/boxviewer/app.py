@@ -32,6 +32,7 @@ from vtkmodules.vtkRenderingCore import (
 )
 
 from boxviewer.bonds import resolve_bonds
+from boxviewer.grid import calculate_grid, parse_grid_divisions
 from boxviewer.scene import (
     SceneActors,
     build_scene,
@@ -52,6 +53,8 @@ except ImportError:  # pragma: no cover - exercised only without trame
     TRAME_AVAILABLE = False
 
 __all__ = [
+    "GRID_DIVISIONS_MAX",
+    "GRID_DIVISIONS_MIN",
     "TRAME_AVAILABLE",
     "atom_selection_for_indices",
     "load_scene_inputs",
@@ -74,6 +77,10 @@ VISIBILITY_SWITCHES: tuple[tuple[str, str, str, str, str], ...] = (
 ATOM_SCALE_MIN: float = 0.2
 ATOM_SCALE_MAX: float = 2.0
 ATOM_SCALE_STEP: float = 0.05
+
+#: Slider range for the x-axis grid division count.
+GRID_DIVISIONS_MIN: int = 50
+GRID_DIVISIONS_MAX: int = 300
 
 #: Seconds a slider drag must be quiet before the scene is pushed to the
 #: browser.  Each push re-tessellates and re-streams the glyph geometry, so
@@ -353,6 +360,11 @@ def run_viewer(
     state.box_origin = []
     state.box_lengths = []
     state.box_pad = None
+    state.grid_divisions = 100
+    state.grid_divisions_manual = ""
+    state.grid_spacing_text = "—"
+    state.grid_points_text = "—"
+    state.grid_input_error = ""
     for state_key, *_rest in VISIBILITY_SWITCHES:
         setattr(state, state_key, True)
     state.atom_scale = 1.0
@@ -363,6 +375,35 @@ def run_viewer(
     bond_source = "none"
     selected_indices: tuple[int, ...] = ()
     atom_actor_ids: dict[str, Sequence[Atom]] = {}
+
+    def update_grid_state() -> None:
+        """Recalculate the displayed spacing and counts from current box state."""
+        lengths = state.box_lengths
+        if not lengths:
+            state.grid_spacing_text = "—"
+            state.grid_points_text = "—"
+            state.grid_input_error = ""
+            return
+
+        manual_value = str(state.grid_divisions_manual or "").strip()
+        try:
+            divisions = (
+                parse_grid_divisions(manual_value)
+                if manual_value
+                else parse_grid_divisions(state.grid_divisions)
+            )
+            spacing, counts = calculate_grid(
+                tuple(float(length) for length in lengths), divisions
+            )
+        except (TypeError, ValueError) as exc:
+            state.grid_spacing_text = "—"
+            state.grid_points_text = "—"
+            state.grid_input_error = str(exc)
+            return
+
+        state.grid_spacing_text = f"{spacing:.6g} A"
+        state.grid_points_text = f"({counts[0]}, {counts[1]}, {counts[2]})"
+        state.grid_input_error = ""
 
     def refresh_view() -> None:
         """Push the render window to the browser if the view is mounted."""
@@ -439,6 +480,7 @@ def run_viewer(
         state.box_origin = list(box.origin)
         state.box_lengths = list(box.lengths)
         state.box_pad = setup.pad
+        update_grid_state()
         state.box_info_text = (
             f"Origin ({box.origin[0]:.3f}, {box.origin[1]:.3f}, "
             f"{box.origin[2]:.3f}) A; lengths "
@@ -535,6 +577,18 @@ def run_viewer(
         scene.set_atom_scale(float(atom_scale or 1.0))
         schedule_view_push()
 
+    @state.change("grid_divisions")
+    def _on_grid_divisions(**_kwargs: object) -> None:
+        """Use the moved slider value instead of any manual override."""
+        if str(state.grid_divisions_manual or "").strip():
+            state.grid_divisions_manual = ""
+        update_grid_state()
+
+    @state.change("grid_divisions_manual")
+    def _on_manual_grid_divisions(**_kwargs: object) -> None:
+        """Recalculate from a manually entered x-axis division count."""
+        update_grid_state()
+
     @ctrl.add("open_run")
     def _on_open_run() -> None:
         pick("run")
@@ -615,6 +669,47 @@ def run_viewer(
                 html.Div(
                     v_text="'x' + Number(atom_scale).toFixed(2) + ' of CPK radii'",
                     classes="text-caption text-grey mt-1",
+                )
+                v3.VDivider(classes="my-3")
+                v3.VListSubheader("Grid", classes="px-0 text-uppercase")
+                v3.VSlider(
+                    v_model=("grid_divisions",),
+                    min=GRID_DIVISIONS_MIN,
+                    max=GRID_DIVISIONS_MAX,
+                    step=1,
+                    color="primary",
+                    thumb_label="always",
+                    density="compact",
+                    hide_details=True,
+                    classes="mt-4",
+                )
+                v3.VTextField(
+                    v_model=("grid_divisions_manual",),
+                    label="Manual x divisions",
+                    type="number",
+                    min=1,
+                    step=1,
+                    placeholder="Use slider",
+                    clearable=True,
+                    density="compact",
+                    hide_details=True,
+                )
+                html.Div(
+                    v_text="grid_input_error",
+                    classes="text-caption text-error",
+                    style="min-height: 1.25em;",
+                )
+                v3.VListSubheader("Grid spacing D", classes="px-0 text-uppercase")
+                html.Div(
+                    v_text="grid_spacing_text",
+                    classes="text-caption text-grey",
+                )
+                v3.VListSubheader(
+                    "Grid points (x, y, z)", classes="px-0 text-uppercase"
+                )
+                html.Div(
+                    v_text="grid_points_text",
+                    classes="text-caption text-grey",
                 )
                 v3.VDivider(classes="my-3")
                 v3.VListSubheader("Files", classes="px-0 text-uppercase")

@@ -436,3 +436,14 @@ Updated tests and documentation.
 Added a transparent, symmetric bounds frame around the marker geometry. The
 orientation renderer now rotates around the axes' shared origin instead of
 the asymmetric bounds center, keeping that origin fixed as the view rotates.
+
+---
+
+## 2026-11-28 — BoxViewer: dynamic box grid counts
+
+Added a 50–300 x-division slider and an optional manual positive-integer
+override to the drawer. Moving the slider clears the manual override. The
+selected x count determines spacing
+`D = x-length / x-divisions`; y and z counts use `ceil(edge-length / D)`.
+Displayed spacing and `(x, y, z)` grid counts update when the divisor changes
+or the fitted box is recomputed. Grid generation is not included in this step.
