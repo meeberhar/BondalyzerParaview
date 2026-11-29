@@ -46,7 +46,7 @@ forces the window even when trame is installed.
 - **Coordinate widget**: the upper-right marker is 150% of its previous size.
   The lowercase **x**, **y**, and **z** labels are 3D geometry attached to the
   corresponding axis ends, so they rotate with the widget in both browser and
-  native views.
+  native views. Its origin stays pinned while the view rotates.
 - **Click selection**: click an atom sphere to add it to or remove it from the
   live atom list. The fitted box and cyan subset shells update immediately.
   Removing the last selected atom restores the full molecule. The selection is

@@ -105,10 +105,10 @@ def _append_colored_geometry(
     polydata.DeepCopy(transformed.GetOutput())
     colors = vtkUnsignedCharArray()
     colors.SetName("AxisColors")
-    colors.SetNumberOfComponents(3)
+    colors.SetNumberOfComponents(4)
     colors.SetNumberOfTuples(polydata.GetNumberOfCells())
     for cell_id in range(polydata.GetNumberOfCells()):
-        colors.SetTypedTuple(cell_id, color)
+        colors.SetTypedTuple(cell_id, (*color, 255))
     polydata.GetCellData().SetScalars(colors)
     appender.AddInputData(polydata)
 
@@ -157,6 +157,35 @@ def create_orientation_widget(
         _append_colored_geometry(geometry, text, text_transform, color)
 
     geometry.Update()
+    # Symmetric bounds keep vtk.js rotation centered on the axis intersection.
+    bounds = geometry.GetOutput().GetBounds()
+    anchor_extent = max(abs(bound) for bound in bounds) + 0.05
+    anchor_points = vtkPoints()
+    for x in (-anchor_extent, anchor_extent):
+        for y in (-anchor_extent, anchor_extent):
+            for z in (-anchor_extent, anchor_extent):
+                anchor_points.InsertNextPoint(x, y, z)
+    centered_bounds = vtkPolyData()
+    centered_bounds.SetPoints(anchor_points)
+    anchor_lines = vtkCellArray()
+    for corner_id in range(8):
+        for bit in (1, 2, 4):
+            neighbor_id = corner_id ^ bit
+            if corner_id < neighbor_id:
+                anchor_lines.InsertNextCell(2)
+                anchor_lines.InsertCellPoint(corner_id)
+                anchor_lines.InsertCellPoint(neighbor_id)
+    centered_bounds.SetLines(anchor_lines)
+    invisible_colors = vtkUnsignedCharArray()
+    invisible_colors.SetName("AxisColors")
+    invisible_colors.SetNumberOfComponents(4)
+    invisible_colors.SetNumberOfTuples(anchor_lines.GetNumberOfCells())
+    for cell_id in range(anchor_lines.GetNumberOfCells()):
+        invisible_colors.SetTypedTuple(cell_id, (0, 0, 0, 0))
+    centered_bounds.GetCellData().SetScalars(invisible_colors)
+    geometry.AddInputData(centered_bounds)
+    geometry.Update()
+
     mapper = vtkPolyDataMapper()
     mapper.SetInputConnection(geometry.GetOutputPort())
     mapper.SetScalarModeToUseCellData()

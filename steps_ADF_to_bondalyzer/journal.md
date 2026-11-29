@@ -430,3 +430,9 @@ actor, positioning each lowercase label at its axis end. Because the labels
 are part of the marker geometry, they rotate with the axes in browser and
 native views. Increased the marker viewport by 50%, from 25% to 37.5% square.
 Updated tests and documentation.
+
+### Origin anchoring
+
+Added a transparent, symmetric bounds frame around the marker geometry. The
+orientation renderer now rotates around the axes' shared origin instead of
+the asymmetric bounds center, keeping that origin fixed as the view rotates.

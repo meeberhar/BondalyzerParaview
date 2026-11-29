@@ -149,11 +149,20 @@ def test_orientation_widget_is_larger_and_axes_are_lowercase() -> None:
     assert colors is not None
     assert colors.GetName() == "AxisColors"
     assert {
-        tuple(colors.GetTuple3(index)) for index in range(colors.GetNumberOfTuples())
-    } == {(255.0, 0.0, 0.0), (255.0, 255.0, 0.0), (0.0, 128.0, 0.0)}
+        tuple(colors.GetTuple4(index)) for index in range(colors.GetNumberOfTuples())
+    } == {
+        (255.0, 0.0, 0.0, 255.0),
+        (255.0, 255.0, 0.0, 255.0),
+        (0.0, 128.0, 0.0, 255.0),
+        (0.0, 0.0, 0.0, 0.0),
+    }
     assert polydata.GetBounds()[1] > 1.0
     assert polydata.GetBounds()[3] > 1.0
     assert polydata.GetBounds()[5] > 1.0
+    bounds = polydata.GetBounds()
+    assert bounds[0] == pytest.approx(-bounds[1])
+    assert bounds[2] == pytest.approx(-bounds[3])
+    assert bounds[4] == pytest.approx(-bounds[5])
     assert widget.GetViewport() == pytest.approx(ORIENTATION_WIDGET_VIEWPORT)
     assert ORIENTATION_WIDGET_VIEWPORT[2] - ORIENTATION_WIDGET_VIEWPORT[0] == 0.375
     assert ORIENTATION_WIDGET_VIEWPORT[3] - ORIENTATION_WIDGET_VIEWPORT[1] == 0.375
