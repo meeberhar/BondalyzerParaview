@@ -462,3 +462,14 @@ the current isotropic spacing, grid point counts, and setup directions plus
 their axis extents (`count * spacing`). Existing files are preserved; each
 toggle activation chooses the next unused name (`densf.run`, `densf_1.run`,
 etc.). Turning the toggle off does not delete generated files.
+
+---
+
+## 2026-11-28 — Add a terminal T41 geometry reader
+
+Added `read_t41.py`, a reusable command-line and Python entry point that reads
+`Geometry/nnuc`, `Geometry/labels`, and `Geometry/xyznuc` through AMS PLAMS's
+`KFReader`. It prints labels and coordinate triples in file order and leaves
+coordinate values in their stored units. The README documents invocation from
+a separate terminal using `$AMSBIN/amspython`. Tests use a fake KFReader, so
+the validation suite does not require an AMS installation.
