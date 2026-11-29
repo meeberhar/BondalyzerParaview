@@ -24,6 +24,10 @@ env/
 
 # ADF files to be ignored
 *.run
+*.t41
+
+# BoxViewer T41 geometry sidecar cache (written beside a .t41)
+*.t41.geometry.json
 
 # OS generated files
 .DS_Store

@@ -473,3 +473,45 @@ Added `read_t41.py`, a reusable command-line and Python entry point that reads
 coordinate values in their stored units. The README documents invocation from
 a separate terminal using `$AMSBIN/amspython`. Tests use a fake KFReader, so
 the validation suite does not require an AMS installation.
+
+---
+
+## 2026-11-28 — BoxViewer branch: T41 reading through an AMS subprocess
+
+Explored on branch `feat/boxviewer-freeze-box-t41-map` so the current BoxViewer
+stays recoverable.  Goal: read a TAPE41 inside BoxViewer and pair its atoms with
+the `.run` atoms.
+
+### Facts measured on `Arwen/Arwen.t41` (364 MB)
+
+- `$AMSBIN/amspython read_t41.py` reads it in **3.6 s**: `nnuc = 33`,
+  `unit of length = 1.0`, labels grouped **all C, then all H, then B**.
+- The `.t41` order is **not** the `.run` order.  Converting `xyznuc` Bohr -> Å
+  reproduces the `Arwen_TS.run` coordinates to a maximum deviation of
+  **5.7e-15 Å**, and nearest-neighbour assignment is a perfect **bijection**
+  (`t41 #7 C <-> run #18 C`, `t41 #33 B <-> run #23 B`).  The correspondence is
+  therefore positional; index equality would be silently wrong.
+- `unit of length = 1.0` means the stored unit **is** the Bohr, so the scale to
+  Å is `unit_of_length * ANGSTROM_PER_BOHR`.  That expression is also a no-op
+  for a file that stores `unit of length = 0.5291772109` (i.e. already Å).
+
+### Constraint that shaped the design
+
+`scm.plams` is not in the project venv, and `$AMSBIN/amspython` is Python 3.8,
+which cannot import `boxmaker` (`typing.TypeAlias` needs 3.10).  Neither side
+can import the other, so `boxviewer/t41_bridge.py` runs
+`amspython read_t41.py --json` as a **subprocess** and parses plain JSON.
+`read_t41.py` gained `--json` for exactly this; its text table stays the
+default.
+
+### Cache decision
+
+A 364 MB read is far too slow to repeat on every viewer open, so each read is
+cached in a 2.2 KB sidecar, `<file>.t41.geometry.json`, validated by the
+source's size **and** mtime plus a schema tag.  Measured: 3.84 s cold, 0.000 s
+warm.  A malformed, stale, or foreign-schema sidecar is ignored rather than
+fatal, and a sidecar that cannot be written costs only a re-read.
+
+Interpreter lookup is `$AMSPYTHON`, then `$AMSBIN/amspython`, then the macOS
+`AMS*.app` bundle glob.  The subprocess hook is injectable, so the test suite
+needs no AMS install.
