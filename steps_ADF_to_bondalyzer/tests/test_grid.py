@@ -6,7 +6,11 @@ import math
 from collections.abc import Sequence
 
 import pytest
-from boxviewer.grid import calculate_grid, parse_grid_divisions
+from boxviewer.grid import (
+    calculate_grid,
+    calculate_grid_for_spacing,
+    parse_grid_spacing,
+)
 
 
 def test_calculate_grid_uses_x_length_for_spacing() -> None:
@@ -21,6 +25,13 @@ def test_calculate_grid_ceil_rounds_up_y_and_z_counts() -> None:
     spacing, counts = calculate_grid((10.0, 4.1, 2.21), 100)
     assert spacing == pytest.approx(0.1)
     assert counts == (100, 41, 23)
+
+
+def test_calculate_grid_for_manual_spacing_rounds_up_all_axes() -> None:
+    """A manually chosen spacing derives counts for x, y, and z."""
+    spacing, counts = calculate_grid_for_spacing((10.1, 4.1, 2.21), 0.1)
+    assert spacing == pytest.approx(0.1)
+    assert counts == (101, 41, 23)
 
 
 @pytest.mark.parametrize(
@@ -41,23 +52,40 @@ def test_calculate_grid_rejects_invalid_input(
         calculate_grid(lengths, divisions)
 
 
-@pytest.mark.parametrize(("value", "expected"), [("120", 120), (50, 50), (300.0, 300)])
-def test_parse_grid_divisions_accepts_positive_integers(
-    value: object, expected: int
+@pytest.mark.parametrize(
+    ("lengths", "spacing", "message"),
+    [
+        ((1.0, 2.0), 0.1, "exactly three"),
+        ((1.0, 0.0, 2.0), 0.1, "positive"),
+        ((1.0, 2.0, 3.0), 0.0, "spacing"),
+        ((1.0, 2.0, 3.0), math.inf, "spacing"),
+    ],
+)
+def test_calculate_grid_for_spacing_rejects_invalid_input(
+    lengths: Sequence[float], spacing: float, message: str
 ) -> None:
-    """Manual field values are parsed into positive integer counts."""
-    assert parse_grid_divisions(value) == expected
+    """Manual spacing calculations reject invalid box dimensions and spacing."""
+    with pytest.raises(ValueError, match=message):
+        calculate_grid_for_spacing(lengths, spacing)
 
 
-@pytest.mark.parametrize("value", ["", "0", "-2", "3.5", "nan"])
-def test_parse_grid_divisions_rejects_invalid_values(value: object) -> None:
-    """Manual grid counts must be positive whole numbers."""
-    with pytest.raises(ValueError, match="positive whole number"):
-        parse_grid_divisions(value)
+@pytest.mark.parametrize(("value", "expected"), [("0.1", 0.1), (0.25, 0.25)])
+def test_parse_grid_spacing_accepts_positive_values(
+    value: object, expected: float
+) -> None:
+    """Manual field values are parsed into positive floating-point spacing."""
+    assert parse_grid_spacing(value) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("value", ["", "0", "-0.2", "nan", "inf"])
+def test_parse_grid_spacing_rejects_invalid_values(value: object) -> None:
+    """Manual grid spacing must be finite and positive."""
+    with pytest.raises(ValueError, match="positive"):
+        parse_grid_spacing(value)
 
 
 @pytest.mark.parametrize("value", [True, None, []])
-def test_parse_grid_divisions_rejects_invalid_types(value: object) -> None:
-    """Manual grid count values must be numeric strings or numbers."""
+def test_parse_grid_spacing_rejects_invalid_types(value: object) -> None:
+    """Manual spacing values must be numeric strings or numbers."""
     with pytest.raises(TypeError, match="numeric string"):
-        parse_grid_divisions(value)
+        parse_grid_spacing(value)

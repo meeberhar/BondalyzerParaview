@@ -32,7 +32,11 @@ from vtkmodules.vtkRenderingCore import (
 )
 
 from boxviewer.bonds import resolve_bonds
-from boxviewer.grid import calculate_grid, parse_grid_divisions
+from boxviewer.grid import (
+    calculate_grid,
+    calculate_grid_for_spacing,
+    parse_grid_spacing,
+)
 from boxviewer.scene import (
     SceneActors,
     build_scene,
@@ -361,7 +365,7 @@ def run_viewer(
     state.box_lengths = []
     state.box_pad = None
     state.grid_divisions = 100
-    state.grid_divisions_manual = ""
+    state.grid_spacing_manual = ""
     state.grid_spacing_text = "—"
     state.grid_points_text = "—"
     state.grid_input_error = ""
@@ -385,16 +389,14 @@ def run_viewer(
             state.grid_input_error = ""
             return
 
-        manual_value = str(state.grid_divisions_manual or "").strip()
+        manual_value = str(state.grid_spacing_manual or "").strip()
         try:
-            divisions = (
-                parse_grid_divisions(manual_value)
-                if manual_value
-                else parse_grid_divisions(state.grid_divisions)
-            )
-            spacing, counts = calculate_grid(
-                tuple(float(length) for length in lengths), divisions
-            )
+            box_lengths = tuple(float(length) for length in lengths)
+            if manual_value:
+                spacing = parse_grid_spacing(manual_value)
+                spacing, counts = calculate_grid_for_spacing(box_lengths, spacing)
+            else:
+                spacing, counts = calculate_grid(box_lengths, int(state.grid_divisions))
         except (TypeError, ValueError) as exc:
             state.grid_spacing_text = "—"
             state.grid_points_text = "—"
@@ -580,13 +582,13 @@ def run_viewer(
     @state.change("grid_divisions")
     def _on_grid_divisions(**_kwargs: object) -> None:
         """Use the moved slider value instead of any manual override."""
-        if str(state.grid_divisions_manual or "").strip():
-            state.grid_divisions_manual = ""
+        if str(state.grid_spacing_manual or "").strip():
+            state.grid_spacing_manual = ""
         update_grid_state()
 
-    @state.change("grid_divisions_manual")
-    def _on_manual_grid_divisions(**_kwargs: object) -> None:
-        """Recalculate from a manually entered x-axis division count."""
+    @state.change("grid_spacing_manual")
+    def _on_manual_grid_spacing(**_kwargs: object) -> None:
+        """Recalculate grid counts from manually entered spacing."""
         update_grid_state()
 
     @ctrl.add("open_run")
@@ -684,12 +686,12 @@ def run_viewer(
                     classes="mt-4",
                 )
                 v3.VTextField(
-                    v_model=("grid_divisions_manual",),
-                    label="Manual x divisions",
+                    v_model=("grid_spacing_manual",),
+                    label="Manual spacing (A)",
                     type="number",
-                    min=1,
-                    step=1,
-                    placeholder="Use slider",
+                    min=0,
+                    step="any",
+                    placeholder="Use slider value",
                     clearable=True,
                     density="compact",
                     hide_details=True,

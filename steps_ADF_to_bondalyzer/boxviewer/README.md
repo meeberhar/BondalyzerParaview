@@ -58,12 +58,12 @@ forces the window even when trame is installed.
   `box_lengths`, and `box_pad` application state values; file generation is
   not currently performed.
 - **Grid**: the drawer's x-division slider (50–300) sets
-  `D = x-length / x-divisions`. An optional manual positive-integer override
-  is available; moving the slider clears that override and uses its value.
-  The grid-point vector is `(x-divisions, ceil(y-length / D),
-  ceil(z-length / D))`; spacing and counts update when the divisor or fitted
-  box changes. The counts are displayed for now; grid generation is not yet
-  performed.
+  `D = x-length / x-divisions` to preview spacing and counts. A manual spacing
+  field in angstroms can override that value; moving the slider clears the
+  override. For manual spacing, the grid-point vector is
+  `(ceil(x-length / D), ceil(y-length / D), ceil(z-length / D))`. Spacing and
+  counts update when the divisor, manual spacing, or fitted box changes. Grid
+  generation is not yet performed.
 - **Bonds**: tubes from the deck's `BondOrders` block when present,
   otherwise a geometric cutoff (1.15 x sum of covalent radii). The status
   bar reports which source was used. Bond tube diameters are 75% of the
