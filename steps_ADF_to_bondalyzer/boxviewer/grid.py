@@ -99,5 +99,8 @@ def calculate_grid_for_spacing(
     if not math.isfinite(spacing) or spacing <= 0.0:
         raise ValueError("grid spacing must be finite and positive")
 
-    counts = tuple(math.ceil(length / spacing) for length in lengths)
+    ratios = tuple(length / spacing for length in lengths)
+    if any(not math.isfinite(ratio) for ratio in ratios):
+        raise ValueError("grid spacing is too small to represent point counts")
+    counts = tuple(math.ceil(ratio) for ratio in ratios)
     return spacing, (counts[0], counts[1], counts[2])

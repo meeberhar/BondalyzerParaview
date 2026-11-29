@@ -59,6 +59,7 @@ def test_calculate_grid_rejects_invalid_input(
         ((1.0, 0.0, 2.0), 0.1, "positive"),
         ((1.0, 2.0, 3.0), 0.0, "spacing"),
         ((1.0, 2.0, 3.0), math.inf, "spacing"),
+        ((1.0, 2.0, 3.0), math.ulp(0.0), "too small"),
     ],
 )
 def test_calculate_grid_for_spacing_rejects_invalid_input(

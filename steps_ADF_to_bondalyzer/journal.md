@@ -451,3 +451,14 @@ manual spacing overrides the slider-derived spacing and calculates all three
 counts with `ceil(edge-length / D)`. Moving the slider clears the manual
 override. Spacing and counts update when either control or the fitted box
 changes; grid generation is not included in this step.
+
+---
+
+## 2026-11-28 — BoxViewer: write densf.run
+
+Added a drawer toggle that writes a densf run script beside the loaded molecule
+`.run` file. It starts from `Examp_Densf.run`, replacing only lines 7–11 with
+the current isotropic spacing, grid point counts, and setup directions plus
+their axis extents (`count * spacing`). Existing files are preserved; each
+toggle activation chooses the next unused name (`densf.run`, `densf_1.run`,
+etc.). Turning the toggle off does not delete generated files.

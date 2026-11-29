@@ -55,8 +55,7 @@ forces the window even when trame is installed.
 - **Selected atoms / fitted box**: the drawer shows the active atom labels,
   box origin, and edge lengths. These live values are available for a future
   densF input-file action in the `selected_atom_indices`, `box_origin`,
-  `box_lengths`, and `box_pad` application state values; file generation is
-  not currently performed.
+  `box_lengths`, and `box_pad` application state values.
 - **Grid**: the drawer's x-division slider (50–300) sets
   `D = x-length / x-divisions` to preview spacing and counts. A manual spacing
   field in angstroms can override that value; moving the slider clears the
@@ -64,6 +63,13 @@ forces the window even when trame is installed.
   `(ceil(x-length / D), ceil(y-length / D), ceil(z-length / D))`. Spacing and
   counts update when the divisor, manual spacing, or fitted box changes. Grid
   generation is not yet performed.
+- **Densf input**: enabling **Write densf.run** generates a new numbered run
+  script beside the loaded molecule `.run` file. It copies
+  `Examp_Densf.run`, replacing only lines 7–11 with current spacing, grid
+  counts, and the setup's `v1/v2/v3` directions with their corresponding
+  grid extents. Existing files are never overwritten: subsequent outputs are
+  named `densf_1.run`, `densf_2.run`, and so on. Turning the toggle off keeps
+  generated files.
 - **Bonds**: tubes from the deck's `BondOrders` block when present,
   otherwise a geometric cutoff (1.15 x sum of covalent radii). The status
   bar reports which source was used. Bond tube diameters are 75% of the
@@ -83,6 +89,8 @@ forces the window even when trame is installed.
 |------------|------------------------------------------------------------|
 | `style.py` | Covalent radii, CPK colours, scales, box/outline colours.  |
 | `bonds.py` | `BondOrders` parsing, geometric fallback, `resolve_bonds`. |
+| `densf_run.py` | Example-template expansion and numbered densf script output. |
+| `grid.py` | Grid spacing and grid point count calculations.       |
 | `scene.py` | Pure VTK scene builder (headless-testable, no trame).      |
 | `app.py`   | trame application: toolbar, left drawer, file dialogs, status. |
 | `native.py`| Native desktop VTK window fallback (no trame / `--native`). |

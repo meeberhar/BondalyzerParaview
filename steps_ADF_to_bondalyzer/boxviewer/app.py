@@ -32,6 +32,7 @@ from vtkmodules.vtkRenderingCore import (
 )
 
 from boxviewer.bonds import resolve_bonds
+from boxviewer.densf_run import DENSF_TEMPLATE_PATH, write_densf_run
 from boxviewer.grid import (
     calculate_grid,
     calculate_grid_for_spacing,
@@ -369,6 +370,11 @@ def run_viewer(
     state.grid_spacing_text = "—"
     state.grid_points_text = "—"
     state.grid_input_error = ""
+    state.grid_spacing = None
+    state.grid_point_counts = []
+    state.write_densf_run = False
+    state.densf_run_path = ""
+    state.densf_run_message = ""
     for state_key, *_rest in VISIBILITY_SWITCHES:
         setattr(state, state_key, True)
     state.atom_scale = 1.0
@@ -387,6 +393,8 @@ def run_viewer(
             state.grid_spacing_text = "—"
             state.grid_points_text = "—"
             state.grid_input_error = ""
+            state.grid_spacing = None
+            state.grid_point_counts = []
             return
 
         manual_value = str(state.grid_spacing_manual or "").strip()
@@ -401,8 +409,12 @@ def run_viewer(
             state.grid_spacing_text = "—"
             state.grid_points_text = "—"
             state.grid_input_error = str(exc)
+            state.grid_spacing = None
+            state.grid_point_counts = []
             return
 
+        state.grid_spacing = spacing
+        state.grid_point_counts = list(counts)
         state.grid_spacing_text = f"{spacing:.6g} A"
         state.grid_points_text = f"({counts[0]}, {counts[1]}, {counts[2]})"
         state.grid_input_error = ""
@@ -591,6 +603,47 @@ def run_viewer(
         """Recalculate grid counts from manually entered spacing."""
         update_grid_state()
 
+    @state.change("write_densf_run")
+    def _on_write_densf_run(**_kwargs: object) -> None:
+        """Write a new numbered densf script when the drawer toggle is enabled."""
+        if not state.write_densf_run:
+            return
+        if setup is None or not state.run_file:
+            state.densf_run_message = "Load a molecule and box setup first."
+            state.write_densf_run = False
+            return
+
+        spacing = state.grid_spacing
+        grid_points = state.grid_point_counts
+        if spacing is None or len(grid_points) != 3:
+            state.densf_run_message = (
+                state.grid_input_error or "Set a valid grid spacing first."
+            )
+            state.write_densf_run = False
+            return
+
+        try:
+            output_path = write_densf_run(
+                DENSF_TEMPLATE_PATH,
+                Path(state.run_file).resolve().parent,
+                float(spacing),
+                tuple(int(count) for count in grid_points),
+                setup.vectors,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            state.densf_run_message = f"Error writing densf.run: {exc}"
+            state.write_densf_run = False
+            state.status_text = state.densf_run_message
+            state.status_ok = False
+            refresh_view()
+            return
+
+        state.densf_run_path = str(output_path)
+        state.densf_run_message = f"Wrote {output_path.name}"
+        state.status_text = f"Wrote {output_path}"
+        state.status_ok = True
+        refresh_view()
+
     @ctrl.add("open_run")
     def _on_open_run() -> None:
         pick("run")
@@ -712,6 +765,20 @@ def run_viewer(
                 html.Div(
                     v_text="grid_points_text",
                     classes="text-caption text-grey",
+                )
+                v3.VDivider(classes="my-3")
+                v3.VListSubheader("Densf input", classes="px-0 text-uppercase")
+                v3.VSwitch(
+                    v_model=("write_densf_run",),
+                    label="Write densf.run",
+                    color="primary",
+                    density="compact",
+                    hide_details=True,
+                )
+                html.Div(
+                    v_text="densf_run_message",
+                    classes="text-caption text-grey",
+                    style="white-space: normal; overflow-wrap: anywhere;",
                 )
                 v3.VDivider(classes="my-3")
                 v3.VListSubheader("Files", classes="px-0 text-uppercase")
