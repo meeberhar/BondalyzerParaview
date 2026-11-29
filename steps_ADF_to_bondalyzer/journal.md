@@ -533,3 +533,58 @@ wrong, so an unpaired atom raises with its label and the reason.
 Verified against the real files by an integration test that uses the sidecar
 cache (so the suite still needs no AMS): all 33 atoms pair, maximum separation
 is below 1e-9 A, and the boron is `B23 (.run) = B33 (.t41)`.
+
+## 2026-11-28 — BoxViewer: Freeze box toggle and dual atom designations
+
+### Freeze box
+
+The drawer's **Freeze box** switch decouples the fitted box from the atom
+selection.  Turning it on captures the current box *and* the selection it was
+fitted to, clears the selection, and re-renders: box plus whole molecule, no
+subset shells.  Clicks then toggle an *inspect* set that only highlights and
+lists atoms.  Turning it off restores the captured selection and re-couples.
+
+Two details that needed separating from the existing behaviour:
+
+- `toggle_atom_selection()` deliberately falls back to the **full molecule**
+  when the last atom is removed, which is right for box fitting (a box needs
+  atoms) and wrong for inspecting, where an empty set is the whole point.  A
+  separate `inspect_atom_selection()` has no fallback.
+- `atom_selection_for_indices()` rejects an empty selection for the same
+  reason, so the display path uses a new `display_selection_for_indices()`
+  that permits it.  `build_scene()` already handled an empty selection (it
+  simply emits no outline actors).
+
+`render_selection()` now takes the box from the freeze capture when frozen and
+from `compute_box()` when coupled, and marks the inspect set while frozen and
+the live selection otherwise.  **Reload** always starts unfrozen, matching the
+existing rule that Reload returns to the setup file.
+
+### Dual designations
+
+**Open .t41** (and `--t41 PATH`) loads a TAPE41 through the bridge, builds the
+map, and the drawer's *Selected atoms* panel shows both identities:
+`B23 (.run) = B33 (.t41)`.  A new *T41 mapping* panel reports the atom count
+and the largest pair separation.  With no TAPE41 loaded the panel keeps the
+plain `.run` labels, so nothing about the existing workflow changes.
+
+### Live verification (browser, real files)
+
+`Arwen_TS.run` + `densftest.text` + `Arwen.t41`:
+
+- Startup: `Arwen.t41: 33 atoms mapped (max Δ 5.65e-15 A)`; selection
+  `B23 (.run) = B33 (.t41), C26 = C9, C28 = C10, C30 = C11`.
+- Coupled click on an H: selection gains `H16 (.run) = H21 (.t41)` and the box
+  refits (origin x -1.000 -> -2.028, lengths 4.210 -> 5.238).
+- Freeze: selection clears to `No atoms selected`, box origin/lengths
+  unchanged, status reads `BOX FROZEN: clicks inspect atoms only`.
+- Frozen click: only `H16 (.run) = H21 (.t41)` listed, box unchanged.
+- Unfreeze: the five-atom selection and the frozen box geometry both return.
+- Missing `--t41` path: status reports the bridge error, server still starts.
+
+### One trap worth recording
+
+A drawer caption first used Python's `if not box_frozen else` inside a `v_text`
+expression.  Vue evaluates that as JavaScript, so the whole layout failed to
+mount with `SyntaxError: missing ) after argument list` and the viewer rendered
+blank.  `v_text` expressions are JavaScript, not Python.

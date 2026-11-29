@@ -46,7 +46,7 @@ def _t41(
     order: Sequence[int] = T41_ORDER,
     geometry: Sequence[tuple[str, tuple[float, float, float]]] = RUN_GEOMETRY,
     unit_of_length: float | None = 1.0,
-    source: str = "sample.t41",
+    source: Path = Path("sample.t41"),
 ) -> T41Atoms:
     """Build a T41 geometry in ``order``, stored in Bohr by default."""
     scale = 1.0 / ANGSTROM_PER_BOHR if unit_of_length == 1.0 else 1.0
@@ -61,7 +61,7 @@ def _t41(
 
 def test_t41_coordinates_converts_bohr_to_angstrom() -> None:
     """``unit of length = 1.0`` means the stored unit is the Bohr."""
-    t41 = T41Atoms(("C",), (1.0, -2.0, 4.0), 1.0, "sample.t41")
+    t41 = T41Atoms(("C",), (1.0, -2.0, 4.0), 1.0, Path("sample.t41"))
 
     points = t41_coordinates_angstrom(t41)
 
@@ -72,14 +72,14 @@ def test_t41_coordinates_converts_bohr_to_angstrom() -> None:
 
 def test_t41_coordinates_treats_bohr_valued_unit_as_angstrom() -> None:
     """A file already in Angstrom is not scaled a second time."""
-    t41 = T41Atoms(("C",), (1.0, 2.0, 3.0), ANGSTROM_PER_BOHR, "sample.t41")
+    t41 = T41Atoms(("C",), (1.0, 2.0, 3.0), ANGSTROM_PER_BOHR, Path("sample.t41"))
 
     assert t41_coordinates_angstrom(t41) == pytest.approx([(1.0, 2.0, 3.0)])
 
 
 def test_t41_coordinates_treats_missing_unit_as_bohr() -> None:
     """Without a recorded unit the TAPE41 convention (Bohr) applies."""
-    t41 = T41Atoms(("C",), (2.0, 0.0, 0.0), None, "sample.t41")
+    t41 = T41Atoms(("C",), (2.0, 0.0, 0.0), None, Path("sample.t41"))
 
     assert t41_coordinates_angstrom(t41) == pytest.approx(
         [(2.0 * ANGSTROM_PER_BOHR, 0.0, 0.0)]
@@ -89,9 +89,12 @@ def test_t41_coordinates_treats_missing_unit_as_bohr() -> None:
 @pytest.mark.parametrize(
     ("t41", "message"),
     [
-        (T41Atoms(("C", "H"), (0.0, 0.0, 0.0), 1.0, "s.t41"), "3 coordinate values"),
-        (T41Atoms(("C",), (float("nan"), 0.0, 0.0), 1.0, "s.t41"), "not finite"),
-        (T41Atoms(("C",), (0.0, 0.0, 0.0), 0.0, "s.t41"), "must be positive"),
+        (
+            T41Atoms(("C", "H"), (0.0, 0.0, 0.0), 1.0, Path("s.t41")),
+            "3 coordinate values",
+        ),
+        (T41Atoms(("C",), (float("nan"), 0.0, 0.0), 1.0, Path("s.t41")), "not finite"),
+        (T41Atoms(("C",), (0.0, 0.0, 0.0), 0.0, Path("s.t41")), "must be positive"),
     ],
 )
 def test_t41_coordinates_rejects_unusable_records(t41: T41Atoms, message: str) -> None:
@@ -140,7 +143,7 @@ def test_build_atom_map_uses_smallest_separation_first() -> None:
             0.0,
         ),
         1.0,
-        "s.t41",
+        Path("s.t41"),
     )
 
     atom_map = build_atom_map(atoms, t41)
@@ -151,7 +154,7 @@ def test_build_atom_map_uses_smallest_separation_first() -> None:
 def test_build_atom_map_refuses_element_mismatch() -> None:
     """A position match with the wrong element is not accepted."""
     atoms = _run_atoms((("C", (0.0, 0.0, 0.0)),))
-    t41 = T41Atoms(("N",), (0.0, 0.0, 0.0), 1.0, "s.t41")
+    t41 = T41Atoms(("N",), (0.0, 0.0, 0.0), 1.0, Path("s.t41"))
 
     with pytest.raises(AtomMapError, match="no .t41 atom within"):
         build_atom_map(atoms, t41)
@@ -161,7 +164,7 @@ def test_build_atom_map_refuses_distance_beyond_tolerance() -> None:
     """A shifted geometry is reported, not matched to the nearest nucleus."""
     atoms = _run_atoms((("C", (0.0, 0.0, 0.0)),))
     shifted = 0.02 / ANGSTROM_PER_BOHR
-    t41 = T41Atoms(("C",), (shifted, 0.0, 0.0), 1.0, "s.t41")
+    t41 = T41Atoms(("C",), (shifted, 0.0, 0.0), 1.0, Path("s.t41"))
 
     with pytest.raises(AtomMapError, match="no .t41 atom within 0.01"):
         build_atom_map(atoms, t41)
@@ -182,7 +185,7 @@ def test_build_atom_map_names_the_unmatched_atoms() -> None:
         ("C", "B"),
         (0.0, 0.0, 0.0, 1.0 / ANGSTROM_PER_BOHR, 0.0, 0.0),
         1.0,
-        "s.t41",
+        Path("s.t41"),
     )
 
     with pytest.raises(AtomMapError, match="B2"):
@@ -192,11 +195,15 @@ def test_build_atom_map_names_the_unmatched_atoms() -> None:
 @pytest.mark.parametrize(
     ("atoms", "t41", "message"),
     [
-        ((), T41Atoms(("C",), (0.0, 0.0, 0.0), 1.0, "s.t41"), "no atoms to match"),
-        (_run_atoms(), T41Atoms((), (), 1.0, "s.t41"), "contributes no atoms"),
+        (
+            (),
+            T41Atoms(("C",), (0.0, 0.0, 0.0), 1.0, Path("s.t41")),
+            "no atoms to match",
+        ),
+        (_run_atoms(), T41Atoms((), (), 1.0, Path("s.t41")), "contributes no atoms"),
         (
             _run_atoms((("C", (0.0, 0.0, 0.0)),)),
-            T41Atoms(("C", "C"), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 1.0, "s.t41"),
+            T41Atoms(("C", "C"), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 1.0, Path("s.t41")),
             "atom count mismatch",
         ),
     ],
@@ -212,14 +219,14 @@ def test_build_atom_map_rejects_empty_or_mismatched_inputs(
 def test_build_atom_map_rejects_unknown_symbols() -> None:
     """An unrecognised element stops the mapping."""
     atoms = _run_atoms((("Zz", (0.0, 0.0, 0.0)),))
-    t41 = T41Atoms(("C",), (0.0, 0.0, 0.0), 1.0, "s.t41")
+    t41 = T41Atoms(("C",), (0.0, 0.0, 0.0), 1.0, Path("s.t41"))
 
     with pytest.raises(AtomMapError, match="unknown element 'Zz'"):
         build_atom_map(atoms, t41)
 
     atoms = _run_atoms((("C", (0.0, 0.0, 0.0)),))
     with pytest.raises(AtomMapError, match="unknown element 'Zz'"):
-        build_atom_map(atoms, T41Atoms(("Zz",), (0.0, 0.0, 0.0), 1.0, "s.t41"))
+        build_atom_map(atoms, T41Atoms(("Zz",), (0.0, 0.0, 0.0), 1.0, Path("s.t41")))
 
 
 @pytest.mark.parametrize("tolerance", [0.0, -1.0, float("nan"), float("inf")])

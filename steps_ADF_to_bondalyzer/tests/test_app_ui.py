@@ -23,6 +23,9 @@ from boxviewer.app import (
     TRAME_AVAILABLE,
     VISIBILITY_SWITCHES,
     atom_selection_for_indices,
+    display_selection_for_indices,
+    frozen_display_selection,
+    inspect_atom_selection,
     resolve_atom_pick,
     toggle_atom_selection,
 )
@@ -117,3 +120,39 @@ def test_grid_division_slider_range() -> None:
 def test_drawer_layout_available() -> None:
     """The drawer layout used by the viewer is importable."""
     from trame.ui.vuetify3 import SinglePageWithDrawerLayout  # noqa: F401
+
+
+def test_inspect_toggle_has_no_full_molecule_fallback() -> None:
+    """Freezing means an empty inspect set is allowed and stays empty."""
+    assert inspect_atom_selection((1, 3), 2, (1, 2, 3)) == (1, 2, 3)
+    assert inspect_atom_selection((2,), 2, (1, 2, 3)) == ()
+    assert inspect_atom_selection((), 2, (1, 2, 3)) == (2,)
+
+
+def test_inspect_toggle_rejects_invalid_index() -> None:
+    """Only indices from the loaded molecule may be inspected."""
+    with pytest.raises(ValueError, match="not in the molecule"):
+        inspect_atom_selection((1,), 9, (1, 2, 3))
+
+
+def test_display_selection_follows_mode() -> None:
+    """Frozen shows the inspect set; coupled shows the live selection."""
+    assert frozen_display_selection(True, (2,), (1, 3)) == (2,)
+    assert frozen_display_selection(False, (2,), (1, 3)) == (1, 3)
+
+
+def test_display_selection_allows_empty(mini_deck: Path) -> None:
+    """A frozen box renders with no atoms marked, which fitting forbids."""
+    geometry = parse_runfile(mini_deck)
+    empty = display_selection_for_indices(geometry, ())
+    assert empty.indices == ()
+    assert empty.atoms == ()
+    with pytest.raises(ValueError, match="non-empty"):
+        atom_selection_for_indices(geometry, ())
+
+
+def test_display_selection_rejects_unknown_index(mini_deck: Path) -> None:
+    """A stale index from a previous molecule is reported."""
+    geometry = parse_runfile(mini_deck)
+    with pytest.raises(ValueError, match="must be valid"):
+        display_selection_for_indices(geometry, (1, 99))

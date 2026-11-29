@@ -7,6 +7,7 @@ the suite runs on a machine without AMS installed.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -53,7 +54,7 @@ class RecordingRunner:
         self.stdout = stdout
         self.commands: list[list[str]] = []
 
-    def __call__(self, command: list[str]) -> str:
+    def __call__(self, command: Sequence[str]) -> str:
         self.commands.append(list(command))
         return self.stdout
 

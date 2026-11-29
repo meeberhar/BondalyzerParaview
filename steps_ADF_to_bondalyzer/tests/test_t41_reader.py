@@ -220,7 +220,9 @@ def test_cli_json_flag_prints_json(
 
 
 def test_cli_without_flag_keeps_text_table(
-    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The documented default output stays the human-readable table."""
     file_path = tmp_path / "mini.t41"

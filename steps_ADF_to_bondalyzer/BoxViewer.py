@@ -9,10 +9,14 @@ With trame installed, this starts a web app (vtk.js renders in the browser).
 Without trame (e.g. under ParaView's ``pvpython``), it falls back to a native
 desktop VTK window; ``--native`` forces that window even when trame exists.
 
+With ``--t41`` (web mode) the atoms of an AMS/ADF TAPE41 are read through
+AMS's own interpreter and matched to the ``.run`` atoms, so a clicked atom
+reports both its ``.run`` and its ``.t41`` designation.
+
 Usage::
 
     python BoxViewer.py [path-to-.run] [path-to-densfsetup]
-                        [-p PORT] [--server] [--native]
+                        [-p PORT] [--server] [--native] [--t41 path-to-.t41]
 
 Both positional arguments are optional in web mode (files can be opened from
 the toolbar) and required in native mode.  ``--server`` starts the web server
@@ -70,6 +74,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="force the native desktop VTK window (no trame/web server)",
     )
+    parser.add_argument(
+        "--t41",
+        type=Path,
+        default=None,
+        help="AMS/ADF .t41 (TAPE41) file whose atoms are matched to the .run atoms",
+    )
     args = parser.parse_args(argv)
 
     if args.native or not TRAME_AVAILABLE:
@@ -87,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         setup_path=args.setupfile,
         port=args.port,
         open_browser=not args.server,
+        t41_path=args.t41,
     )
     return 0
 
