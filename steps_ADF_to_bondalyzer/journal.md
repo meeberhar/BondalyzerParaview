@@ -515,3 +515,21 @@ fatal, and a sidecar that cannot be written costs only a re-read.
 Interpreter lookup is `$AMSPYTHON`, then `$AMSBIN/amspython`, then the macOS
 `AMS*.app` bundle glob.  The subprocess hook is injectable, so the test suite
 needs no AMS install.
+
+### Positional atom map
+
+`boxviewer/t41_map.py` pairs the deck atoms with the T41 nuclei: same-element
+candidates only, sorted by increasing distance, greedily accepted when both
+atoms are free and the distance is within the tolerance (default **0.01 Å**),
+and the whole map is accepted only when every atom of both files is paired
+exactly once.
+
+Greedy nearest-first, not index order, matters: a deck atom can sit closer to
+another atom's partner than to its own, and a test pins that the smaller
+separation wins.  Strictness is deliberate -- a partially matching map is the
+kind of error that surfaces much later as a designation that is confidently
+wrong, so an unpaired atom raises with its label and the reason.
+
+Verified against the real files by an integration test that uses the sidecar
+cache (so the suite still needs no AMS): all 33 atoms pair, maximum separation
+is below 1e-9 A, and the boron is `B23 (.run) = B33 (.t41)`.
