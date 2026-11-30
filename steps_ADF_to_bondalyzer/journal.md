@@ -707,3 +707,36 @@ recovered from the file is 8.13 / 270 = **0.0301111 A**, matching the stored
 `render_selection()` binds `setup` to a local before narrowing it: it is a
 closure variable assigned by the nested rebuild functions, so mypy cannot
 narrow the closure variable itself.
+
+## 2026-11-30 — BoxViewer: live browser verification of the two stages
+
+Both stages were driven in a real browser (trame `VtkLocalView`, so picking is
+vtk.js in the page, not a server-side render) to confirm the split behaves as
+specified end to end.
+
+**Stage 2** (`BoxViewer.py --t41 Arwen/Arwen.t41 --server`): the status bar
+reads `Arwen.t41: 33 atoms, 0 selected, 33 bonds (geometric) | 4 of 33 atoms
+inside the mesh`, and the drawer shows the mesh panel (`4 of 33 atoms inside
+the mesh`, spacing `0.0301111 A`, points `(271, 256, 109)`, box origin
+`(0.030, 0.030, 0.030) A` with lengths `(8.130, 7.680, 3.270) A`).  The stage-1
+controls (grid slider, manual spacing, **Write densf.run**) are correctly
+absent.  Clicking atoms selects and deselects them and the labels carry the
+`.t41` suffix (`C6 (.t41)`, `H13 (.t41)`, `B33 (.t41)`); the mesh box
+origin/lengths are byte-identical before and after selection, which is the
+whole point of the stage.  Clicking empty space leaves the list unchanged.
+
+**Stage 1** (`BoxViewer.py Arwen/Arwen_TS.run densftest.text --server`) was
+started as a control and behaves exactly as before: clicking adds atoms
+(`C2, C5, B23, C26, C28, C30`), the box refits to the selection, and the grid
+preview updates.  The two stages therefore coexist without regression.
+
+### Gotcha: browser-automation click targeting
+
+Automated clicks initially "found" no atoms in stage 2, which looked like a
+picking regression.  It was not: the drawer occupies the left of a full-page
+screenshot, so screenshot pixel positions do not map linearly onto the canvas.
+Derive click targets from the canvas element's bounding box, not the screenshot,
+and sweep a grid of points when a single guess misses.  A single `page.mouse.click`
+per call is more reliable than a long click loop (long loops return a
+`deferredResultId` that can expire).  Hooking `window.trame.trigger` is a
+useful way to confirm whether a pick event reaches the Python handler at all.

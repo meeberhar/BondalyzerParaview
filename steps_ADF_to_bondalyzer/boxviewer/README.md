@@ -1,9 +1,35 @@
 # BoxViewer
 
-Interactive 3D check of a BoxMaker result: the molecule from a `.run` file
-(ball-and-stick, CPK colours) with the padded box drawn around the selected
-atom subset. Built with [trame](https://kitware.github.io/trame/) on the
-same architecture as `BondalyzerParaView/trame_viewer.py`.
+Interactive 3D picking for the two independent stages that produce a Bondalyzer
+input. Built with [trame](https://kitware.github.io/trame/) on the same
+architecture as `BondalyzerParaView/trame_viewer.py`.
+
+## The two stages
+
+The pipeline to Bondalyzer is
+
+```
+.run  ──(this app, stage 1)──▶  mesh + densf.run  ──(densf)──▶  .t41
+.t41  ──(this app, stage 2)──▶  Bondalyzer atom list
+```
+
+Stage 1 defines the mesh to compute fields on and writes the `densf` input.
+Stage 2 opens the resulting TAPE41, shows the molecule together with the mesh
+`densf` actually used, and collects the atoms to analyse.
+
+**The stages are independent.** They share no state, and stage 2 never looks at
+a `.run` file: coordinates, atom numbering, and the box all come from the
+`.t41`, which is the file Bondalyzer interrogates. So you can start the app
+straight at stage 2 whenever a TAPE41 already exists.
+
+The mode is chosen by the file you load — **Open .run** enters stage 1,
+**Open .t41** enters stage 2, and loading one clears the other's paths.
+
+```bash
+cd steps_ADF_to_bondalyzer
+uv run python BoxViewer.py Arwen/Arwen_TS.run densftest.text   # stage 1
+uv run python BoxViewer.py --t41 Arwen/Arwen.t41               # stage 2
+```
 
 ## Run
 
@@ -13,10 +39,10 @@ uv run python BoxViewer.py Arwen/Arwen_TS.run densftest.text
 ```
 
 A browser opens with the scene. Both paths are optional — the toolbar's
-**Open .run** / **Open setup** buttons pick files at runtime,
-**Reload** re-reads both from disk (handy while editing `densftest.text`).
-Flags: `--server` (browser stays closed), `--port PORT`, `--native`
-(native desktop VTK window instead of the web app).
+**Open .run** / **Open setup** / **Open .t41** buttons pick files at runtime,
+**Reload** re-reads the loaded files from disk (handy while editing
+`densftest.text`). Flags: `--server` (browser stays closed), `--port PORT`,
+`--native` (native desktop VTK window instead of the web app).
 
 Rendering uses `VtkLocalView`: the server streams scene geometry and the
 browser renders it with vtk.js (no server-side OpenGL, which segfaults with
@@ -36,7 +62,7 @@ falls back to an interactive desktop VTK window (same pattern as
 Both file arguments are required in native mode (no toolbar). `--native`
 forces the window even when trame is installed.
 
-## What you see
+## What you see (stage 1: `.run`)
 
 - **Left drawer** (collapsible with the hamburger icon): visibility
   switches for **Atoms / Bonds / Subset / Box**,
@@ -84,6 +110,35 @@ forces the window even when trame is installed.
   outline spheres; bonds and the box keep their size. The scene push is
   debounced (~0.12 s after the drag settles) so dragging stays smooth —
   each push re-tessellates and re-streams the glyph geometry.
+
+## What you see (stage 2: `.t41`)
+
+Stage 2 is the Bondalyzer atom list. It is deliberately simpler than stage 1:
+the mesh is a fact recorded in the file, not something to be adjusted.
+
+- **Molecule**: the atoms from the TAPE41's `Coordinates` block, in Bohr,
+  scaled to angstroms. Bonds are detected geometrically (the TAPE41 carries no
+  bond list), and the status bar says `bonds (geometric)`.
+- **Mesh box (from .t41)**: the box built from the file's `Grid` records —
+  `Start_point`, the three unit vectors, and the point counts. It is **fixed**:
+  clicking atoms never refits it, and the sliders and **Write densf.run** of
+  stage 1 are absent. The camera frames the whole molecule, not the box.
+- **The mesh is a sub-region**: for `Arwen.t41` the mesh is 8.130 × 7.680 ×
+  3.270 Å and only 4 of the 33 atoms sit inside it. That is expected — the
+  mesh is where `densf` sampled, not a bounding box of the molecule. The drawer
+  reports `N of M atoms inside the mesh`.
+- **Mesh spacing**: reported as the point-to-point spacing, `extent / (points
+  − 1)`. `densf.run` asks for a spacing `D` and `points` samples, and the
+  TAPE41 stores the extent `points × D`, so the value recovered from the file
+  is slightly larger than the number typed in (0.0301111 Å for the 0.03 Å
+  requested for Arwen).
+- **Click selection**: click an atom to add it to, or remove it from, the
+  Bondalyzer list. Clicking empty space leaves the list untouched — there is
+  no "select all" fallback, because an empty list is a meaningful answer here.
+- **Selected atoms**: labels in **`.t41` numbering only**, e.g. `C6 (.t41),
+  B33 (.t41)`. That numbering is the TAPE41's own atom order, which is grouped
+  by element and is *not* the deck order: `B33 (.t41)` is `B23 (.run)`. Use the
+  `.t41` labels when filling in the Bondalyzer input.
 
 ## Modules
 
