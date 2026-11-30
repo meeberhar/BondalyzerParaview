@@ -29,6 +29,7 @@ __all__ = [
     "READ_TIMEOUT_S",
     "T41Atoms",
     "T41BridgeError",
+    "T41Grid",
     "cache_path",
     "load_t41",
     "parse_t41_json",
@@ -59,11 +60,37 @@ READ_TIMEOUT_S: Final[float] = 900.0
 CommandRunner: TypeAlias = Callable[[Sequence[str]], str]
 
 #: Layout version recorded in the sidecar, so a stale format is ignored.
-_CACHE_SCHEMA: Final[str] = "boxviewer-t41-v1"
+#: Version 2 adds the ``grid`` records to the cached geometry.
+_CACHE_SCHEMA: Final[str] = "boxviewer-t41-v2"
 
 
 class T41BridgeError(RuntimeError):
     """Raised when a T41 geometry cannot be obtained from AMS's reader."""
+
+
+@dataclass(frozen=True)
+class T41Grid:
+    """The mesh a TAPE41 stores in its ``Grid`` section.
+
+    Mirrors ``read_t41.T41Grid``; declared here so this module stays
+    importable by the project interpreter, which has no ``scm.plams``.
+
+    Attributes:
+        origin: Grid ``Start_point`` (the first grid point) as an xyz tuple.
+        point_counts: Number of grid points along x, y, and z.
+        step_vectors: Per-point x, y, and z step vectors.
+        side_lengths: Box lengths along the three grid axes,
+            ``norm(step_vector) * (point_count - 1)``.
+    """
+
+    origin: tuple[float, float, float]
+    point_counts: tuple[int, int, int]
+    step_vectors: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]
+    side_lengths: tuple[float, float, float]
 
 
 @dataclass(frozen=True)
@@ -76,6 +103,8 @@ class T41Atoms:
             units (a TAPE41 normally stores Bohr).
         unit_of_length: Value of ``Geometry/unit of length``, or ``None`` when
             the file omits it.
+        grid: The mesh from the file's ``Grid`` section, or ``None`` when the
+            file has none.
         source: File the geometry was read from.
         from_cache: Whether the values came from the sidecar cache.
     """
@@ -85,6 +114,7 @@ class T41Atoms:
     unit_of_length: float | None
     source: Path
     from_cache: bool = False
+    grid: T41Grid | None = None
 
     def __len__(self) -> int:
         """Return the number of atoms."""
@@ -172,6 +202,75 @@ def _default_runner(command: Sequence[str]) -> str:
     return completed.stdout
 
 
+def _parse_grid(value: object) -> T41Grid | None:
+    """Convert the JSON ``grid`` key into :class:`T41Grid`.
+
+    Args:
+        value: The ``grid`` value from reader JSON: ``None``, a mapping with
+            ``origin``, ``point_counts``, ``step_vectors`` and ``side_lengths``,
+            or anything a malformed reader produces.
+
+    Returns:
+        The parsed grid, or ``None`` when absent.
+
+    Raises:
+        T41BridgeError: If the value is present but malformed.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise T41BridgeError("reader output has a malformed grid record")
+
+    def float_tuple(raw: object, name: str, expected: int) -> tuple[float, ...]:
+        if (
+            isinstance(raw, (str, bytes))
+            or not isinstance(raw, Sequence)
+            or len(raw) != expected
+        ):
+            raise T41BridgeError(f"reader output grid has a malformed {name}")
+        out: list[float] = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise T41BridgeError(f"reader output grid has a non-numeric {name}")
+            out.append(float(item))
+        return tuple(out)
+
+    counts_raw = value.get("point_counts")
+    if (
+        isinstance(counts_raw, (str, bytes))
+        or not isinstance(counts_raw, Sequence)
+        or len(counts_raw) != 3
+    ):
+        raise T41BridgeError("reader output grid has malformed point counts")
+    counts: list[int] = []
+    for item in counts_raw:
+        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+            raise T41BridgeError("reader output grid has non-positive point counts")
+        counts.append(item)
+
+    vectors_raw = value.get("step_vectors")
+    if (
+        isinstance(vectors_raw, (str, bytes))
+        or not isinstance(vectors_raw, Sequence)
+        or len(vectors_raw) != 3
+    ):
+        raise T41BridgeError("reader output grid has malformed step vectors")
+    vectors = [float_tuple(vector, "step vector", 3) for vector in vectors_raw]
+
+    origin = float_tuple(value.get("origin"), "origin", 3)
+    side_lengths = float_tuple(value.get("side_lengths"), "side_lengths", 3)
+    return T41Grid(
+        origin=(origin[0], origin[1], origin[2]),
+        point_counts=(counts[0], counts[1], counts[2]),
+        step_vectors=(
+            (vectors[0][0], vectors[0][1], vectors[0][2]),
+            (vectors[1][0], vectors[1][1], vectors[1][2]),
+            (vectors[2][0], vectors[2][1], vectors[2][2]),
+        ),
+        side_lengths=(side_lengths[0], side_lengths[1], side_lengths[2]),
+    )
+
+
 def parse_t41_json(payload: object, source: Path) -> T41Atoms:
     """Convert a reader JSON payload into :class:`T41Atoms`.
 
@@ -219,7 +318,13 @@ def parse_t41_json(payload: object, source: Path) -> T41Atoms:
     else:
         unit = float(unit_value)
 
-    return T41Atoms(labels, tuple(coordinates), unit, source)
+    return T41Atoms(
+        labels,
+        tuple(coordinates),
+        unit,
+        source,
+        grid=_parse_grid(payload.get("grid")),
+    )
 
 
 def read_t41_json(
@@ -291,6 +396,7 @@ def read_cache(path: Path) -> T41Atoms | None:
         unit_of_length=geometry.unit_of_length,
         source=path,
         from_cache=True,
+        grid=geometry.grid,
     )
 
 
@@ -308,6 +414,18 @@ def write_cache(path: Path, geometry: T41Atoms) -> None:
             "labels": list(geometry.labels),
             "xyznuc": list(geometry.xyznuc),
             "unit_of_length": geometry.unit_of_length,
+            "grid": (
+                None
+                if geometry.grid is None
+                else {
+                    "origin": list(geometry.grid.origin),
+                    "point_counts": list(geometry.grid.point_counts),
+                    "step_vectors": [
+                        list(vector) for vector in geometry.grid.step_vectors
+                    ],
+                    "side_lengths": list(geometry.grid.side_lengths),
+                }
+            ),
         },
     }
     sidecar = cache_path(path)

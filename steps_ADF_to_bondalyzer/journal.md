@@ -642,3 +642,18 @@ molecule so the atoms outside the mesh stay clickable.
 `KFReader` has no section-listing API (only `read`, `variable_type`, `word`,
 `endian`, `path`), so grid probing must name each record explicitly -- which is
 what `_read_grid()` already does.
+
+### The bridge now carries the mesh
+
+`read_t41.py --json` already emitted a `grid` key, but `t41_bridge.py` dropped
+it.  `T41Atoms` gains `grid: T41Grid | None` (a local mirror of
+`read_t41.T41Grid`, declared here because the project interpreter has no
+`scm.plams`), `parse_t41_json()` parses it, and the sidecar writes it back, so
+a cached read is identical to a cold one.  `_CACHE_SCHEMA` moves to
+`boxviewer-t41-v2`: a v1 sidecar has no grid and must not be served.
+
+Verified on the real file: the existing v1 sidecar is ignored (cold read 4.78 s
+under `amspython`), the grid arrives as
+`origin=(0.0566918,)*3, counts=(271,256,109), side_lengths=(15.3635, 14.5131,
+6.1794)` Bohr = **8.130 x 7.680 x 3.270 A**, and the warm read is 0.0005 s with
+an identical grid (sidecar 2563 bytes).

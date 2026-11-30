@@ -263,3 +263,98 @@ def test_cache_path_uses_sidecar_suffix(t41_file: Path) -> None:
     """The sidecar sits beside the file with the documented suffix."""
     assert cache_path(t41_file).name == f"sample.t41{CACHE_SUFFIX}"
     assert cache_path(t41_file).parent == t41_file.parent
+
+
+GRID = {
+    "origin": [0.0566917837387731] * 3,
+    "point_counts": [271, 256, 109],
+    "step_vectors": [
+        [0.05690175330817597, 0.0, 0.0],
+        [0.0, 0.056914104459317306, 0.0],
+        [0.0, 0.0, 0.057216707662280264],
+    ],
+    "side_lengths": [15.3634734, 14.51309664, 6.17940443],
+}
+
+
+def _grid_payload_text() -> str:
+    """Return reader stdout that includes the Arwen mesh records."""
+    return json.dumps({**PAYLOAD, "grid": GRID})
+
+
+def test_parse_t41_json_reads_grid(t41_file: Path) -> None:
+    """The mesh records survive the JSON hand-off from the reader."""
+    atoms = parse_t41_json({**PAYLOAD, "grid": GRID}, t41_file)
+    assert atoms.grid is not None
+    assert atoms.grid.point_counts == (271, 256, 109)
+    assert atoms.grid.origin == (0.0566917837387731,) * 3
+    assert atoms.grid.step_vectors[0] == (0.05690175330817597, 0.0, 0.0)
+    assert atoms.grid.side_lengths[0] == pytest.approx(15.3634734)
+
+
+def test_parse_t41_json_grid_absent_is_none(t41_file: Path) -> None:
+    """A file without a Grid section yields no grid, not an error."""
+    assert parse_t41_json(PAYLOAD, t41_file).grid is None
+    assert parse_t41_json({**PAYLOAD, "grid": None}, t41_file).grid is None
+
+
+@pytest.mark.parametrize(
+    "grid",
+    [
+        "not-a-record",
+        {},
+        {**GRID, "origin": [1.0, 2.0]},
+        {**GRID, "origin": ["a", "b", "c"]},
+        {**GRID, "point_counts": [271, 0, 109]},
+        {**GRID, "point_counts": [271, 256]},
+        {**GRID, "point_counts": [271.5, 256, 109]},
+        {**GRID, "step_vectors": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]},
+        {**GRID, "side_lengths": [1.0, 1.0, "x"]},
+    ],
+)
+def test_parse_t41_json_rejects_malformed_grid(t41_file: Path, grid: object) -> None:
+    """A present-but-broken grid is reported rather than silently ignored."""
+    with pytest.raises(T41BridgeError, match="grid"):
+        parse_t41_json({**PAYLOAD, "grid": grid}, t41_file)
+
+
+def test_load_t41_caches_grid(t41_file: Path, tmp_path: Path) -> None:
+    """The mesh round-trips through the sidecar cache."""
+    runner = RecordingRunner(_grid_payload_text())
+    interpreter = tmp_path / "amspython"
+
+    fresh = load_t41(t41_file, runner=runner, interpreter=interpreter)
+    cached = load_t41(t41_file, runner=runner, interpreter=interpreter)
+
+    assert fresh.grid is not None and fresh.grid.point_counts == (271, 256, 109)
+    assert cached.from_cache
+    assert cached.grid == fresh.grid
+    assert len(runner.commands) == 1
+
+
+def test_load_t41_ignores_schema_v1_cache(t41_file: Path, tmp_path: Path) -> None:
+    """A v1 sidecar has no grid, so it must not be served."""
+    sidecar = cache_path(t41_file)
+    info = t41_file.stat()
+    sidecar.write_text(
+        json.dumps(
+            {
+                "schema": "boxviewer-t41-v1",
+                "signature": [int(info.st_size), int(info.st_mtime)],
+                "geometry": {
+                    "source": str(t41_file),
+                    "nnuc": 2,
+                    "labels": ["C", "B"],
+                    "xyznuc": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+                    "unit_of_length": 1.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    runner = RecordingRunner(_grid_payload_text())
+    atoms = load_t41(t41_file, runner=runner, interpreter=tmp_path / "amspython")
+
+    assert len(runner.commands) == 1
+    assert atoms.grid is not None
