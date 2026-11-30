@@ -740,3 +740,24 @@ and sweep a grid of points when a single guess misses.  A single `page.mouse.cli
 per call is more reliable than a long click loop (long loops return a
 `deferredResultId` that can expire).  Hooking `window.trame.trigger` is a
 useful way to confirm whether a pick event reaches the Python handler at all.
+
+## 2026-11-30 — Densf line 7 is the grid origin; atom size opens at 0.5
+
+Two corrections to the stage-1 densf writer and the viewer default.
+
+**Line 7 was the spacing; it must be the origin.**  `write_densf_run` wrote the
+isotropic spacing on template line 7 (`0.03 0.03 0.03`).  The densf grid block
+is: line 7 = grid **origin**, line 8 = point counts, lines 9-11 = the three
+direction vectors with their grid extents.  The spacing is not a line of its
+own -- densf derives it from each vector's extent divided by its point count.
+The reference `Arwen/densf.run` confirms this: its line 7 is `0.03 0.03 0.03`,
+which is the box origin (it happens to sit near the origin), and the 0.03
+spacing lives in the line 9-11 extents (8.13 = 271 x 0.03, etc.).  `write_densf_run`
+now takes an `origin` argument and writes it on line 7; the app passes
+`state.box_origin`.  The vector extents are unchanged (`points x spacing`), so
+the spacing is still carried correctly.
+
+**Opening atom size 0.5.**  `state.atom_scale` starts at `ATOM_SCALE_DEFAULT`
+(0.5) instead of 1.0, so the viewer opens as ball-and-stick.  The scene builder
+keeps its neutral 1.0 default -- that is the glyph scale, not the app's opening
+value -- so `test_scene.py` is untouched.

@@ -17,6 +17,7 @@ def test_write_densf_run_replaces_grid_lines_and_preserves_template(
     output = write_densf_run(
         DENSF_TEMPLATE_PATH,
         tmp_path,
+        (1.5, -2.0, 0.25),
         0.1,
         (101, 41, 23),
         ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
@@ -27,7 +28,7 @@ def test_write_densf_run_replaces_grid_lines_and_preserves_template(
     assert os.access(output, os.X_OK) == os.access(DENSF_TEMPLATE_PATH, os.X_OK)
     assert written[:6] == template[:6]
     assert written[6:11] == [
-        " 0.1 0.1 0.1\n",
+        " 1.5 -2 0.25\n",
         "101 41 23\n",
         " 1 0 0 10.1\n",
         " 0 1 0 4.1\n",
@@ -46,6 +47,7 @@ def test_write_densf_run_uses_first_available_numbered_name(
     output = write_densf_run(
         DENSF_TEMPLATE_PATH,
         tmp_path,
+        (0.0, 0.0, 0.0),
         0.1,
         (100, 100, 100),
         ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
@@ -57,25 +59,35 @@ def test_write_densf_run_uses_first_available_numbered_name(
 
 
 @pytest.mark.parametrize(
-    ("spacing", "grid_points", "vectors", "message"),
+    ("origin", "spacing", "grid_points", "vectors", "message"),
     [
-        (0.0, (10, 10, 10), ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "spacing"),
-        (0.1, (10, 10), ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "grid points"),
-        (0.1, (10, 10, 10), ((1, 0, 0), (0, 1, 0)), "directions"),
+        ((0, 0), 0.1, (10, 10, 10), ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "origin"),
+        (
+            (0, 0, float("nan")),
+            0.1,
+            (10, 10, 10),
+            ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+            "origin",
+        ),
+        ((0, 0, 0), 0.0, (10, 10, 10), ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "spacing"),
+        ((0, 0, 0), 0.1, (10, 10), ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "grid points"),
+        ((0, 0, 0), 0.1, (10, 10, 10), ((1, 0, 0), (0, 1, 0)), "directions"),
     ],
 )
 def test_write_densf_run_rejects_invalid_grid_data(
     tmp_path: Path,
+    origin: tuple[float, ...],
     spacing: float,
     grid_points: tuple[int, ...],
     vectors: tuple[tuple[int, ...], ...],
     message: str,
 ) -> None:
-    """Invalid spacing, point counts, and vectors are rejected."""
+    """Invalid origin, spacing, point counts, and vectors are rejected."""
     with pytest.raises(ValueError, match=message):
         write_densf_run(
             DENSF_TEMPLATE_PATH,
             tmp_path,
+            origin,
             spacing,
             grid_points,
             vectors,
@@ -90,6 +102,7 @@ def test_write_densf_run_rejects_short_template(tmp_path: Path) -> None:
         write_densf_run(
             template,
             tmp_path,
+            (0, 0, 0),
             0.1,
             (10, 10, 10),
             ((1, 0, 0), (0, 1, 0), (0, 0, 1)),

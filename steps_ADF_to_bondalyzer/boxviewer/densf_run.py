@@ -21,19 +21,23 @@ def _format_vector_line(vector: Sequence[float], extent: float, newline: str) ->
 def write_densf_run(
     template_path: Path,
     output_directory: Path,
+    origin: Sequence[float],
     spacing: float,
     grid_points: Sequence[int],
     vectors: Sequence[Sequence[float]],
 ) -> Path:
     """Write a numbered densf script beside the molecule run file.
 
-    The template's 7th–11th lines are replaced with the isotropic spacing,
-    grid counts, and each box direction vector with its corresponding grid
-    extent. All other template lines are preserved.
+    The template's 7th–11th lines are replaced with the grid origin, grid
+    counts, and each box direction vector with its corresponding grid extent.
+    The isotropic ``spacing`` is not written on its own line: densf takes the
+    origin on line 7 and derives the spacing from each vector's extent divided
+    by its point count. All other template lines are preserved.
 
     Args:
         template_path: Example densf script used as the template.
         output_directory: Directory containing the molecule ``.run`` file.
+        origin: Grid origin ``(x, y, z)`` in Angstrom (the box corner).
         spacing: Positive grid spacing in Angstrom.
         grid_points: Grid counts ``(nx, ny, nz)``.
         vectors: The three box direction vectors ``(v1, v2, v3)``.
@@ -47,6 +51,8 @@ def write_densf_run(
         ValueError: If grid dimensions are invalid or the template has fewer
             than eleven lines.
     """
+    if len(origin) != 3 or any(not math.isfinite(component) for component in origin):
+        raise ValueError("grid origin must contain three finite numbers")
     if not math.isfinite(spacing) or spacing <= 0.0:
         raise ValueError("grid spacing must be finite and positive")
     if len(grid_points) != 3 or any(
@@ -67,8 +73,9 @@ def write_densf_run(
 
     newline = "\r\n" if any("\r\n" in line for line in lines) else "\n"
     nx, ny, nz = grid_points
+    ox, oy, oz = (float(component) for component in origin)
     lines[6:11] = [
-        f" {spacing:.15g} {spacing:.15g} {spacing:.15g}{newline}",
+        f" {ox:.15g} {oy:.15g} {oz:.15g}{newline}",
         f"{nx} {ny} {nz}{newline}",
         _format_vector_line(vectors[0], nx * spacing, newline),
         _format_vector_line(vectors[1], ny * spacing, newline),

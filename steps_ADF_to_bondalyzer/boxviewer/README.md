@@ -93,11 +93,13 @@ forces the window even when trame is installed.
   generation is not yet performed.
 - **Densf input**: enabling **Write densf.run** generates a new numbered run
   script beside the loaded molecule `.run` file. It copies
-  `Examp_Densf.run`, replacing only lines 7–11 with current spacing, grid
-  counts, and the setup's `v1/v2/v3` directions with their corresponding
-  grid extents. Existing files are never overwritten: subsequent outputs are
-  named `densf_1.run`, `densf_2.run`, and so on. Turning the toggle off keeps
-  generated files.
+  `Examp_Densf.run`, replacing only lines 7–11 with the box **origin** (line 7),
+  the grid counts (line 8), and the setup's `v1/v2/v3` directions with their
+  corresponding grid extents (lines 9–11). The grid spacing is not written on
+  its own line — densf takes the origin on line 7 and derives the spacing from
+  each vector's extent divided by its point count. Existing files are never
+  overwritten: subsequent outputs are named `densf_1.run`, `densf_2.run`, and
+  so on. Turning the toggle off keeps generated files.
 - **Bonds**: tubes from the deck's `BondOrders` block when present,
   otherwise a geometric cutoff (1.15 x sum of covalent radii). The status
   bar reports which source was used. Bond tube diameters are 75% of the
@@ -106,9 +108,10 @@ forces the window even when trame is installed.
   oriented along the normalised `v1/v2/v3`.
 - **Subset**: selected atoms get a cyan shell; the **Subset** switch shows
   only them (plus the box).
-- **Atom size**: drawer slider (0.2–2.0, default 1.0) scales the atom and
-  outline spheres; bonds and the box keep their size. The scene push is
-  debounced (~0.12 s after the drag settles) so dragging stays smooth —
+- **Atom size**: drawer slider (0.2–2.0, opening default 0.5) scales the atom
+  and outline spheres; bonds and the box keep their size. The viewer opens at
+  0.5 so the molecule reads as ball-and-stick before any adjustment. The scene
+  push is debounced (~0.12 s after the drag settles) so dragging stays smooth —
   each push re-tessellates and re-streams the glyph geometry.
 
 ## What you see (stage 2: `.t41`)

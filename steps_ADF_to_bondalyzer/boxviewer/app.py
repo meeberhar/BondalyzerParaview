@@ -90,6 +90,9 @@ VISIBILITY_SWITCHES: tuple[tuple[str, str, str, str, str], ...] = (
 ATOM_SCALE_MIN: float = 0.2
 ATOM_SCALE_MAX: float = 2.0
 ATOM_SCALE_STEP: float = 0.05
+#: Opening atom size when the viewer starts (smaller than full CPK so the
+#: molecule reads as ball-and-stick before the user adjusts the slider).
+ATOM_SCALE_DEFAULT: float = 0.5
 
 #: Slider range for the x-axis grid division count.
 GRID_DIVISIONS_MIN: int = 50
@@ -512,7 +515,7 @@ def run_viewer(
     state.densf_run_message = ""
     for state_key, *_rest in VISIBILITY_SWITCHES:
         setattr(state, state_key, True)
-    state.atom_scale = 1.0
+    state.atom_scale = ATOM_SCALE_DEFAULT
 
     geometry: RunfileGeometry | None = None
     setup: Setup | None = None
@@ -912,11 +915,16 @@ def run_viewer(
             )
             state.write_densf_run = False
             return
+        if len(state.box_origin) != 3:
+            state.densf_run_message = "Box origin unavailable; reload the scene."
+            state.write_densf_run = False
+            return
 
         try:
             output_path = write_densf_run(
                 DENSF_TEMPLATE_PATH,
                 Path(state.run_file).resolve().parent,
+                tuple(float(component) for component in state.box_origin),
                 float(spacing),
                 tuple(int(count) for count in grid_points),
                 setup.vectors,

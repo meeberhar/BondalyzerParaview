@@ -15,6 +15,7 @@ from boxmaker.atoms import parse_atom_list
 from boxmaker.box import compute_box
 from boxmaker.runfile import parse_runfile
 from boxviewer.app import (
+    ATOM_SCALE_DEFAULT,
     ATOM_SCALE_MAX,
     ATOM_SCALE_MIN,
     ATOM_SCALE_STEP,
@@ -108,9 +109,18 @@ def test_visibility_switches_have_labels_and_icons() -> None:
 
 
 def test_atom_scale_slider_range() -> None:
-    """Slider bounds bracket 1.0 (CPK default) on a positive step."""
-    assert ATOM_SCALE_MIN < 1.0 < ATOM_SCALE_MAX
+    """Slider bounds bracket the opening default and full CPK (1.0)."""
+    assert ATOM_SCALE_MIN < ATOM_SCALE_DEFAULT < ATOM_SCALE_MAX
+    assert ATOM_SCALE_DEFAULT < 1.0 < ATOM_SCALE_MAX
     assert ATOM_SCALE_STEP > 0.0
+
+
+def test_atom_scale_opening_default() -> None:
+    """The viewer opens at half CPK, on the slider's step grid."""
+    assert ATOM_SCALE_DEFAULT == 0.5
+    assert ATOM_SCALE_MIN <= ATOM_SCALE_DEFAULT <= ATOM_SCALE_MAX
+    steps = (ATOM_SCALE_DEFAULT - ATOM_SCALE_MIN) / ATOM_SCALE_STEP
+    assert abs(steps - round(steps)) < 1e-9
 
 
 def test_grid_division_slider_range() -> None:
