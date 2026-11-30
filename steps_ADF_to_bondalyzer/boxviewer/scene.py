@@ -197,8 +197,14 @@ def create_orientation_widget(
     widget.SetOrientationMarker(actor)
     widget.SetInteractor(interactor)
     widget.SetViewport(*ORIENTATION_WIDGET_VIEWPORT)
-    widget.InteractiveOff()
+    # Enable before disabling interaction: ``SetEnabled`` resets the
+    # interactive flag to ON, so calling ``InteractiveOff`` first is a no-op
+    # (VTK warns "Set interactor and Enabled before changing interaction").
+    # An interactive marker is serialized to vtk.js as an interactive
+    # CameraSync widget, which hijacks the main camera and freezes zoom,
+    # rotation, and picking in the browser.
     widget.SetEnabled(1)
+    widget.InteractiveOff()
     return widget
 
 

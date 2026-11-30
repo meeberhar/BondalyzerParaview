@@ -761,3 +761,30 @@ the spacing is still carried correctly.
 (0.5) instead of 1.0, so the viewer opens as ball-and-stick.  The scene builder
 keeps its neutral 1.0 default -- that is the glyph scale, not the app's opening
 value -- so `test_scene.py` is untouched.
+
+## 2026-11-30 — Frozen camera in the browser: the orientation widget was interactive
+
+**Symptom.**  With a scene loaded from the command line, the browser view had
+no working zoom -- and in fact no working rotation or atom picking either: the
+camera was completely frozen.
+
+**Cause.**  `create_orientation_widget` called `InteractiveOff()` *before*
+`SetEnabled(1)`.  `vtkOrientationMarkerWidget::SetEnabled` resets the
+interactive flag to ON -- exactly what the startup warning
+`Set interactor and Enabled before changing interaction` has been saying all
+along.  The widget therefore reached vtk.js through trame's
+`serialize_widget` as `{type: "CameraSync", interactive: true}`, and the
+client installed the orientation marker as an **interactive** widget that
+hijacks the main camera: every wheel/drag/click went to the marker, not the
+scene.
+
+**Fix.**  Enable first, then disable interaction (`SetEnabled(1)` followed by
+`InteractiveOff()`), so the serializer sends `interactive: false`.  Verified
+live: wheel zooms (camera z 22.27 -> 20.24), drag rotates (viewUp changes),
+clicks pick atoms (box refits), and the marker still renders in the corner.
+`test_scene.py` pins `GetEnabled() == 1 and GetInteractive() == 0` -- note the
+widget needs a render window attached for `SetEnabled` to succeed, so the
+regression test builds one.
+
+**Lesson.**  A VTK warning printed at startup is a bug report: this one named
+the exact ordering rule it was violating.

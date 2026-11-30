@@ -25,6 +25,7 @@ from vtkmodules.vtkFiltersSources import vtkSphereSource
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkRenderer,
+    vtkRenderWindow,
     vtkRenderWindowInteractor,
 )
 
@@ -166,6 +167,25 @@ def test_orientation_widget_is_larger_and_axes_are_lowercase() -> None:
     assert widget.GetViewport() == pytest.approx(ORIENTATION_WIDGET_VIEWPORT)
     assert ORIENTATION_WIDGET_VIEWPORT[2] - ORIENTATION_WIDGET_VIEWPORT[0] == 0.375
     assert ORIENTATION_WIDGET_VIEWPORT[3] - ORIENTATION_WIDGET_VIEWPORT[1] == 0.375
+    widget.SetEnabled(0)
+
+
+def test_orientation_widget_is_enabled_but_not_interactive() -> None:
+    """The marker is shown but must not hijack the camera.
+
+    ``vtkOrientationMarkerWidget.SetEnabled`` resets the interactive flag to
+    ON, so the widget must be enabled *before* ``InteractiveOff``.  An
+    interactive marker is serialized to vtk.js as an interactive CameraSync
+    widget, which freezes zoom, rotation, and picking in the browser.
+    """
+    render_window = vtkRenderWindow()
+    render_window.AddRenderer(vtkRenderer())
+    interactor = vtkRenderWindowInteractor()
+    interactor.SetRenderWindow(render_window)
+    interactor.Initialize()
+    widget = create_orientation_widget(interactor)
+    assert widget.GetEnabled() == 1
+    assert widget.GetInteractive() == 0
     widget.SetEnabled(0)
 
 
