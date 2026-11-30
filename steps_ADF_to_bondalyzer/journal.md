@@ -657,3 +657,29 @@ under `amspython`), the grid arrives as
 `origin=(0.0566918,)*3, counts=(271,256,109), side_lengths=(15.3635, 14.5131,
 6.1794)` Bohr = **8.130 x 7.680 x 3.270 A**, and the warm read is 0.0005 s with
 an identical grid (sidecar 2563 bytes).
+
+### `t41_scene.py`: the TAPE41 as a first-class viewer input
+
+`RunfileGeometry` and `Atom` are plain frozen dataclasses, so a TAPE41 can be
+expressed in the viewer's existing geometry form and every downstream piece
+(`build_scene`, `detect_bonds`, `resolve_atom_pick`, `SceneActors`) works
+unchanged.  Three functions:
+
+- `t41_geometry()` -- `Atom(index = file order, symbol, xyz in A)`.  The index
+  **is** the TAPE41 designation the user asked for: on Arwen the last nucleus
+  is `B33`, which is `B23` in the deck.
+- `t41_box()` -- the mesh from the `Grid` records, in Angstrom, `pad = 0`.
+  `Box.origin_local` must be the native-frame origin (the scene builds corners
+  as `origin_local + offsets * lengths` then maps through the frame), so a
+  mesh box sets `origin_local = frame.to_frame(origin)` and
+  `far_local = origin_local + lengths`.
+- `t41_bonds()` -- a TAPE41 has no `BondOrders`, so connectivity is the
+  covalent-radius rule.
+
+Measured on the real file: box origin (0.030, 0.030, 0.030) A, lengths
+**8.130 x 7.680 x 3.270 A**, 33 bonds, and exactly the 4 atoms
+`C11, H22, H30, H31` inside the mesh.
+
+A skewed grid is refused by `make_frame` rather than drawn as a slanted box --
+consistent with the rule used everywhere else in `boxmaker` that a bad frame is
+an error, never silently repaired.

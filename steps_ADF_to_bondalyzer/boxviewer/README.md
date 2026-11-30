@@ -94,6 +94,7 @@ forces the window even when trame is installed.
 | `densf_run.py` | Example-template expansion and numbered densf script output. |
 | `grid.py` | Grid spacing and grid point count calculations.       |
 | `t41_bridge.py` | Runs `amspython read_t41.py --json`, caches the geometry sidecar. |
+| `t41_scene.py` | TAPE41 → viewer geometry, mesh box, geometric bonds.    |
 | `scene.py` | Pure VTK scene builder (headless-testable, no trame).      |
 | `app.py`   | trame application: toolbar, left drawer, file dialogs, status. |
 | `native.py`| Native desktop VTK window fallback (no trame / `--native`). |
