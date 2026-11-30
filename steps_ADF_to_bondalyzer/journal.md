@@ -474,6 +474,16 @@ coordinate values in their stored units. The README documents invocation from
 a separate terminal using `$AMSBIN/amspython`. Tests use a fake KFReader, so
 the validation suite does not require an AMS installation.
 
+## 2026-11-29 — Include T41 grid box dimensions
+
+Extended the T41 reader to report `Grid/Start_point`, the x/y/z point counts,
+the three grid step vectors, and grid-box side lengths. Each side length is
+the norm of its step vector multiplied by `point count - 1`, because the count
+includes both end points. Human-readable and JSON output include the origin,
+counts, and side lengths; grid records remain in their stored units. A T41
+without a `Grid` section still returns its geometry and reports the grid as
+absent.
+
 ---
 
 ## 2026-11-28 — BoxViewer branch: T41 reading through an AMS subprocess

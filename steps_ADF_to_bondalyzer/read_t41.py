@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from typing import Protocol
 
 __all__ = [
     "T41Geometry",
+    "T41Grid",
     "T41ReadError",
     "format_geometry",
     "format_json",
@@ -36,6 +38,30 @@ __all__ = [
 
 class T41ReadError(Exception):
     """Raised when a T41 file cannot provide the requested geometry records."""
+
+
+@dataclass(frozen=True)
+class T41Grid:
+    """Grid origin, sampling vectors, point counts, and box-side lengths.
+
+    All dimensional values remain in the units stored in the RKF file.
+
+    Attributes:
+        origin: Grid ``Start_point`` (the first grid point) as an xyz tuple.
+        point_counts: Number of grid points along x, y, and z.
+        step_vectors: Per-point x, y, and z step vectors.
+        side_lengths: Physical box lengths along the three grid axes, calculated
+            as ``norm(step_vector) * (point_count - 1)``.
+    """
+
+    origin: tuple[float, float, float]
+    point_counts: tuple[int, int, int]
+    step_vectors: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]
+    side_lengths: tuple[float, float, float]
 
 
 class _KFReader(Protocol):
@@ -53,11 +79,13 @@ class T41Geometry:
         labels: Atom labels in their original file order.
         xyznuc: Flat ``x, y, z`` coordinate values, three per atom.
         unit_of_length: Optional value of ``Geometry/unit of length``.
+        grid: Optional T41 grid metadata, when this file contains a Grid section.
     """
 
     labels: tuple[str, ...]
     xyznuc: tuple[float, ...]
     unit_of_length: float | None
+    grid: T41Grid | None = None
 
 
 def parse_labels(value: object, count: int) -> tuple[str, ...]:
@@ -132,28 +160,95 @@ def _float_values(value: object, name: str, expected_count: int) -> tuple[float,
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         values = value
     else:
-        raise T41ReadError(f"Geometry/{name} is not numeric")
+        raise T41ReadError(f"{name} is not numeric")
 
     if len(values) != expected_count:
         raise T41ReadError(
-            f"Geometry/{name} contains {len(values)} values; expected {expected_count}"
+            f"{name} contains {len(values)} values; expected {expected_count}"
         )
     result = []
     for item in values:
         if not isinstance(item, (int, float)):
-            raise T41ReadError(f"Geometry/{name} contains a non-numeric value")
+            raise T41ReadError(f"{name} contains a non-numeric value")
         result.append(float(item))
     return tuple(result)
 
 
+def _read_grid(reader: _KFReader) -> T41Grid | None:
+    """Read grid origin, counts, and vectors, if the RKF file has a Grid section.
+
+    Args:
+        reader: Open AMS RKF reader.
+
+    Returns:
+        Grid metadata, or ``None`` if none of the required Grid records exist.
+
+    Raises:
+        T41ReadError: If the Grid section is incomplete or contains invalid data.
+    """
+    record_names = (
+        "Start_point",
+        "nr of points x",
+        "nr of points y",
+        "nr of points z",
+        "x-vector",
+        "y-vector",
+        "z-vector",
+    )
+    records: dict[str, object] = {}
+    missing = []
+    for name in record_names:
+        try:
+            records[name] = reader.read("Grid", name)
+        except KeyError:
+            missing.append(name)
+
+    if len(missing) == len(record_names):
+        return None
+    if missing:
+        raise T41ReadError("Grid section is incomplete; missing " + ", ".join(missing))
+
+    origin = _float_values(records["Start_point"], "Grid/Start_point", 3)
+    count_values = []
+    for axis in "xyz":
+        name = f"nr of points {axis}"
+        value = records[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise T41ReadError(f"Grid/{name} must be a positive integer")
+        count_values.append(value)
+    point_counts = (count_values[0], count_values[1], count_values[2])
+
+    vector_values = tuple(
+        _float_values(records[f"{axis}-vector"], f"Grid/{axis}-vector", 3)
+        for axis in "xyz"
+    )
+    side_lengths = tuple(
+        math.sqrt(sum(component * component for component in vector))
+        * (point_count - 1)
+        for vector, point_count in zip(vector_values, point_counts)
+    )
+
+    return T41Grid(
+        origin=(origin[0], origin[1], origin[2]),
+        point_counts=point_counts,
+        step_vectors=(
+            (vector_values[0][0], vector_values[0][1], vector_values[0][2]),
+            (vector_values[1][0], vector_values[1][1], vector_values[1][2]),
+            (vector_values[2][0], vector_values[2][1], vector_values[2][2]),
+        ),
+        side_lengths=(side_lengths[0], side_lengths[1], side_lengths[2]),
+    )
+
+
 def read_geometry(path: str | Path) -> T41Geometry:
-    """Read ``nnuc``, ``labels``, and ``xyznuc`` from an AMS/ADF T41 file.
+    """Read nuclear geometry and optional grid data from an AMS/ADF T41 file.
 
     Args:
         path: Path to the ``.t41`` or other AMS RKF file.
 
     Returns:
-        Parsed geometry. Coordinates remain in the file's stored units.
+        Parsed geometry and grid metadata. Dimensional values remain in the
+        file's stored units.
 
     Raises:
         T41ReadError: If AMS's RKF reader is unavailable or required records are
@@ -189,10 +284,11 @@ def read_geometry(path: str | Path) -> T41Geometry:
             unit = None
         else:
             unit = _float_values(unit_value, "unit of length", 1)[0]
+        grid = _read_grid(reader)
     except KeyError as exc:
         raise T41ReadError(f"required RKF record is missing: {exc}") from exc
 
-    return T41Geometry(labels, coordinates, unit)
+    return T41Geometry(labels, coordinates, unit, grid)
 
 
 def format_geometry(geometry: T41Geometry, source: str | Path) -> str:
@@ -227,11 +323,45 @@ def format_geometry(geometry: T41Geometry, source: str | Path) -> str:
     for index, label in enumerate(geometry.labels):
         x, y, z = geometry.xyznuc[3 * index : 3 * index + 3]
         lines.append(f"  {index + 1:>3} {label:>5} {x:>16.9f} {y:>16.9f} {z:>16.9f}")
+    if geometry.grid is None:
+        lines.extend(["", "Grid: no grid records found"])
+    else:
+        grid = geometry.grid
+        lines.extend(
+            [
+                "",
+                (
+                    "Grid (values as stored; origin is the first grid point"
+                    + (
+                        f"; Geometry/unit of length={geometry.unit_of_length:g}"
+                        if geometry.unit_of_length is not None
+                        else ""
+                    )
+                    + "):"
+                ),
+                (
+                    "  origin: "
+                    f"({grid.origin[0]:.9f}, {grid.origin[1]:.9f}, "
+                    f"{grid.origin[2]:.9f})"
+                ),
+                (
+                    "  points: "
+                    f"{grid.point_counts[0]} x {grid.point_counts[1]} x "
+                    f"{grid.point_counts[2]}"
+                ),
+                (
+                    "  side lengths: "
+                    f"x={grid.side_lengths[0]:.9f}, "
+                    f"y={grid.side_lengths[1]:.9f}, "
+                    f"z={grid.side_lengths[2]:.9f}"
+                ),
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
 def format_json(geometry: T41Geometry, source: str | Path) -> str:
-    """Render the geometry records as a single JSON object.
+    """Render the geometry and optional grid records as a JSON object.
 
     This is the machine-readable form consumed by BoxViewer's T41 bridge, so
     the values are emitted exactly as stored (no unit conversion) and the
@@ -242,15 +372,26 @@ def format_json(geometry: T41Geometry, source: str | Path) -> str:
         source: Source filename recorded in the output.
 
     Returns:
-        A JSON document with ``source``, ``nnuc``, ``labels``, ``xyznuc`` and
-        ``unit_of_length`` keys, terminated by a newline.
+        A JSON document with source and geometry keys plus ``grid`` (null if
+        absent), terminated by a newline.
     """
+    grid = geometry.grid
     payload = {
         "source": str(source),
         "nnuc": len(geometry.labels),
         "labels": list(geometry.labels),
         "xyznuc": list(geometry.xyznuc),
         "unit_of_length": geometry.unit_of_length,
+        "grid": (
+            {
+                "origin": list(grid.origin),
+                "point_counts": list(grid.point_counts),
+                "step_vectors": [list(vector) for vector in grid.step_vectors],
+                "side_lengths": list(grid.side_lengths),
+            }
+            if grid is not None
+            else None
+        ),
     }
     return json.dumps(payload, sort_keys=True) + "\n"
 

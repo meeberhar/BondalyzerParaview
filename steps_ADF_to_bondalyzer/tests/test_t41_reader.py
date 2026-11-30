@@ -10,6 +10,7 @@ from types import ModuleType
 import pytest
 from read_t41 import (
     T41Geometry,
+    T41Grid,
     T41ReadError,
     format_geometry,
     format_json,
@@ -79,6 +80,13 @@ def test_read_geometry_uses_ams_reader(
         "labels": "C".ljust(160) + "B".ljust(160),
         "xyznuc": [0, 1, 2, 3, 4, 5],
         "unit of length": 1.0,
+        "Start_point": [1.0, 2.0, 3.0],
+        "nr of points x": 3,
+        "nr of points y": 5,
+        "nr of points z": 11,
+        "x-vector": [0.5, 0.0, 0.0],
+        "y-vector": [0.0, 0.3, 0.4],
+        "z-vector": [0.0, 0.0, 0.1],
     }
     calls: list[tuple[str, str]] = []
 
@@ -105,12 +113,25 @@ def test_read_geometry_uses_ams_reader(
         labels=("C", "B"),
         xyznuc=(0.0, 1.0, 2.0, 3.0, 4.0, 5.0),
         unit_of_length=1.0,
+        grid=T41Grid(
+            origin=(1.0, 2.0, 3.0),
+            point_counts=(3, 5, 11),
+            step_vectors=((0.5, 0.0, 0.0), (0.0, 0.3, 0.4), (0.0, 0.0, 0.1)),
+            side_lengths=(1.0, 2.0, 1.0),
+        ),
     )
     assert calls == [
         ("Geometry", "nnuc"),
         ("Geometry", "labels"),
         ("Geometry", "xyznuc"),
         ("Geometry", "unit of length"),
+        ("Grid", "Start_point"),
+        ("Grid", "nr of points x"),
+        ("Grid", "nr of points y"),
+        ("Grid", "nr of points z"),
+        ("Grid", "x-vector"),
+        ("Grid", "y-vector"),
+        ("Grid", "z-vector"),
     ]
 
 
@@ -153,6 +174,12 @@ def test_format_geometry_prints_labels_and_coordinate_triples() -> None:
         labels=("C", "H"),
         xyznuc=(1.0, 2.0, 3.0, -1.0, -2.0, -3.0),
         unit_of_length=1.0,
+        grid=T41Grid(
+            origin=(0.1, 0.2, 0.3),
+            point_counts=(5, 6, 7),
+            step_vectors=((0.25, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 1.0)),
+            side_lengths=(1.0, 2.5, 6.0),
+        ),
     )
 
     text = format_geometry(geometry, "sample.t41")
@@ -163,6 +190,10 @@ def test_format_geometry_prints_labels_and_coordinate_triples() -> None:
     assert "  2     H" in text
     assert "     1.000000000" in text
     assert "    -3.000000000" in text
+    assert "Grid (values as stored" in text
+    assert "origin: (0.100000000, 0.200000000, 0.300000000)" in text
+    assert "points: 5 x 6 x 7" in text
+    assert "side lengths: x=1.000000000, y=2.500000000, z=6.000000000" in text
 
 
 def test_format_json_emits_the_records_as_one_object() -> None:
@@ -181,6 +212,7 @@ def test_format_json_emits_the_records_as_one_object() -> None:
         "source": "sample.t41",
         "unit_of_length": 1.0,
         "xyznuc": [1.0, 2.0, 3.0, -1.0, -2.0, -3.0],
+        "grid": None,
     }
 
 
@@ -208,6 +240,13 @@ def test_cli_json_flag_prints_json(
             "labels": "C".ljust(160) + "B".ljust(160),
             "xyznuc": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
             "unit of length": 1.0,
+            "Start_point": [1.0, 2.0, 3.0],
+            "nr of points x": 3,
+            "nr of points y": 5,
+            "nr of points z": 11,
+            "x-vector": [0.5, 0.0, 0.0],
+            "y-vector": [0.0, 0.3, 0.4],
+            "z-vector": [0.0, 0.0, 0.1],
         },
     )
 
@@ -217,6 +256,12 @@ def test_cli_json_flag_prints_json(
     assert payload["nnuc"] == 2
     assert payload["labels"] == ["C", "B"]
     assert payload["xyznuc"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    assert payload["grid"] == {
+        "origin": [1.0, 2.0, 3.0],
+        "point_counts": [3, 5, 11],
+        "step_vectors": [[0.5, 0.0, 0.0], [0.0, 0.3, 0.4], [0.0, 0.0, 0.1]],
+        "side_lengths": [1.0, 2.0, 1.0],
+    }
 
 
 def test_cli_without_flag_keeps_text_table(
