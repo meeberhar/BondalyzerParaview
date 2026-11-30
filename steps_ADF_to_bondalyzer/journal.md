@@ -598,3 +598,47 @@ A drawer caption first used Python's `if not box_frozen else` inside a `v_text`
 expression.  Vue evaluates that as JavaScript, so the whole layout failed to
 mount with `SyntaxError: missing ) after argument list` and the viewer rendered
 blank.  `v_text` expressions are JavaScript, not Python.
+
+---
+
+## 2026-11-29 — Workflow revision: the two stages are independent
+
+### Why the mapping and the freeze toggle were removed
+
+The real pipeline is: `.run` -> interactive mesh -> `densf` input -> (external
+`densf`) -> `.t41` -> Bondalyzer atom list.  The `.run` and `.t41` halves never
+meet: atom selection for Bondalyzer is done **entirely inside the `.t41`**, in
+`.t41` coordinates and `.t41` numbering.  The positional `.run` <-> `.t41` map
+(`t41_map.py`) and the freeze-box toggle that made that map inspectable both
+solved a problem the workflow does not have, so both are deleted
+(`refactor(boxviewer): drop freeze-box and .run/.t41 atom mapping`).  The
+pre-revision behaviour stays recoverable at commit `bc391c7`.
+
+`t41_bridge.py` is **kept** — a `.t41`-first workflow needs exactly what it
+provides (subprocess read under `amspython` + sidecar cache).
+
+### The mesh lives in the `.t41` itself
+
+`read_t41.py` already reads the `Grid` section (`T41Grid`, `_read_grid`,
+commit `59fca4a`), and `format_json()` already emits a `grid` key.  Measured on
+`Arwen/Arwen.t41`:
+
+- `Start_point` = (0.0566918, 0.0566918, 0.0566918) Bohr
+- `nr of points x|y|z` = 271, 256, 109
+- `x|y|z-vector` = 0.0569018, 0.0569141, 0.0572167 Bohr
+- extents = **8.130 x 7.680 x 3.270 A** at spacing **0.0301 A**
+
+which reproduces `Arwen/densf.run` exactly.  So the `.t41` stage needs no setup
+file and no sidecar to draw the mesh box.
+
+### The mesh is a sub-region, not the whole molecule
+
+Only **4 of the 33** `.t41` atoms lie inside the grid box.  That is correct --
+the mesh was fitted to `B23, C26, C28, C30` plus 1 A of pad -- and it has two
+consequences for the `.t41` stage: the box must **not** be re-fitted when atoms
+are clicked (it is the mesh, not a fit), and the camera must frame the whole
+molecule so the atoms outside the mesh stay clickable.
+
+`KFReader` has no section-listing API (only `read`, `variable_type`, `word`,
+`endian`, `path`), so grid probing must name each record explicitly -- which is
+what `_read_grid()` already does.

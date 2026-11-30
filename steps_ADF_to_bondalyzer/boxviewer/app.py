@@ -44,13 +44,6 @@ from boxviewer.scene import (
     clear_scene,
     create_orientation_widget,
 )
-from boxviewer.t41_bridge import T41Atoms, T41BridgeError, load_t41
-from boxviewer.t41_map import (
-    DEFAULT_TOLERANCE_ANGSTROM,
-    AtomMap,
-    build_atom_map,
-    format_designations,
-)
 
 try:
     from trame.app import get_server
@@ -69,8 +62,7 @@ __all__ = [
     "GRID_DIVISIONS_MIN",
     "TRAME_AVAILABLE",
     "atom_selection_for_indices",
-    "frozen_display_selection",
-    "inspect_atom_selection",
+    "format_atom_labels",
     "load_scene_inputs",
     "open_native_file_dialog",
     "resolve_atom_pick",
@@ -107,7 +99,6 @@ _USER_ERRORS = (
     SetupFileError,
     AtomSelectionError,
     BoxGeometryError,
-    T41BridgeError,
     OSError,
     ValueError,
 )
@@ -261,8 +252,8 @@ def display_selection_for_indices(
 ) -> AtomSelection:
     """Build an ``AtomSelection`` that may legitimately be empty.
 
-    A frozen box is drawn with the whole molecule and **no** atoms selected, so
-    the display path needs an empty selection, which
+    A freshly loaded molecule is drawn with the whole structure visible and **no**
+    atoms selected, so the display path needs an empty selection, which
     :func:`atom_selection_for_indices` rejects because a box cannot be fitted
     to nothing.
 
@@ -283,51 +274,26 @@ def display_selection_for_indices(
     return AtomSelection(atoms=atoms, included=tuple(atom.index for atom in atoms))
 
 
-def inspect_atom_selection(
-    inspected_indices: Sequence[int],
-    clicked_index: int,
-    all_indices: Sequence[int],
-) -> tuple[int, ...]:
-    """Toggle one atom in the frozen-mode inspect set.
-
-    Unlike :func:`toggle_atom_selection` there is **no** full-molecule
-    fallback: an empty inspect set is the point of freezing, since it is what
-    shows the box with the whole molecule and nothing selected.
+def format_atom_labels(
+    indices: Sequence[int], atoms: Sequence[Atom], prefix: str = ""
+) -> str:
+    """Render the selected atoms' ``Symbol+Index`` designations for the drawer.
 
     Args:
-        inspected_indices: Currently highlighted 1-based indices.
-        clicked_index: The atom index clicked in the viewer.
-        all_indices: Every valid 1-based atom index in the molecule.
+        indices: Selected 1-based indices, in display order.
+        atoms: Atoms of the loaded geometry, whose own numbering is used.
+        prefix: Text naming the numbering scheme, e.g. ``" (.t41)"``.
 
     Returns:
-        Sorted inspect indices after applying the toggle.
-
-    Raises:
-        ValueError: If ``clicked_index`` is not an atom of the molecule.
+        ``"No atoms selected"`` for an empty selection, else the comma-separated
+        designations, e.g. ``"C9, B33"``.
     """
-    available = set(all_indices)
-    if clicked_index not in available:
-        raise ValueError(f"clicked atom index {clicked_index} is not in the molecule")
+    if not indices:
+        return "No atoms selected"
 
-    inspected = set(inspected_indices) & available
-    if clicked_index in inspected:
-        inspected.remove(clicked_index)
-    else:
-        inspected.add(clicked_index)
-    return tuple(sorted(inspected))
-
-
-def frozen_display_selection(
-    box_frozen: bool,
-    inspected_indices: Sequence[int],
-    selected_indices: Sequence[int],
-) -> tuple[int, ...]:
-    """Return which atoms the subset shells should mark right now.
-
-    While the box is frozen the shells follow the inspect set (clicks only
-    highlight); coupled to the box they follow the live selection.
-    """
-    return tuple(inspected_indices if box_frozen else selected_indices)
+    by_index = {atom.index: atom for atom in atoms}
+    parts = [by_index[index].label + prefix for index in indices if index in by_index]
+    return ", ".join(parts) if parts else "No atoms selected"
 
 
 def resolve_atom_pick(
@@ -413,7 +379,6 @@ def run_viewer(
     setup_path: Path | None = None,
     port: int | None = None,
     open_browser: bool = True,
-    t41_path: Path | None = None,
 ) -> None:
     """Launch the trame viewer.
 
@@ -422,7 +387,6 @@ def run_viewer(
         setup_path: Initial ``densfsetup`` file, if any.
         port: Server port; ``None`` lets trame choose.
         open_browser: Open a browser window on start.
-        t41_path: Initial ``.t41`` file whose atoms are matched to the deck.
 
     Raises:
         RuntimeError: If trame is not installed.
@@ -442,9 +406,6 @@ def run_viewer(
 
     state.run_file = str(run_path) if run_path else ""
     state.setup_file = str(setup_path) if setup_path else ""
-    state.t41_file = str(t41_path) if t41_path else ""
-    state.t41_map_text = "No .t41 loaded"
-    state.box_frozen = False
     state.status_text = "No scene loaded"
     state.status_ok = True
     state.has_scene = False
@@ -473,13 +434,7 @@ def run_viewer(
     bonds: Sequence[tuple[int, int]] = ()
     bond_source = "none"
     selected_indices: tuple[int, ...] = ()
-    inspected_indices: tuple[int, ...] = ()
     atom_actor_ids: dict[str, Sequence[Atom]] = {}
-    t41_atoms: T41Atoms | None = None
-    atom_map: AtomMap | None = None
-    # Frozen-box state: the box captured at freeze time and the selection it
-    # was fitted to, which unfreezing restores.
-    freeze: dict[str, Any] = {"active": False, "box": None, "selection": ()}
 
     def update_grid_state() -> None:
         """Recalculate the displayed spacing and counts from current box state."""
@@ -555,27 +510,18 @@ def run_viewer(
             }
         )
 
-    def render_selection(
-        reset_camera: bool, display_indices: Sequence[int] | None = None
-    ) -> None:
-        """Rebuild actors from the live selection, honouring a frozen box.
+    def render_selection(*, reset_camera: bool) -> None:
+        """Rebuild actors from the live selection.
 
         Args:
             reset_camera: Reset the renderer camera to include the new scene.
-            display_indices: Atoms to mark with subset shells; defaults to the
-                inspect set while frozen and the live selection otherwise.
         """
         nonlocal scene
         if geometry is None or setup is None:
             return
-        if display_indices is None:
-            display_indices = frozen_display_selection(
-                bool(state.box_frozen), inspected_indices, selected_indices
-            )
-        display = display_selection_for_indices(geometry, display_indices)
+        display = display_selection_for_indices(geometry, selected_indices)
 
-        frozen = freeze["box"] if state.box_frozen else None
-        box = frozen if frozen is not None else _fit_box(selected_indices)
+        box = _fit_box(selected_indices)
         if box is None:
             return
 
@@ -594,9 +540,7 @@ def run_viewer(
         atom_actor_ids.clear()
         atom_actor_ids.update(actor_ids)
 
-        state.selected_atoms_text = format_designations(
-            display.indices, geometry.atoms, atom_map
-        )
+        state.selected_atoms_text = format_atom_labels(display.indices, geometry.atoms)
         state.selected_atom_indices = list(display.indices)
         state.box_origin = list(box.origin)
         state.box_lengths = list(box.lengths)
@@ -612,7 +556,6 @@ def run_viewer(
             f"{geometry.source.name}: {len(geometry.atoms)} atoms, "
             f"{len(display)} selected, {len(bonds)} bonds ({bond_source})  |  "
             f"box pad={setup.pad:g} A"
-            + ("  |  BOX FROZEN: clicks inspect atoms only" if state.box_frozen else "")
         )
         state.status_ok = True
         state.has_scene = True
@@ -631,48 +574,9 @@ def run_viewer(
             orthotol=setup.orthotol,
         )
 
-    def refresh_atom_map() -> None:
-        """Read the selected ``.t41`` and map it onto the loaded deck atoms."""
-        nonlocal t41_atoms, atom_map
-        path_text = str(state.t41_file or "")
-        if not path_text:
-            t41_atoms = None
-            atom_map = None
-            state.t41_map_text = "No .t41 loaded"
-            return
-
-        state.status_text = f"Reading {Path(path_text).name} ..."
-        state.status_ok = True
-        refresh_view()
-        try:
-            t41_atoms = load_t41(Path(path_text))
-            if geometry is None:
-                atom_map = None
-                state.t41_map_text = (
-                    f"{t41_atoms.source.name}: {len(t41_atoms)} atoms; "
-                    "load a .run file to map them"
-                )
-                return
-            atom_map = build_atom_map(
-                geometry.atoms, t41_atoms, DEFAULT_TOLERANCE_ANGSTROM
-            )
-            state.t41_map_text = (
-                f"{t41_atoms.source.name}: {len(atom_map)} atoms mapped "
-                f"(max Δ {atom_map.max_distance:.3g} A)"
-            )
-        except _USER_ERRORS as exc:
-            t41_atoms = None
-            atom_map = None
-            state.t41_map_text = f"Error: {exc}"
-            state.status_text = f"Error: {exc}"
-            state.status_ok = False
-            refresh_view()
-            return
-
     def rebuild() -> None:
         """Reload both files and rebuild the scene, reporting via status."""
         nonlocal geometry, setup, bonds, bond_source, selected_indices
-        nonlocal inspected_indices, freeze, atom_map, t41_atoms
         run_text, setup_text = state.run_file, state.setup_file
         if not run_text or not setup_text:
             state.status_text = "Load a .run file and a parameter file"
@@ -692,16 +596,8 @@ def run_viewer(
             setup = loaded_setup
             bonds = loaded_bonds
             bond_source = loaded_bond_source
+            # A reload restarts from the setup file's atom list.
             selected_indices = selection.indices
-            # A reload restarts from the setup file: unfrozen, nothing inspected.
-            freeze = {"active": False, "box": None, "selection": ()}
-            inspected_indices = ()
-            if state.box_frozen:
-                state.box_frozen = False
-            if str(state.t41_file or ""):
-                refresh_atom_map()
-            else:
-                atom_map = None
             render_selection(reset_camera=True)
         except _USER_ERRORS as exc:
             state.status_text = f"Error: {exc}"
@@ -709,45 +605,10 @@ def run_viewer(
             refresh_view()
             return
 
-    @state.change("box_frozen")
-    def _on_box_frozen(box_frozen: bool, **_kwargs: object) -> None:
-        """Freeze the fitted box, or release it and re-couple to the selection."""
-        nonlocal selected_indices, inspected_indices, freeze
-        requested = bool(box_frozen)
-        if geometry is None or setup is None or requested == freeze["active"]:
-            if requested and (geometry is None or setup is None):
-                state.box_frozen = False
-            return
-        try:
-            if requested:
-                if not selected_indices:
-                    # Nothing to freeze a box to; the fitted box needs atoms.
-                    state.box_frozen = False
-                    return
-                freeze = {
-                    "active": True,
-                    "box": _fit_box(selected_indices),
-                    "selection": tuple(selected_indices),
-                }
-                # Frozen means "box plus whole molecule, nothing selected".
-                selected_indices = ()
-                inspected_indices = ()
-                render_selection(reset_camera=False)
-            else:
-                restored = freeze["selection"]
-                freeze = {"active": False, "box": None, "selection": ()}
-                selected_indices = restored
-                inspected_indices = ()
-                render_selection(reset_camera=False)
-        except _USER_ERRORS as exc:
-            state.status_text = f"Error changing box freeze: {exc}"
-            state.status_ok = False
-            refresh_view()
-
     @ctrl.add("atom_clicked")
     def _on_atom_clicked(pick_info: object = None, **_kwargs: object) -> None:
-        """Toggle the picked atom, moving the box only when it is unfrozen."""
-        nonlocal selected_indices, inspected_indices
+        """Toggle the picked atom, which refits the box to the new selection."""
+        nonlocal selected_indices
         if geometry is None:
             return
         atom_index = resolve_atom_pick(pick_info, atom_actor_ids)
@@ -755,14 +616,9 @@ def run_viewer(
             return
         all_indices = tuple(atom.index for atom in geometry.atoms)
         try:
-            if state.box_frozen:
-                inspected_indices = inspect_atom_selection(
-                    inspected_indices, atom_index, all_indices
-                )
-            else:
-                selected_indices = toggle_atom_selection(
-                    selected_indices, atom_index, all_indices
-                )
+            selected_indices = toggle_atom_selection(
+                selected_indices, atom_index, all_indices
+            )
             render_selection(reset_camera=False)
         except _USER_ERRORS as exc:
             state.status_text = f"Error updating atom selection: {exc}"
@@ -770,23 +626,17 @@ def run_viewer(
             refresh_view()
 
     def pick(kind: str) -> None:
-        """Open a file dialog for ``kind`` ('run', 'setup' or 't41')."""
+        """Open a file dialog for ``kind`` ('run' or 'setup')."""
         prompts = {
             "run": "Select ADF/AMS .run geometry file",
             "setup": "Select densfsetup parameter file",
-            "t41": "Select AMS/ADF .t41 (TAPE41) file",
         }
         start = os.path.dirname(getattr(state, f"{kind}_file") or os.getcwd())
         chosen = open_native_file_dialog(prompts[kind], start)
         if not chosen:
             return
         setattr(state, f"{kind}_file", chosen)
-        if kind == "t41":
-            refresh_atom_map()
-            if geometry is not None and setup is not None:
-                render_selection(reset_camera=False)
-        else:
-            rebuild()
+        rebuild()
 
     def make_visibility_handler(state_key: str, group: str) -> Callable[..., None]:
         """Return the ``state.change`` handler for one visibility switch."""
@@ -866,10 +716,6 @@ def run_viewer(
     def _on_open_setup() -> None:
         pick("setup")
 
-    @ctrl.add("open_t41")
-    def _on_open_t41() -> None:
-        pick("t41")
-
     @ctrl.add("reload_scene")
     def _on_reload() -> None:
         rebuild()
@@ -895,13 +741,6 @@ def run_viewer(
                 size="small",
                 prepend_icon="mdi-file-cog-outline",
                 click=ctrl.open_setup,
-            )
-            v3.VBtn(
-                "Open .t41",
-                variant="outlined",
-                size="small",
-                prepend_icon="mdi-database-import-outline",
-                click=ctrl.open_t41,
             )
             v3.VBtn(
                 "Reload",
@@ -931,26 +770,6 @@ def run_viewer(
                         density="compact",
                         hide_details=True,
                     )
-                v3.VDivider(classes="my-3")
-                v3.VListSubheader("Box", classes="px-0 text-uppercase")
-                v3.VSwitch(
-                    v_model=("box_frozen",),
-                    on_icon="mdi-cube-snowflake",
-                    off_icon="mdi-cube-outline",
-                    label="Freeze box",
-                    color="primary",
-                    density="compact",
-                    hide_details=True,
-                )
-                html.Div(
-                    v_text=(
-                        "box_frozen"
-                        " ? 'Box frozen: clicks inspect atoms only'"
-                        " : 'Box follows atom selection'"
-                    ),
-                    classes="text-caption text-grey",
-                    style="white-space: normal;",
-                )
                 v3.VDivider(classes="my-3")
                 v3.VListSubheader("Atom size", classes="px-0 text-uppercase")
                 # No inline `label`: the label above the slider keeps the full
@@ -1037,18 +856,6 @@ def run_viewer(
                     classes="text-caption text-grey text-truncate",
                     title=("setup_file",),
                 )
-                html.Div(
-                    v_text="t41_file || 'no .t41 file'",
-                    classes="text-caption text-grey text-truncate",
-                    title=("t41_file",),
-                )
-                v3.VDivider(classes="my-3")
-                v3.VListSubheader("T41 mapping", classes="px-0 text-uppercase")
-                html.Div(
-                    v_text="t41_map_text",
-                    classes="text-caption text-grey",
-                    style="white-space: normal; overflow-wrap: anywhere;",
-                )
                 v3.VDivider(classes="my-3")
                 v3.VListSubheader("Selected atoms", classes="px-0 text-uppercase")
                 html.Div(
@@ -1096,11 +903,6 @@ def run_viewer(
 
     if run_path and setup_path:
         rebuild()
-    elif t41_path:
-        # No molecule loaded yet: report the T41 contents so the file button
-        # gives feedback, and the map is built once a .run file arrives.
-        refresh_atom_map()
-        refresh_view()
 
     print(f"[BoxViewer] {state.status_text}")
     server.start(port=port, open_browser=open_browser)
