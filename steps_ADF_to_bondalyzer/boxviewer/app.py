@@ -11,6 +11,7 @@ comes from :mod:`boxviewer.scene`, and all file parsing from the
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import shutil
 import subprocess
@@ -44,6 +45,8 @@ from boxviewer.scene import (
     clear_scene,
     create_orientation_widget,
 )
+from boxviewer.t41_bridge import T41BridgeError, load_t41
+from boxviewer.t41_scene import t41_bonds, t41_box, t41_geometry
 
 try:
     from trame.app import get_server
@@ -60,13 +63,17 @@ except ImportError:  # pragma: no cover - exercised only without trame
 __all__ = [
     "GRID_DIVISIONS_MAX",
     "GRID_DIVISIONS_MIN",
+    "MODE_RUN",
+    "MODE_T41",
     "TRAME_AVAILABLE",
     "atom_selection_for_indices",
     "format_atom_labels",
     "load_scene_inputs",
+    "mesh_spacing",
     "open_native_file_dialog",
     "resolve_atom_pick",
     "run_viewer",
+    "toggle_atom_membership",
     "toggle_atom_selection",
 ]
 
@@ -93,12 +100,17 @@ GRID_DIVISIONS_MAX: int = 300
 #: coalescing the drag events keeps the slider responsive.
 VIEW_PUSH_DEBOUNCE_S: float = 0.12
 
+#: The two independent stages of the workflow, keyed by which file was loaded.
+MODE_RUN: str = "run"
+MODE_T41: str = "t41"
+
 #: Errors that are shown in the status bar instead of raised to the user.
 _USER_ERRORS = (
     RunfileError,
     SetupFileError,
     AtomSelectionError,
     BoxGeometryError,
+    T41BridgeError,
     OSError,
     ValueError,
 )
@@ -296,6 +308,68 @@ def format_atom_labels(
     return ", ".join(parts) if parts else "No atoms selected"
 
 
+def toggle_atom_membership(
+    selected_indices: Sequence[int],
+    clicked_index: int,
+    all_indices: Sequence[int],
+) -> tuple[int, ...]:
+    """Toggle one atom with no full-molecule fallback.
+
+    Used by the ``.t41`` stage, where the list is the set of atoms Bondalyzer
+    will analyse: emptying it is a legitimate state (nothing chosen yet), and
+    silently selecting every atom would be the opposite of what the user meant.
+
+    Args:
+        selected_indices: Currently selected 1-based indices.
+        clicked_index: The clicked atom index.
+        all_indices: Every valid index of the loaded geometry.
+
+    Returns:
+        Sorted indices after applying the toggle.
+
+    Raises:
+        ValueError: If ``clicked_index`` is not an atom of the geometry.
+    """
+    available = set(all_indices)
+    if clicked_index not in available:
+        raise ValueError(f"clicked atom index {clicked_index} is not in the molecule")
+    inspected = set(selected_indices) & available
+    if clicked_index in inspected:
+        inspected.remove(clicked_index)
+    else:
+        inspected.add(clicked_index)
+    return tuple(sorted(inspected))
+
+
+def mesh_spacing(lengths: Sequence[float], point_counts: Sequence[int]) -> float:
+    """Return the spacing of a mesh from its edge lengths and point counts.
+
+    A densf mesh is isotropic, so the x axis defines the spacing, and the value
+    is the distance between adjacent grid points: the edge length divided by
+    the number of *gaps* (``points - 1``).
+
+    Args:
+        lengths: Mesh edge lengths ``(x, y, z)`` in Angstrom.
+        point_counts: Grid points ``(x, y, z)``.
+
+    Returns:
+        The spacing in Angstrom.
+
+    Raises:
+        ValueError: If the lengths or counts are not three values, or the
+            resulting spacing is not finite and positive.
+    """
+    if len(lengths) != 3 or len(point_counts) != 3:
+        raise ValueError("mesh lengths and point counts must each have three values")
+    gaps = point_counts[0] - 1
+    if gaps <= 0:
+        raise ValueError("mesh needs at least two grid points along x")
+    spacing = float(lengths[0]) / gaps
+    if not math.isfinite(spacing) or spacing <= 0.0:
+        raise ValueError("mesh spacing must be finite and positive")
+    return spacing
+
+
 def resolve_atom_pick(
     pick_info: object,
     actor_atoms: Mapping[str, Sequence[Atom]],
@@ -379,14 +453,21 @@ def run_viewer(
     setup_path: Path | None = None,
     port: int | None = None,
     open_browser: bool = True,
+    t41_path: Path | None = None,
 ) -> None:
     """Launch the trame viewer.
 
+    The stage is decided by which file is supplied (or, at runtime, which file
+    button is used): a ``.run`` deck starts the mesh-definition stage, a
+    ``.t41`` starts the Bondalyzer atom-selection stage.  The two are
+    independent; loading one clears the other.
+
     Args:
         run_path: Initial ``.run`` file, if any.
-        setup_path: Initial ``densfsetup`` file, if any.
+        setup_path: Initial ``densfsetup`` file, used with ``run_path``.
         port: Server port; ``None`` lets trame choose.
         open_browser: Open a browser window on start.
+        t41_path: Initial ``.t41`` (TAPE41) file; starts the selection stage.
 
     Raises:
         RuntimeError: If trame is not installed.
@@ -406,11 +487,15 @@ def run_viewer(
 
     state.run_file = str(run_path) if run_path else ""
     state.setup_file = str(setup_path) if setup_path else ""
+    state.t41_file = str(t41_path) if t41_path else ""
+    state.mode = MODE_T41 if (t41_path and not run_path) else MODE_RUN
+    state.is_t41_mode = state.mode == MODE_T41
     state.status_text = "No scene loaded"
     state.status_ok = True
     state.has_scene = False
     state.selected_atoms_text = "No atoms selected"
     state.box_info_text = "No fitted box"
+    state.mesh_info_text = "—"
     state.selected_atom_indices = []
     state.box_origin = []
     state.box_lengths = []
@@ -435,6 +520,9 @@ def run_viewer(
     bond_source = "none"
     selected_indices: tuple[int, ...] = ()
     atom_actor_ids: dict[str, Sequence[Atom]] = {}
+    # The mesh box in the .t41 stage: fixed, never refitted by a click.
+    mesh_box: Box | None = None
+    mesh_counts: tuple[int, int, int] | None = None
 
     def update_grid_state() -> None:
         """Recalculate the displayed spacing and counts from current box state."""
@@ -468,6 +556,34 @@ def run_viewer(
         state.grid_spacing_text = f"{spacing:.6g} A"
         state.grid_points_text = f"({counts[0]}, {counts[1]}, {counts[2]})"
         state.grid_input_error = ""
+
+    def update_mesh_state(box: Box) -> None:
+        """Show the mesh read from the ``.t41``; in this stage it is fixed.
+
+        The spacing and counts come from the file's own ``Grid`` records, so
+        the drawer reports what ``densf`` sampled instead of offering controls
+        that would change nothing.
+        """
+        if mesh_counts is None:
+            state.grid_spacing_text = "—"
+            state.grid_points_text = "—"
+            state.mesh_info_text = "Mesh spacing unavailable"
+            return
+        try:
+            spacing = mesh_spacing(box.lengths, mesh_counts)
+        except ValueError as exc:
+            state.grid_spacing_text = "—"
+            state.grid_points_text = "—"
+            state.mesh_info_text = str(exc)
+            return
+        state.grid_spacing_text = f"{spacing:.6g} A"
+        state.grid_points_text = (
+            f"({mesh_counts[0]}, {mesh_counts[1]}, {mesh_counts[2]})"
+        )
+        state.mesh_info_text = (
+            f"{len(box.atom_indices)} of {len(geometry.atoms) if geometry else 0} "
+            "atoms inside the mesh"
+        )
 
     def refresh_view() -> None:
         """Push the render window to the browser if the view is mounted."""
@@ -513,17 +629,35 @@ def run_viewer(
     def render_selection(*, reset_camera: bool) -> None:
         """Rebuild actors from the live selection.
 
+        In the ``.run`` stage the box is refitted to the selection.  In the
+        ``.t41`` stage the box **is** the mesh read from the file, so it stays
+        exactly where it is and a click only changes the atom list.
+
         Args:
             reset_camera: Reset the renderer camera to include the new scene.
         """
         nonlocal scene
-        if geometry is None or setup is None:
+        # Bound to a local so the type checker can narrow it: `setup` is a
+        # closure variable that the nested rebuild functions assign to.
+        active_setup = setup
+        mesh_stage = state.mode == MODE_T41
+        if geometry is None:
             return
         display = display_selection_for_indices(geometry, selected_indices)
 
-        box = _fit_box(selected_indices)
-        if box is None:
-            return
+        if mesh_stage:
+            if mesh_box is None:
+                return
+            box = mesh_box
+            pad: float | None = 0.0
+        else:
+            if active_setup is None:
+                return
+            fitted = _fit_box(selected_indices)
+            if fitted is None:
+                return
+            box = fitted
+            pad = active_setup.pad
 
         clear_scene(renderer, scene)
         scene = build_scene(
@@ -540,22 +674,29 @@ def run_viewer(
         atom_actor_ids.clear()
         atom_actor_ids.update(actor_ids)
 
-        state.selected_atoms_text = format_atom_labels(display.indices, geometry.atoms)
+        state.selected_atoms_text = format_atom_labels(
+            display.indices, geometry.atoms, " (.t41)" if mesh_stage else ""
+        )
         state.selected_atom_indices = list(display.indices)
         state.box_origin = list(box.origin)
         state.box_lengths = list(box.lengths)
-        state.box_pad = setup.pad
-        update_grid_state()
+        state.box_pad = pad
         state.box_info_text = (
             f"Origin ({box.origin[0]:.3f}, {box.origin[1]:.3f}, "
             f"{box.origin[2]:.3f}) A; lengths "
             f"({box.lengths[0]:.3f}, {box.lengths[1]:.3f}, "
             f"{box.lengths[2]:.3f}) A"
         )
+        if mesh_stage:
+            update_mesh_state(box)
+            detail = state.mesh_info_text
+        else:
+            update_grid_state()
+            detail = f"box pad={pad:g} A"
         state.status_text = (
             f"{geometry.source.name}: {len(geometry.atoms)} atoms, "
             f"{len(display)} selected, {len(bonds)} bonds ({bond_source})  |  "
-            f"box pad={setup.pad:g} A"
+            f"{detail}"
         )
         state.status_ok = True
         state.has_scene = True
@@ -575,8 +716,16 @@ def run_viewer(
         )
 
     def rebuild() -> None:
-        """Reload both files and rebuild the scene, reporting via status."""
-        nonlocal geometry, setup, bonds, bond_source, selected_indices
+        """Rebuild the scene for the active stage, reporting via status."""
+        if state.mode == MODE_T41:
+            rebuild_t41()
+        else:
+            rebuild_run()
+
+    def rebuild_run() -> None:
+        """Reload the ``.run`` deck and setup file and rebuild the scene."""
+        nonlocal geometry, setup, bonds, bond_source, selected_indices, mesh_box
+        nonlocal mesh_counts
         run_text, setup_text = state.run_file, state.setup_file
         if not run_text or not setup_text:
             state.status_text = "Load a .run file and a parameter file"
@@ -596,6 +745,8 @@ def run_viewer(
             setup = loaded_setup
             bonds = loaded_bonds
             bond_source = loaded_bond_source
+            mesh_box = None
+            mesh_counts = None
             # A reload restarts from the setup file's atom list.
             selected_indices = selection.indices
             render_selection(reset_camera=True)
@@ -605,9 +756,57 @@ def run_viewer(
             refresh_view()
             return
 
+    def rebuild_t41() -> None:
+        """Read the ``.t41`` and show its molecule with the mesh it stores.
+
+        Nothing here refers to a ``.run`` file: the coordinates, the atom
+        numbering, and the box all come from the TAPE41, which is the file
+        Bondalyzer interrogates.
+        """
+        nonlocal geometry, setup, bonds, bond_source, selected_indices, mesh_box
+        nonlocal mesh_counts
+        path_text = str(state.t41_file or "")
+        if not path_text:
+            state.status_text = "Load a .t41 file"
+            state.status_ok = True
+            refresh_view()
+            return
+
+        state.status_text = f"Reading {Path(path_text).name} ..."
+        state.status_ok = True
+        refresh_view()
+        try:
+            atoms = load_t41(Path(path_text))
+            loaded_geometry = t41_geometry(atoms)
+            box = t41_box(atoms)
+            loaded_bonds = t41_bonds(loaded_geometry)
+            geometry = loaded_geometry
+            setup = None
+            bonds = loaded_bonds
+            bond_source = "geometric"
+            mesh_box = box
+            mesh_counts = atoms.grid.point_counts if atoms.grid else None
+            # The selection is the Bondalyzer atom list; it starts empty.
+            selected_indices = ()
+            render_selection(reset_camera=True)
+        except _USER_ERRORS as exc:
+            geometry = None
+            mesh_box = None
+            mesh_counts = None
+            state.status_text = f"Error: {exc}"
+            state.status_ok = False
+            refresh_view()
+            return
+
     @ctrl.add("atom_clicked")
     def _on_atom_clicked(pick_info: object = None, **_kwargs: object) -> None:
-        """Toggle the picked atom, which refits the box to the new selection."""
+        """Toggle the picked atom.
+
+        In the ``.run`` stage this refits the box (removing the last atom
+        restores the full molecule, as the setup-file workflow expects).  In the
+        ``.t41`` stage it only edits the Bondalyzer atom list, and emptying it
+        stays empty.
+        """
         nonlocal selected_indices
         if geometry is None:
             return
@@ -616,9 +815,14 @@ def run_viewer(
             return
         all_indices = tuple(atom.index for atom in geometry.atoms)
         try:
-            selected_indices = toggle_atom_selection(
-                selected_indices, atom_index, all_indices
-            )
+            if state.mode == MODE_T41:
+                selected_indices = toggle_atom_membership(
+                    selected_indices, atom_index, all_indices
+                )
+            else:
+                selected_indices = toggle_atom_selection(
+                    selected_indices, atom_index, all_indices
+                )
             render_selection(reset_camera=False)
         except _USER_ERRORS as exc:
             state.status_text = f"Error updating atom selection: {exc}"
@@ -626,16 +830,31 @@ def run_viewer(
             refresh_view()
 
     def pick(kind: str) -> None:
-        """Open a file dialog for ``kind`` ('run' or 'setup')."""
+        """Open a file dialog for ``kind`` and switch to that file's stage.
+
+        Loading a ``.run`` deck selects the mesh-definition stage; loading a
+        ``.t41`` selects the Bondalyzer atom-selection stage.  The two stages
+        are independent, so the file of the stage being left is cleared.
+        """
         prompts = {
             "run": "Select ADF/AMS .run geometry file",
             "setup": "Select densfsetup parameter file",
+            "t41": "Select AMS/ADF .t41 (TAPE41) file",
         }
         start = os.path.dirname(getattr(state, f"{kind}_file") or os.getcwd())
         chosen = open_native_file_dialog(prompts[kind], start)
         if not chosen:
             return
         setattr(state, f"{kind}_file", chosen)
+        if kind == "t41":
+            state.mode = MODE_T41
+            state.is_t41_mode = True
+            state.run_file = ""
+            state.setup_file = ""
+        elif kind == "run":
+            state.mode = MODE_RUN
+            state.is_t41_mode = False
+            state.t41_file = ""
         rebuild()
 
     def make_visibility_handler(state_key: str, group: str) -> Callable[..., None]:
@@ -658,6 +877,8 @@ def run_viewer(
     @state.change("grid_divisions")
     def _on_grid_divisions(**_kwargs: object) -> None:
         """Use the moved slider value instead of any manual override."""
+        if state.mode == MODE_T41:
+            return
         if str(state.grid_spacing_manual or "").strip():
             state.grid_spacing_manual = ""
         update_grid_state()
@@ -665,12 +886,18 @@ def run_viewer(
     @state.change("grid_spacing_manual")
     def _on_manual_grid_spacing(**_kwargs: object) -> None:
         """Recalculate grid counts from manually entered spacing."""
+        if state.mode == MODE_T41:
+            return
         update_grid_state()
 
     @state.change("write_densf_run")
     def _on_write_densf_run(**_kwargs: object) -> None:
         """Write a new numbered densf script when the drawer toggle is enabled."""
         if not state.write_densf_run:
+            return
+        if state.mode == MODE_T41:
+            state.densf_run_message = "densf.run comes from the .run mesh stage."
+            state.write_densf_run = False
             return
         if setup is None or not state.run_file:
             state.densf_run_message = "Load a molecule and box setup first."
@@ -716,6 +943,10 @@ def run_viewer(
     def _on_open_setup() -> None:
         pick("setup")
 
+    @ctrl.add("open_t41")
+    def _on_open_t41() -> None:
+        pick("t41")
+
     @ctrl.add("reload_scene")
     def _on_reload() -> None:
         rebuild()
@@ -741,6 +972,13 @@ def run_viewer(
                 size="small",
                 prepend_icon="mdi-file-cog-outline",
                 click=ctrl.open_setup,
+            )
+            v3.VBtn(
+                "Open .t41",
+                variant="outlined",
+                size="small",
+                prepend_icon="mdi-database-import-outline",
+                click=ctrl.open_t41,
             )
             v3.VBtn(
                 "Reload",
@@ -790,34 +1028,46 @@ def run_viewer(
                     classes="text-caption text-grey mt-1",
                 )
                 v3.VDivider(classes="my-3")
-                v3.VListSubheader("Grid", classes="px-0 text-uppercase")
-                v3.VSlider(
-                    v_model=("grid_divisions",),
-                    min=GRID_DIVISIONS_MIN,
-                    max=GRID_DIVISIONS_MAX,
-                    step=1,
-                    color="primary",
-                    thumb_label="always",
-                    density="compact",
-                    hide_details=True,
-                    classes="mt-4",
-                )
-                v3.VTextField(
-                    v_model=("grid_spacing_manual",),
-                    label="Manual spacing (A)",
-                    type="number",
-                    min=0,
-                    step="any",
-                    placeholder="Use slider value",
-                    clearable=True,
-                    density="compact",
-                    hide_details=True,
-                )
-                html.Div(
-                    v_text="grid_input_error",
-                    classes="text-caption text-error",
-                    style="min-height: 1.25em;",
-                )
+                # Stage 1 (from a .run deck): the mesh is being designed, so the
+                # spacing is a control.
+                with html.Div(v_if=("!is_t41_mode",)):
+                    v3.VListSubheader("Grid", classes="px-0 text-uppercase")
+                    v3.VSlider(
+                        v_model=("grid_divisions",),
+                        min=GRID_DIVISIONS_MIN,
+                        max=GRID_DIVISIONS_MAX,
+                        step=1,
+                        color="primary",
+                        thumb_label="always",
+                        density="compact",
+                        hide_details=True,
+                        classes="mt-4",
+                    )
+                    v3.VTextField(
+                        v_model=("grid_spacing_manual",),
+                        label="Manual spacing (A)",
+                        type="number",
+                        min=0,
+                        step="any",
+                        placeholder="Use slider value",
+                        clearable=True,
+                        density="compact",
+                        hide_details=True,
+                    )
+                    html.Div(
+                        v_text="grid_input_error",
+                        classes="text-caption text-error",
+                        style="min-height: 1.25em;",
+                    )
+                # Stage 2 (from a .t41): the mesh is fixed by the file, so the
+                # same numbers are reported read-only.
+                with html.Div(v_if=("is_t41_mode",)):
+                    v3.VListSubheader("Mesh (from .t41)", classes="px-0 text-uppercase")
+                    html.Div(
+                        v_text="mesh_info_text",
+                        classes="text-caption text-grey",
+                        style="white-space: normal;",
+                    )
                 v3.VListSubheader("Grid spacing D", classes="px-0 text-uppercase")
                 html.Div(
                     v_text="grid_spacing_text",
@@ -830,31 +1080,40 @@ def run_viewer(
                     v_text="grid_points_text",
                     classes="text-caption text-grey",
                 )
-                v3.VDivider(classes="my-3")
-                v3.VListSubheader("Densf input", classes="px-0 text-uppercase")
-                v3.VSwitch(
-                    v_model=("write_densf_run",),
-                    label="Write densf.run",
-                    color="primary",
-                    density="compact",
-                    hide_details=True,
-                )
-                html.Div(
-                    v_text="densf_run_message",
-                    classes="text-caption text-grey",
-                    style="white-space: normal; overflow-wrap: anywhere;",
-                )
+                with html.Div(v_if=("!is_t41_mode",)):
+                    v3.VDivider(classes="my-3")
+                    v3.VListSubheader("Densf input", classes="px-0 text-uppercase")
+                    v3.VSwitch(
+                        v_model=("write_densf_run",),
+                        label="Write densf.run",
+                        color="primary",
+                        density="compact",
+                        hide_details=True,
+                    )
+                    html.Div(
+                        v_text="densf_run_message",
+                        classes="text-caption text-grey",
+                        style="white-space: normal; overflow-wrap: anywhere;",
+                    )
                 v3.VDivider(classes="my-3")
                 v3.VListSubheader("Files", classes="px-0 text-uppercase")
                 html.Div(
+                    v_if=("!is_t41_mode",),
                     v_text="run_file || 'no .run file'",
                     classes="text-caption text-grey text-truncate",
                     title=("run_file",),
                 )
                 html.Div(
+                    v_if=("!is_t41_mode",),
                     v_text="setup_file || 'no parameter file'",
                     classes="text-caption text-grey text-truncate",
                     title=("setup_file",),
+                )
+                html.Div(
+                    v_if=("is_t41_mode",),
+                    v_text="t41_file || 'no .t41 file'",
+                    classes="text-caption text-grey text-truncate",
+                    title=("t41_file",),
                 )
                 v3.VDivider(classes="my-3")
                 v3.VListSubheader("Selected atoms", classes="px-0 text-uppercase")
@@ -863,7 +1122,10 @@ def run_viewer(
                     classes="text-caption text-grey",
                     style="white-space: normal; overflow-wrap: anywhere;",
                 )
-                v3.VListSubheader("Fitted box", classes="px-0 text-uppercase")
+                v3.VListSubheader(
+                    v_text="is_t41_mode ? 'Mesh box (from .t41)' : 'Fitted box'",
+                    classes="px-0 text-uppercase",
+                )
                 html.Div(
                     v_text="box_info_text",
                     classes="text-caption text-grey",
@@ -901,7 +1163,11 @@ def run_viewer(
                 ),
             )
 
-    if run_path and setup_path:
+    if t41_path and not (run_path and setup_path):
+        state.mode = MODE_T41
+        state.is_t41_mode = True
+        rebuild_t41()
+    elif run_path and setup_path:
         rebuild()
 
     print(f"[BoxViewer] {state.status_text}")

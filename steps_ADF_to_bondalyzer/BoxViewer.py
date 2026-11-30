@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """BoxViewer command line entry point.
 
-Interactive view of the atoms of an ADF/AMS ``.run`` file (ball-and-stick,
-CPK colors) with the BoxMaker box drawn around the subset selected in a
-``densfsetup`` parameter file.  Subset atoms get cyan outlines.
+Two independent stages of the path to a Bondalyzer input file, chosen by which
+file you load:
+
+* **Mesh stage** -- view the atoms of an ADF/AMS ``.run`` file (ball-and-stick,
+  CPK colours) with the BoxMaker box drawn around the subset selected in a
+  ``densfsetup`` parameter file, preview the grid, and write a ``densf`` run
+  script.  Subset atoms get cyan outlines.
+* **Selection stage** (``--t41``) -- view the molecule stored in an AMS/ADF
+  TAPE41 together with the mesh the file itself records, and pick the atoms to
+  hand to Bondalyzer.  Atoms are listed by their TAPE41 designation only.
 
 With trame installed, this starts a web app (vtk.js renders in the browser).
 Without trame (e.g. under ParaView's ``pvpython``), it falls back to a native
@@ -12,10 +19,10 @@ desktop VTK window; ``--native`` forces that window even when trame exists.
 Usage::
 
     python BoxViewer.py [path-to-.run] [path-to-densfsetup]
-                        [-p PORT] [--server] [--native]
+                        [-p PORT] [--server] [--native] [--t41 path-to-.t41]
 
-Both positional arguments are optional in web mode (files can be opened from
-the toolbar) and required in native mode.  ``--server`` starts the web server
+Positional arguments are optional in web mode (files can be opened from the
+toolbar) and required in native mode.  ``--server`` starts the web server
 without opening a browser.
 """
 
@@ -70,6 +77,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="force the native desktop VTK window (no trame/web server)",
     )
+    parser.add_argument(
+        "--t41",
+        type=Path,
+        default=None,
+        help=(
+            "start the Bondalyzer selection stage with an AMS/ADF .t41 (TAPE41) file"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.native or not TRAME_AVAILABLE:
@@ -87,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         setup_path=args.setupfile,
         port=args.port,
         open_browser=not args.server,
+        t41_path=args.t41,
     )
     return 0
 

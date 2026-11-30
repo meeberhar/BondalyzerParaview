@@ -20,12 +20,16 @@ from boxviewer.app import (
     ATOM_SCALE_STEP,
     GRID_DIVISIONS_MAX,
     GRID_DIVISIONS_MIN,
+    MODE_RUN,
+    MODE_T41,
     TRAME_AVAILABLE,
     VISIBILITY_SWITCHES,
     atom_selection_for_indices,
     display_selection_for_indices,
     format_atom_labels,
+    mesh_spacing,
     resolve_atom_pick,
+    toggle_atom_membership,
     toggle_atom_selection,
 )
 from boxviewer.scene import SceneActors
@@ -149,3 +153,56 @@ def test_display_selection_rejects_unknown_index(mini_deck: Path) -> None:
     geometry = parse_runfile(mini_deck)
     with pytest.raises(ValueError, match="must be valid"):
         display_selection_for_indices(geometry, (1, 99))
+
+
+def test_stage_modes_are_distinct_keys() -> None:
+    """The two stages are keyed by which file was loaded."""
+    assert MODE_RUN != MODE_T41
+
+
+def test_membership_toggle_allows_empty_selection() -> None:
+    """The Bondalyzer list may legitimately be empty."""
+    assert toggle_atom_membership((1, 3), 2, (1, 2, 3)) == (1, 2, 3)
+    assert toggle_atom_membership((2,), 2, (1, 2, 3)) == ()
+    assert toggle_atom_membership((), 2, (1, 2, 3)) == (2,)
+
+
+def test_membership_toggle_never_selects_everything() -> None:
+    """Removing the last atom must not silently pick the whole molecule."""
+    assert toggle_atom_membership((2,), 2, (1, 2, 3)) != (1, 2, 3)
+
+
+def test_membership_toggle_rejects_invalid_index() -> None:
+    """Only indices of the loaded geometry may be toggled."""
+    with pytest.raises(ValueError, match="not in the molecule"):
+        toggle_atom_membership((1,), 9, (1, 2, 3))
+
+
+def test_mesh_spacing_uses_gaps_not_point_counts() -> None:
+    """Spacing is the edge length over point count minus one.
+
+    Arwen's mesh is written by densf as ``271`` points spanning ``271 * 0.03``
+    = 8.13 A, while the TAPE41 stores the point-to-point extent, so the spacing
+    recovered here is 8.13 / 270, not the 0.03 typed into densf.
+    """
+    assert mesh_spacing((8.13, 7.68, 3.27), (271, 256, 109)) == pytest.approx(
+        8.13 / 270
+    )
+
+
+def test_mesh_spacing_rejects_bad_inputs() -> None:
+    """A mesh needs three positive values and at least two x points."""
+    with pytest.raises(ValueError, match="three values"):
+        mesh_spacing((1.0, 1.0), (10, 10, 10))
+    with pytest.raises(ValueError, match="three values"):
+        mesh_spacing((1.0, 1.0, 1.0), (10, 10))
+    with pytest.raises(ValueError, match="at least two"):
+        mesh_spacing((1.0, 1.0, 1.0), (1, 1, 1))
+    with pytest.raises(ValueError, match="finite and positive"):
+        mesh_spacing((0.0, 1.0, 1.0), (10, 10, 10))
+
+
+def test_selection_shells_allow_empty_in_both_stages(mini_deck: Path) -> None:
+    """A freshly loaded .t41 shows the molecule with nothing picked."""
+    geometry = parse_runfile(mini_deck)
+    assert display_selection_for_indices(geometry, ()).indices == ()

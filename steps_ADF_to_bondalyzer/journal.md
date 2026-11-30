@@ -683,3 +683,27 @@ Measured on the real file: box origin (0.030, 0.030, 0.030) A, lengths
 A skewed grid is refused by `make_frame` rather than drawn as a slanted box --
 consistent with the rule used everywhere else in `boxmaker` that a bad frame is
 an error, never silently repaired.
+
+### Two stages, chosen by the file you load
+
+`state.mode` is `MODE_RUN` or `MODE_T41`, and the toolbar decides it: **Open
+.run** / **Open setup** start the mesh stage and clear the TAPE41 path, **Open
+.t41** starts the Bondalyzer selection stage and clears the deck paths.  The
+stages are independent, so there is no state in which both are live.
+
+In the selection stage the drawer drops the controls that would change nothing
+(grid slider, manual spacing, **Write densf.run**) and reports the mesh the
+file carries instead.  `toggle_atom_membership()` is used there instead of
+`toggle_atom_selection()`: emptying the Bondalyzer list must stay empty, while
+the mesh stage keeps its long-standing rule that removing the last atom
+restores the whole molecule.
+
+`mesh_spacing()` divides the edge length by `points - 1`, which is what the
+TAPE41 `x-vector` means.  Note the densf convention: `densf.run` asks for 271
+points at 0.03 A and writes an extent of `271 * 0.03` = 8.13 A, so the spacing
+recovered from the file is 8.13 / 270 = **0.0301111 A**, matching the stored
+`x-vector` (0.0569018 Bohr) exactly -- it is not the 0.03 that was typed in.
+
+`render_selection()` binds `setup` to a local before narrowing it: it is a
+closure variable assigned by the nested rebuild functions, so mypy cannot
+narrow the closure variable itself.
