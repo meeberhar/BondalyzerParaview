@@ -432,6 +432,10 @@ def _init_render_context() -> tuple[
     """
     renderer = vtkRenderer()
     renderer.TwoSidedLightingOn()
+    # Explicitly create an initial light on the main renderer so that
+    # trame-vtk serializes layer 0 before the orientation widget (layer 1),
+    # even when started in standby mode without an initial dataset.
+    renderer.CreateLight()
     renderer.SetBackground(0.12, 0.13, 0.16)
     renderer.SetBackground2(0.20, 0.22, 0.26)
     renderer.SetGradientBackground(True)
@@ -594,6 +598,12 @@ def run_viewer(
         if callable(update):
             update()
 
+    def reset_view_camera() -> None:
+        """Reset the client-side vtk.js camera to fit the current scene."""
+        reset_cam: Callable[[], None] | None = getattr(ctrl, "view_reset_camera", None)
+        if callable(reset_cam):
+            reset_cam()
+
     push_timer: dict[str, asyncio.TimerHandle | None] = {"handle": None}
 
     def schedule_view_push(delay: float = VIEW_PUSH_DEBOUNCE_S) -> None:
@@ -704,6 +714,8 @@ def run_viewer(
         state.status_ok = True
         state.has_scene = True
         refresh_view()
+        if reset_camera:
+            reset_view_camera()
 
     def _fit_box(indices: Sequence[int]) -> Box | None:
         """Fit the setup's box to ``indices``; ``None`` when nothing is selected."""
@@ -963,6 +975,7 @@ def run_viewer(
     def _on_reset_camera() -> None:
         renderer.ResetCamera()
         refresh_view()
+        reset_view_camera()
 
     with SinglePageWithDrawerLayout(server, show_drawer=True, width=300) as layout:
         layout.title.set_text("BoxViewer")
@@ -1161,6 +1174,7 @@ def run_viewer(
                     click=(ctrl.atom_clicked, "[$event]"),
                 )
                 ctrl.view_update = view.update
+                ctrl.view_reset_camera = view.reset_camera
         with layout.footer:
             html.Div(
                 v_text="status_text",

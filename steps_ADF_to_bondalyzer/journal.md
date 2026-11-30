@@ -788,3 +788,33 @@ regression test builds one.
 
 **Lesson.**  A VTK warning printed at startup is a bug report: this one named
 the exact ordering rule it was violating.
+
+---
+
+## 2026-11-30 — BoxViewer: Fix toolbar loading camera framing and interaction
+
+### Problem
+
+When launching BoxViewer without command-line arguments (standby mode) and then
+loading datasets via the toolbar ("Open .run" and "Open setup"):
+1. The rendered molecule overfilled the screen (excessive zoom / incorrect framing).
+2. Zooming via mouse wheel/touchpad gesture and keyboard did not work.
+3. Clicking on atoms did not toggle selection.
+4. Only rotation worked.
+When started from the command line with files pre-specified, all features worked.
+
+### Root Cause
+
+In `_init_render_context()`:
+- `renderer` (layer 0) is created empty (no actors).
+- `orientation_widget` creates an internal auxiliary renderer (layer 1) with an axes actor.
+- In `trame-vtk`'s `renderer_serializer`, a renderer is only serialized if `len(dependencies) > 1` (camera + at least one prop/light).
+- At startup in standby mode, the main renderer had only a camera (`len == 1`), so `trame-vtk` omitted layer 0 entirely from the initial render window state. Only layer 1 (orientation widget axes) was registered as the first renderer in `vtk.js`.
+- When files were loaded later from the toolbar, layer 0 actors were streamed in, but `vtk.js` had bound `this.renderer` to layer 1. Because the orientation axes has fixed bounds `[-1.3, 1.3]`, camera synchronization was broken, causing extreme scaling/framing, disabling zoom, and blocking picking.
+- Furthermore, `VtkLocalView` requires client-side camera reset (`view.reset_camera()`) when new geometry arrives dynamically.
+
+### Fix
+
+1. In `_init_render_context()` in `boxviewer/app.py`, call `renderer.CreateLight()` during initialization. This gives layer 0 two dependencies (camera + light) at startup, ensuring layer 0 is always serialized before layer 1 even before dataset actors are loaded.
+2. In `app.py`, bind `ctrl.view_reset_camera = view.reset_camera` and invoke `reset_view_camera()` on `render_selection(reset_camera=True)` and `_on_reset_camera()`.
+
