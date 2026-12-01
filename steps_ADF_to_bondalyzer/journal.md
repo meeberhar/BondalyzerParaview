@@ -818,3 +818,44 @@ In `_init_render_context()`:
 1. In `_init_render_context()` in `boxviewer/app.py`, call `renderer.CreateLight()` during initialization. This gives layer 0 two dependencies (camera + light) at startup, ensuring layer 0 is always serialized before layer 1 even before dataset actors are loaded.
 2. In `app.py`, bind `ctrl.view_reset_camera = view.reset_camera` and invoke `reset_view_camera()` on `render_selection(reset_camera=True)` and `_on_reset_camera()`.
 
+
+---
+
+## 2026-12-01 — BoxViewer: camera reset raced the scene delta (zoomed-in standby load)
+
+### Problem
+
+After the renderer-serialization fix (2026-11-30), launching BoxViewer in
+standby mode (`uv run python BoxViewer.py` with no args) and loading
+`Arwen_TS.run` + `densftest.text` from the toolbar rendered the scene with
+working zoom/rotate/pick, but the view opened extremely zoomed in on the
+molecule.  Command-line loading was unaffected.
+
+### Root cause
+
+`render_selection(reset_camera=True)` calls `refresh_view()` (which is
+`view.update()`) and then `reset_view_camera()` (a client-side
+`js_call(resetCamera)`) back-to-back.  `view.update()` publishes the
+`trame.vtk.delta` event asynchronously and the browser applies the new
+geometry in a microtask; the `resetCamera` call therefore raced the delta and
+ran against the browser's *stale* scene.  In the standby session the stale
+scene contained only the orientation axes (bounds +/-1.3 A), so
+`renderer.resetCamera()` framed the camera on the axes -- a camera distance of
+a few Angstroms -- and the molecule that arrived a moment later overfilled the
+screen.  With a command-line load the scene is built before the view is
+mounted, so the first client reset already sees the full scene.
+
+### Fix
+
+`reset_view_camera()` in `boxviewer/app.py` now schedules the client
+`resetCamera` on the server event loop after `CAMERA_RESET_DELAY_S` (0.3 s)
+via `loop.call_later`, so the scene delta has landed in the browser before the
+camera fits the bounds.  Outside a running loop (startup/tests) it falls back
+to the immediate call.
+
+### Verification
+
+Standby server on :8906, files set via state + Reload: camera distance after
+load is ~21.5 A (was ~4 A framing the axes), the molecule sits centred with
+margin, and zoom/rotate/pick all work.  `uv run pytest tests/` -- 293 passed;
+ruff and mypy clean.

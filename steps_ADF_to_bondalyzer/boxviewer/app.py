@@ -103,6 +103,13 @@ GRID_DIVISIONS_MAX: int = 300
 #: coalescing the drag events keeps the slider responsive.
 VIEW_PUSH_DEBOUNCE_S: float = 0.12
 
+#: Seconds to wait after a scene push before resetting the client camera.
+#: ``view.update()`` publishes the scene delta asynchronously and the browser
+#: applies it in a microtask; ``resetCamera`` must run after the new geometry
+#: lands, otherwise it frames the camera on the browser's stale scene (the
+#: standby session opened zoomed in on the orientation axes).
+CAMERA_RESET_DELAY_S: float = 0.3
+
 #: The two independent stages of the workflow, keyed by which file was loaded.
 MODE_RUN: str = "run"
 MODE_T41: str = "t41"
@@ -598,11 +605,26 @@ def run_viewer(
         if callable(update):
             update()
 
-    def reset_view_camera() -> None:
-        """Reset the client-side vtk.js camera to fit the current scene."""
+    def reset_view_camera(delay: float = CAMERA_RESET_DELAY_S) -> None:
+        """Reset the client-side vtk.js camera to fit the current scene.
+
+        The reset runs ``delay`` seconds late, on the server event loop.
+        ``view.update()`` publishes the scene delta asynchronously and the
+        browser applies it in a microtask; a ``resetCamera`` sent immediately
+        would race the new geometry and frame the camera on whatever the
+        browser already had (in the standby session, the tiny orientation
+        axes -- the view opened zoomed in on the molecule).  The delay lets
+        the delta land first so the camera fits the full scene.
+        """
         reset_cam: Callable[[], None] | None = getattr(ctrl, "view_reset_camera", None)
-        if callable(reset_cam):
+        if not callable(reset_cam):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             reset_cam()
+            return
+        loop.call_later(delay, reset_cam)
 
     push_timer: dict[str, asyncio.TimerHandle | None] = {"handle": None}
 
