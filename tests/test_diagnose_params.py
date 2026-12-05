@@ -32,6 +32,7 @@ from gba_topology2.diagnose_params import (
     MetricDiff,
     RunContext,
     apply_overrides,
+    computed_metrics,
     connection_ridge_details,
     diff_leaf,
     diff_metrics,
@@ -40,6 +41,7 @@ from gba_topology2.diagnose_params import (
     stage_connect,
     stage_minimum_basins,
     stage_probe,
+    stage_vertices,
     summarize_ridge_postpass,
 )
 from gba_topology2.src.basin_boundary import (
@@ -280,6 +282,10 @@ class TestRunStages:
             "basins",
             "launch",
             "connect",
+            # Basin Step 4 reads the pool the connect stage filled, and needs
+            # nothing else; it sits before the basin stages because it consumes
+            # no basin output.
+            "vertices",
             # Minimum basins are computed from the connections topology.
             "minimum_basins",
             # The probe runs last: it measures the traced ascent, which only exists
@@ -913,3 +919,100 @@ class TestMaximumBasinReplay:
             "branch_index": 0,
             "max_id": "MAX_A",
         }
+
+
+class TestVerticesStage:
+    """Basin Step 4: the headless replay of the vertex-target rule."""
+
+    def _run(self, **overrides: Any) -> RunContext:
+        ctx = _make_ctx(**overrides)
+        run_stages(ctx, stop_after="vertices")
+        return ctx
+
+    def test_vertices_requires_connect(self) -> None:
+        """The pool is the connect stage's output; a bare ctx must not pass.
+
+        An empty pool would yield an empty table, which is indistinguishable
+        from "the field has no vertices" -- the same false-negative the
+        morse-first guard exists to prevent.
+        """
+        with pytest.raises(RuntimeError, match="'connect' stage"):
+            stage_vertices(_make_ctx())
+
+    def test_octahedron_gives_two_targets_per_polarity_per_saddle(self) -> None:
+        """A k=2 saddle designates 2 maxima and 2 minima, and each is its antipode.
+
+        The octahedron's two saddles sit on the equator between the ±X maxima and
+        the ±Y minima, so every branch points straight at exactly one extremum of
+        its own polarity: 90 deg away, aim offset 0, and the pool holds one
+        candidate because the opposite-polarity extrema are gated out.
+        """
+        ctx = self._run()
+        rows = ctx.vertex_targets
+        assert len(rows) == 8
+        assert {len([v for v in rows if v.kind == "ascent"])} == {4}
+        assert {len([v for v in rows if v.kind == "descent"])} == {4}
+        for v in rows:
+            assert v.status == "unique"
+            assert v.decider == "distance"
+            assert v.n_candidates == 1
+            assert v.distance_deg == pytest.approx(90.0)
+            assert abs(v.cross_track_deg or 0.0) < 1e-9
+            # A vertex is the same-polarity extremum: ascent->maximum, descent->minimum.
+            polarity = {t.cp_id: t.polarity for t in ctx.connection_pool}
+            assert v.target_id is not None
+            assert polarity[v.target_id] == v.polarity
+
+    def test_summary_matches_the_viewer_state_key(self) -> None:
+        """The stage publishes exactly what the viewer's card binds."""
+        from gba_topology2.src.basin_vertex import summarize_vertex_targets
+
+        ctx = self._run()
+        assert ctx.vertex_stats == summarize_vertex_targets(ctx.vertex_targets)
+        assert computed_metrics(ctx)["basin_vertex_stats"] == ctx.vertex_stats
+
+    def test_dump_records_the_table_and_round_trips(self, tmp_path: Path) -> None:
+        """``--out`` carries the vertex rows, and they rebuild the same records.
+
+        The POOL is the evidence for a verdict -- a "unique" target is unique
+        because of its runner-up's distance -- so the rows must survive the
+        JSON trip with it, or a saved observation cannot be audited.
+        """
+        from gba_topology2.src.basin_vertex import vertex_target_from_state_dict
+
+        ctx = self._run()
+        out = tmp_path / "dump.json"
+        dump_results(ctx, str(out))
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["basin_vertex_stats"] == ctx.vertex_stats
+        rows = payload["basin_vertices"]
+        assert len(rows) == len(ctx.vertex_targets)
+        assert {"pool", "arc_points", "runner_up_id", "tie_margin_deg"} <= set(rows[0])
+        rebuilt = [vertex_target_from_state_dict(r) for r in rows]
+        assert [r["target_id"] for r in rows] == [v.target_id for v in rebuilt]
+        # The pool's unit vectors are deliberately NOT stored (the snapshot keeps
+        # the arc, not the pool geometry), so compare with them normalised away.
+        from dataclasses import replace
+
+        def strip(v: Any) -> Any:
+            return replace(
+                v,
+                pool=tuple(replace(c, position_unit=(0.0, 0.0, 0.0)) for c in v.pool),
+            )
+
+        assert [strip(v) for v in rebuilt] == [strip(v) for v in ctx.vertex_targets]
+
+    def test_arcs_are_on_the_sphere(self) -> None:
+        """Every arc vertex sits at the sphere radius, so the viewer can lift it.
+
+        ``_append_lifted_arc`` treats the points as world-frame and rescales the
+        radial about the nucleus; a point off the radius would be drawn on the
+        wrong shell.
+        """
+        ctx = self._run()
+        for v in ctx.vertex_targets:
+            assert len(v.arc_points) >= 2
+            for p in v.arc_points:
+                assert math.dist(p, (0.0, 0.0, 0.0)) == pytest.approx(
+                    ctx.sphere_radius, rel=1e-9
+                )

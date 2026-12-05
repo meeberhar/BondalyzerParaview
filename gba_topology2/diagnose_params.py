@@ -76,6 +76,12 @@ from gba_topology2.src.basin_boundary import (
     serialize_minimum_basins,
 )
 from gba_topology2.src.basin_center import BasinCenter, extract_basin_centers
+from gba_topology2.src.basin_vertex import (
+    VertexTarget,
+    designate_basin_vertices,
+    summarize_vertex_targets,
+    vertex_target_to_state_dict,
+)
 from gba_topology2.src.catastrophe_classifier import (
     EffectiveCatastrophe,
     classify_catastrophes,
@@ -205,6 +211,9 @@ class RunContext:
         connections: Ascent-branch to maximum claims (Step 3).
         connection_stats: Step 3 counters, matching the viewer's state key.
         connection_pool: The visible-CP pool the claims were made against.
+        vertex_targets: Basin Step 4 rows, one per launch branch (ascent->maximum,
+            descent->minimum), designated from ``connection_pool``.
+        vertex_stats: Step 4 counters, matching the viewer's state key.
     """
 
     params: dict[str, Any]
@@ -280,6 +289,12 @@ class RunContext:
     #: parameter sets over the whole run.
     probe_all: bool = False
     connection_pool: list[ConnectionTarget] = field(default_factory=list)
+    #: Basin Locator Step 4: the vertex table, one row per launch branch, and the
+    #: summary under the viewer's ``basin_vertex_stats`` name. The viewer computes
+    #: it from the same pool Step 3 fills, so this stage reads ``connection_pool``
+    #: and adds nothing to the pipeline.
+    vertex_targets: list[VertexTarget] = field(default_factory=list)
+    vertex_stats: dict[str, Any] = field(default_factory=dict)
     #: Minimum basin boundaries computed from connections.
     minimum_basins: dict[str, Any] = field(default_factory=dict)
     #: basin v11: the dual, bounded by the DESCENT arcs at the saddles whose
@@ -977,8 +992,8 @@ def stage_connect(ctx: RunContext) -> dict[str, Any]:
     # verdict about the endpoint; when this is on, the field is walked from the
     # saddle's port and the WALK is drawn, with the ray's claim kept on the record
     # as ``ray_predicted_id``. Off is a no-op by construction: the trace block is
-    # guarded inside ``connect_seed_to_maxima``/``_minima``, so a v14 snapshot (no
-    # trace_connectors key, defaults False) replays byte-identically.
+    # guarded inside ``connect_seed_to_maxima``/``_minima``, so a pre-v13 snapshot
+    # (no trace_connectors key, defaults False) replays byte-identically.
     trace_on = bool(_p(ctx, "trace_connectors"))
     ctx.connections = connect_seed_to_maxima(
         seeds=[*ctx.seeds, *ctx.unverified_seeds],
@@ -1101,6 +1116,40 @@ def stage_connect(ctx: RunContext) -> dict[str, Any]:
     ctx.connection_details = connection_ridge_details(ctx.connections)
     stats.update(summarize_ridge_postpass(ctx.connections))
     return stats
+
+
+def stage_vertices(ctx: RunContext) -> dict[str, Any]:
+    """Designate each launch branch's basin vertex (Basin Locator Step 4).
+
+    Mirrors the viewer exactly: the same seeds (verified and provisional
+    together), the same ``connection_pool`` Step 3 filled, the same radius. The
+    rule is fixed-constant -- pool size, tie margin and cone are module
+    constants, not controls -- so there is nothing to read from params and a
+    snapshot of any schema version replays identically.
+
+    It runs on the pool, not on the connection table: a vertex is a property of
+    the launch direction and the extremum SET, which is why Step 3's occlusion
+    verdict, its gradification and its smoother cannot move one.
+
+    Args:
+        ctx: Run context with the ``connect`` stage already run.
+
+    Returns:
+        Summary of the vertex table, matching the viewer's state key.
+
+    Raises:
+        RuntimeError: If the ``connect`` stage has not run (the pool is its output).
+    """
+    if not ctx.connection_stats:
+        raise RuntimeError("the 'connect' stage must run before 'vertices'")
+    ctx.vertex_targets = designate_basin_vertices(
+        seeds=[*ctx.seeds, *ctx.unverified_seeds],
+        targets=ctx.connection_pool,
+        sphere_radius=ctx.sphere_radius,
+        center=ctx.center,
+    )
+    ctx.vertex_stats = summarize_vertex_targets(ctx.vertex_targets)
+    return dict(ctx.vertex_stats)
 
 
 def stage_minimum_basins(ctx: RunContext) -> dict[str, Any]:
@@ -1377,6 +1426,7 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("basins", stage_basins),
     ("launch", stage_launch),
     ("connect", stage_connect),
+    ("vertices", stage_vertices),
     ("minimum_basins", stage_minimum_basins),
     ("probe", stage_probe),
 ]
@@ -1664,6 +1714,11 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
     # comparable metric" for a file that never measured, instead of a false drift.
     if ctx.ridge_probe_stats:
         metrics["ridge_probe_stats"] = ctx.ridge_probe_stats
+    # basin Step 4: a v13-or-older snapshot has no basin_vertex_stats, and
+    # diff_metrics walks the SAVED side, so a file that never had the feature
+    # reports "no comparable metric" instead of a false drift.
+    if ctx.vertex_stats:
+        metrics["basin_vertex_stats"] = ctx.vertex_stats
     return metrics
 
 
@@ -1761,6 +1816,11 @@ def dump_results(ctx: RunContext, path: str) -> None:
         "connection_ridge_details": ctx.connection_details,
         "ridge_probe_stats": ctx.ridge_probe_stats,
         "probe_details": ctx.probe_details,
+        # Basin Step 4: the summary and the per-branch rows, under the viewer's
+        # state key names, so a saved vertex table is replayable and diffable.
+        # The POOL travels with each row -- it is the evidence for the verdict.
+        "basin_vertex_stats": ctx.vertex_stats,
+        "basin_vertices": [vertex_target_to_state_dict(v) for v in ctx.vertex_targets],
         "connection_pool": [
             {
                 "cp_id": t.cp_id,
