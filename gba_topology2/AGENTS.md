@@ -9,7 +9,13 @@ The goal of the `gba_topology2` project is to develop and test methods that:
 5. Trace and connect gradient paths launched from these perfected poles to establish robust **Basin Boundaries**.
 6. **Upstream Integration**: The ultimate destination of this codebase is to be incorporated directly into the routines that generate our `.plt` files, replacing existing inaccurate basin boundaries with mathematically sound boundaries.
 
-The code in `gba_topology2` is an **exploratory research framework** to test, calibrate, and validate these methods across diverse datasets (`Pd_20K.plt`, `Pd.plt`, `ethene4.plt`, etc.).
+The code in `gba_topology2` is an **exploratory research framework** to test,
+calibrate, and validate these methods across diverse datasets. Those datasets are
+**not in this repository**: they live in the sibling `../Data/PLT` directory
+(`ethene4.plt`, `Pd_20K.plt`, `Pd.plt`, ...), relocatable with
+`BONDALYZER_PLT_DIR`, and are treated as ephemeral. Resolve them through
+`gba_topology2/src/data_paths.py`, never with a hardcoded path. Tests use the
+committed slices in `tests/fixtures/` instead — see the root `AGENTS.md`.
 
 ---
 
@@ -55,12 +61,14 @@ investigated.
    `uv run python gba_topology2/src/sphere_viewer.py <file>.plt`, set the
    controls that expose the problem, and observe it.
 2. **User clicks "Save Parameters"** (toolbar button). This writes
-   `<stem>_atom<N>_params.json` next to the `.plt` and echoes the absolute
+   `<stem>_atom<N>_params.json` **next to the `.plt`** — i.e. into
+   `../Data/PLT/`, not the workspace root — and echoes the absolute
    path to the terminal and to a confirmation chip in the drawer. The
    snapshot records every control, the run context (`.plt`, atom, field
    list), the view camera, and the derived metrics.
 3. **User describes the issue** and **points the agent at the exported
-   params file** (the path, typically the JSON in the workspace root).
+   params file** (the path the viewer echoed, typically
+   `../Data/PLT/<stem>_atom<N>_params.json`).
 4. **Agent investigates with `gba_topology2/diagnose_params.py`**, which
    re-runs the analysis subroutines headlessly from that JSON and diffs the
    recomputed metrics against the ones recorded at observation time.
@@ -92,6 +100,13 @@ uv run python gba_topology2/diagnose_params.py <params.json> --out results.json
 # Context overrides, when the .plt moved or a different atom is wanted
 uv run python gba_topology2/diagnose_params.py <params.json> --plt <path> -a 3 -f "ELF (condensed)"
 ```
+
+- **A snapshot records the absolute `.plt` path of the session that saved it.**
+  Snapshots saved before the datasets moved to `../Data/PLT` name the old
+  in-repo location, and any snapshot is stale on a machine where the data lives
+  elsewhere. That is expected: pass `--plt <path>` to point the run at the file
+  you actually have. The controls, atom and field in the snapshot are still
+  valid; only the path is out of date.
 
 - **Stages** run in the viewer's own order: `geometry`, `morse`, `clusters`,
   `bridge`, `units`, `catastrophes`, `ports`, `reduction`, `basins`, `launch`.
@@ -149,3 +164,7 @@ scratch file.
 - **Troubleshooting requests**: if the user reports an issue in the viewer but
   has not exported parameters, ask them to reproduce it and click "Save
   Parameters", then point you at the JSON. Do not guess the control values.
+- **Data paths**: research datasets are in `../Data/PLT` (override
+  `BONDALYZER_PLT_DIR`), never in the checkout. Resolve them with
+  `gba_topology2/src/data_paths.py`. Tests read the committed slices in
+  `tests/fixtures/` and must not touch `../Data`.

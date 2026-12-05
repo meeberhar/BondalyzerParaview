@@ -14,6 +14,22 @@ ADF .run  +  parameter file  ──►  DensfMaker  ──►  <job>.densf.run  
                pad, box orientation
 ```
 
+## Where the input files live
+
+The ADF/AMS decks (`.run`), TAPE41 files (`.t41`) and the `Arwen/` working
+directory are **not stored in this repository** — `*.run` and `*.t41` are
+git-ignored. The research decks live in the sibling `../Data` directory
+(`../Data/run-files/` for `.run` files, relocatable with `BONDALYZER_RUN_DIR`).
+
+Pass paths to the tools as arguments. The `Arwen/...` paths in the examples below
+are the historical working location; substitute wherever your deck lives, e.g.
+`../Data/run-files/Arwen_TS.run`.
+
+For the tests: the BoxViewer/BoxMaker suite uses a synthetic deck and needs no
+data. The opt-in `arwen_deck` integration tests look for `Arwen_TS.run` in
+`steps_ADF_to_bondalyzer/tests/fixtures/` (the reserved location) or at
+`$BOXMAKER_ARWEN_RUN`, and skip with that message when it is absent.
+
 ## Requirements
 
 - Python 3.9+, standard library only.
@@ -197,8 +213,8 @@ Individual: `density`, `fitdensity`, `fragdensity`, `orthodensity`,
 
 ## Example
 
-`Arwen/arwen_propenyl.conf` grids atoms 26–33 of the Arwen transition state
-(`snap = yes`, so the step is uniform):
+`Arwen/arwen_propenyl.conf` (a working file, not in the repository) grids atoms
+26–33 of the Arwen transition state (`snap = yes`, so the step is uniform):
 
 ```
 $ python3 DensfMaker.py Arwen/arwen_propenyl.conf
@@ -309,7 +325,7 @@ repository root and run:
 ```bash
 cd /path/to/BondalyzerParaview
 "$AMSBIN/amspython" steps_ADF_to_bondalyzer/read_t41.py \
-  steps_ADF_to_bondalyzer/Arwen/Arwen.t41
+  /path/to/Arwen.t41
 ```
 
 The output lists the atom labels and then every `xyznuc` triple in file order.
@@ -330,7 +346,7 @@ BoxViewer's T41 bridge reads:
 
 ```bash
 "$AMSBIN/amspython" steps_ADF_to_bondalyzer/read_t41.py --json \
-  steps_ADF_to_bondalyzer/Arwen/Arwen.t41
+  /path/to/Arwen.t41
 ```
 
 ```json

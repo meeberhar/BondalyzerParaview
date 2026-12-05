@@ -31,7 +31,8 @@ The goal of **BondalyzerParaView** is to bring the rich Quantum Theory of Atoms 
 
 ## 2. Technical Architecture & File Map
 
-* `ethene.plt`: Reference Tecplot binary file (TDV112 format, 30 variables, 340 zones).
+* `../Data/PLT/ethene.plt`: Reference Tecplot binary file (TDV112 format, 30 variables, 340 zones). **Not in this repository** -- the research datasets live in the sibling `Data` directory (`../Data/PLT`, `../Data/run-files`); see the root `AGENTS.md`.
+* Companion `.run` deck: `trame_viewer.py` reads lattice vectors from a `.run` / `.in` / `.cell` file with the same stem, searched **beside the `.plt`** and in the current working directory. The decks are kept in `../Data/run-files/`, so for a periodic crystal copy (or symlink) `Pd.run` next to `Pd.plt` in `../Data/PLT` to get the exact Wigner-Seitz mask.
 * `inspect_plt2.py`: Metadata extraction tool parsing dataset aux, variable aux, and zone aux headers.
 * `plt_zone0_to_vtk.py`: Converts Zone 0 (3D volume scalar fields) to VTK grid formats (`.vti`, `.vtr`, `.vts`).
 * `plt_1d_to_vtm.py`: Converts all 1D ordered point/line zones (Atoms, Inferred Bonds, CPs, Bond Paths) into a single `vtkMultiBlockDataSet` (`.vtm` + `.vtp` block directory) with explicit `atomic_number` and `RGBColor` point arrays.

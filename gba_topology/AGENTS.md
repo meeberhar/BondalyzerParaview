@@ -102,3 +102,17 @@ Each phase below is self-contained and produces an immediate, visually verifiabl
 
 ## Update progress as you work
 - Please use this file as a working todo list to track your progress.
+
+## Data locations
+
+The `.plt` datasets referenced by the phases above (e.g. `Pd_20K.plt`) are **not
+in this repository**. They live in the sibling `../Data/PLT` directory
+(relocatable with `BONDALYZER_PLT_DIR`) and are treated as ephemeral. Pass them
+to the viewers as a path:
+
+```bash
+uv run python gba_topology/stage0_sphere_view.py ../Data/PLT/ethene4.plt
+```
+
+See the root `AGENTS.md` for the full rule, including the committed test
+fixtures in `tests/fixtures/`.

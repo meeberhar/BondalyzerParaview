@@ -30,27 +30,41 @@ uv pip install -r requirements.txt
 
 ### 2. Run the Visualization Applications
 
+#### Input data
+
+The Tecplot datasets are **not stored in this repository**. They live in a sibling
+directory, and you pass them to the viewers as a path:
+
+```
+../Data/PLT/*.plt        ethene4.plt, Pd_20K.plt, arwen.plt, ...
+../Data/run-files/*.run  Pd.run, ...
+```
+
+Set `BONDALYZER_PLT_DIR` / `BONDALYZER_RUN_DIR` if yours are elsewhere. Tests do
+not read these files; they use the committed fixtures in `tests/fixtures/`
+(see [AGENTS.md](AGENTS.md)).
+
 #### Main Molecular & Field Viewer (`trame_viewer.py`)
 Interactive viewer for full molecular skeleton, critical points, 3D scalar fields (SCA), and GBA basin patches:
 
 ```bash
-uv run python BondalyzerParaView/trame_viewer.py ethene4.plt
+uv run python BondalyzerParaView/trame_viewer.py ../Data/PLT/ethene4.plt
 ```
 
 #### Isolated Atom Sphere Condensed Field Visualizer (`stage0_sphere_view.py`)
 Sandbox tool for inspecting condensed fields on isolated atomic bounding spheres with Morse critical point detection and level-set isocontours:
 
 ```bash
-uv run python gba_topology/stage0_sphere_view.py ethene4.plt
+uv run python gba_topology/stage0_sphere_view.py ../Data/PLT/ethene4.plt
 ```
 
 Optional flags:
 ```bash
 # Isolate a specific atom (e.g., C2 / Atom #2)
-uv run python gba_topology/stage0_sphere_view.py ethene4.plt -a 2
+uv run python gba_topology/stage0_sphere_view.py ../Data/PLT/ethene4.plt -a 2
 
 # Specify a custom port or run headless/server mode
-uv run python gba_topology/stage0_sphere_view.py ethene4.plt -p 8081 --server
+uv run python gba_topology/stage0_sphere_view.py ../Data/PLT/ethene4.plt -p 8081 --server
 ```
 
 The application will start at: **http://localhost:8080/**
@@ -73,6 +87,9 @@ The application will start at: **http://localhost:8080/**
 | `BondalyzerParaView/plt_zone0_to_vtk.py` | Convert 3D volume data to VTK ImageData/RectilinearGrid |
 | `BondalyzerParaView/plt_gba_to_vtm.py` | Extract and convert GBA basin patches |
 | `inspect_plt.py`, `inspect_plt2.py` | Tools for examining Tecplot file structure |
+| `gba_topology2/src/data_paths.py` | Resolve where input data lives (`../Data`, `BONDALYZER_PLT_DIR`) |
+| `tools/make_plt_fixture.py` | Slice committed test fixtures out of the research `.plt` files |
+| `tests/fixtures/` | Committed test inputs — the only data files tracked by git |
 
 ## Requirements
 
@@ -90,6 +107,10 @@ Input: **Tecplot binary files** (`.plt`) containing:
 - 2D surface patches (atomic basins, finite element surfaces)
 
 Output: **VTK formats** (`.vti`, `.vtr`, `.vtm`, `.vtp`)
+
+Input files are supplied from outside the repository (`../Data/PLT` by default).
+The repository tracks only the small test fixtures in `tests/fixtures/`, which
+`uv run python tools/make_plt_fixture.py` slices out of the real datasets.
 
 ## Architecture
 
