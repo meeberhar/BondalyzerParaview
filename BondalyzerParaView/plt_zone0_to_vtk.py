@@ -13,6 +13,15 @@ import argparse
 from typing import List, Dict, Any, Tuple, Optional
 import numpy as np
 
+# Derived artifacts (``*_1d_zones.vtm``, ``*_zone0.vts``, ...) are written beside
+# the input .plt, never into the working directory. The rule lives in
+# gba_topology2.src.data_paths; the two import forms cover script execution
+# (this directory is sys.path[0]) and package execution (BondalyzerParaView.*).
+try:
+    from _output_paths import default_output_path
+except ImportError:  # pragma: no cover - exercised via package import
+    from BondalyzerParaView._output_paths import default_output_path
+
 try:
     try:
         import paraview
@@ -395,8 +404,6 @@ def convert_zone0_to_vtk(
                 is_uniform = True
 
     # Determine default output format and grid class
-    base_name = os.path.splitext(os.path.basename(plt_file))[0]
-    
     if output_file is None:
         if grid_type == "image" or (grid_type == "auto" and is_uniform):
             ext = ".vti"
@@ -406,7 +413,8 @@ def convert_zone0_to_vtk(
             ext = ".vtk"
         else:
             ext = ".vts"
-        output_file = f"{base_name}_zone0{ext}"
+        # Beside the .plt, not in the working directory.
+        output_file = default_output_path(plt_file, "_zone0", ext)
 
     out_ext = os.path.splitext(output_file)[1].lower()
 

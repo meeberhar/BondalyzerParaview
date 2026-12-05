@@ -13,6 +13,15 @@ import argparse
 from typing import List, Dict, Any, Tuple, Optional
 import numpy as np
 
+# Derived artifacts (``*_1d_zones.vtm``, ``*_zone0.vts``, ...) are written beside
+# the input .plt, never into the working directory. The rule lives in
+# gba_topology2.src.data_paths; the two import forms cover script execution
+# (this directory is sys.path[0]) and package execution (BondalyzerParaView.*).
+try:
+    from _output_paths import default_output_path
+except ImportError:  # pragma: no cover - exercised via package import
+    from BondalyzerParaView._output_paths import default_output_path
+
 try:
     import vtk
     from vtkmodules.vtkCommonCore import (
@@ -547,10 +556,9 @@ def convert_1d_zones_to_vtm(
         cell_type_str = "PolyLine" if poly.GetNumberOfLines() > 0 else "Vertices"
         print(f"  Block [{block_idx:02d}]: '{bname}' ({poly.GetNumberOfPoints()} pts, {cell_type_str})")
 
-    # Determine output file path
+    # Determine output file path: beside the .plt, not in the working directory.
     if output_file is None:
-        base_name = os.path.splitext(os.path.basename(plt_file))[0]
-        output_file = f"{base_name}_1d_zones.vtm"
+        output_file = default_output_path(plt_file, "_1d_zones", ".vtm")
 
     abs_out = os.path.abspath(output_file)
     print(f"\nWriting VTK MultiBlock file to: {abs_out}")
