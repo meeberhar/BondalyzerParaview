@@ -252,3 +252,43 @@ def test_scan_zone_spans_covers_the_stream_in_order() -> None:
     for earlier, later in itertools.pairwise(spans):
         assert earlier.end == later.start
         assert earlier.size > 0
+
+
+def test_variable_size_fe_zones_are_refused_not_mis_sized() -> None:
+    """FEPOLYGON/FEPOLYHEDRON connectivity is variable-length.
+
+    Sizing it with the fixed nodes-per-element table would walk the stream to
+    the wrong offset and emit a corrupt fixture that parses as garbage, so the
+    scanner refuses it instead. No dataset here uses these zone types; the guard
+    exists so that adding one later is a deliberate change.
+    """
+    data = struct.pack("<f", 299.0) + struct.pack("<iii", 0, 0, -1)
+    zone = {
+        "index": 0,
+        "name": "poly zone",
+        "zone_type": "FEPOLYGON",
+        "imax": 4,
+        "jmax": 2,
+        "kmax": 1,
+    }
+
+    with pytest.raises(FixtureError, match="FEPOLYGON"):
+        scan_zone_spans(data, 0, "<", [zone], 0)
+
+
+def test_a_supported_fe_zone_is_sized_from_its_element_count() -> None:
+    """The positive case for the same arithmetic: FETRIANGLE is fixed-size."""
+    data = struct.pack("<f", 299.0) + struct.pack("<iii", 0, 0, -1)
+    zone = {
+        "index": 0,
+        "name": "tri zone",
+        "zone_type": "FETRIANGLE",
+        "imax": 0,
+        "jmax": 2,
+        "kmax": 1,
+    }
+
+    (span,) = scan_zone_spans(data, 0, "<", [zone], 0)
+
+    # 4 marker + 12 flags + 2 elements * 3 nodes * 4 bytes of connectivity.
+    assert span.size == 4 + 12 + 24

@@ -5173,3 +5173,108 @@ it. Headless viewer smoke on `Pd_20K.plt` unchanged: 48 rows, 6 arcs for `E-SAD_
    ring is clamped, which is safe, but a fit that is *systematically* oversized on real
    fields would silently shrink every core. Worth one measurement pass over
    `radius_toward` vs `ring_radius_rad` across the visible saddles.
+
+---
+
+## 2026-12-05 — The research data left the repository, and the tests had to follow
+
+**What changed.** All `.plt` and `.run` inputs moved to a sibling directory outside the
+checkout: `/Users/meberhar/Development/Data/PLT` (10 datasets) and
+`/Users/meberhar/Development/Data/run-files` (`Pd.run`, `Pd_mesh3.run`). The workspace
+keeps only source. The location is relocatable through `BONDALYZER_PLT_DIR` /
+`BONDALYZER_RUN_DIR`, resolved by the new `gba_topology2/src/data_paths.py` — the one
+module that answers "where is the data" (`plt_dir()`, `run_dir()`, `fixture_path()`,
+`require_plt()`, `require_fixture()`).
+
+**The damage, measured.** `uv run pytest -q` went to **4 failed, 1235 passed, 14
+skipped**. All four failures were `FileNotFoundError:
+/Users/meberhar/Development/BondalyzerParaview/ethene4.plt` from
+`tests/test_sphere_viewer_params_load.py`. The quieter problem was worse:
+`test_params_loader.py` and `test_bridge_decomposition.py` hardcoded the same path behind
+`pytest.skip` guards, so they *passed* by doing nothing. A silent skip reports coverage it
+does not have — the bridge module's five `ethene4_*` regression tests, the ones that pin
+the decomposable elongation gate against a real corrugated field, had already stopped
+running.
+
+**The rule that came out of it.** A test may depend only on data **reserved in the
+repository**. Everything under `../Data` is ephemeral: git-ignored, hand-managed, absent
+on a fresh clone. A test pointed at it passes on your machine and skips on everyone
+else's.
+
+**The fixture, and why slicing works.** `tests/fixtures/plt/ethene4_atom1_sphere.plt` is
+**144,456 bytes** sliced out of the 854 MB `ethene4.plt` — 0.017% of it, and committable
+as a plain blob (no git-lfs; `git lfs` is not installed here). Reading it through
+`extract_atom_sphere_mesh` returns points and **all 24 point-data arrays bit-identical**
+to the original: same 995 nodes, 1986 triangles, sphere radius `0.41273252672400623`,
+world centre `[1.259346945501452, -7.65e-05, 0.015305407233822893]`, and the same 15
+condensed fields. No assertion in `test_bridge_decomposition.py` had to be loosened; the
+five `ethene4_*` tests went SKIPPED → PASSED unchanged.
+
+Slicing is legal because a Tecplot data section is **one self-contained block per zone**:
+formats, passive/sharing flags, min/max, then the arrays, read sequentially. Copy the
+header plus the chosen blocks in order and the result parses. `tools/make_plt_fixture.py`
+walks the stream recording each zone's byte span (mirroring `parse_zone_data`'s
+arithmetic exactly) and re-emits header + selected spans. The `C 1 Sphere` zone is 131,848
+bytes: 27 variables, all Float32, no passive variables, no sharing, `conn_share = -1`.
+
+**Two format traps, one prototype each.**
+1. A TDV string is **four bytes per character** (UTF-32-LE, NUL-terminated), not UTF-8
+   bytes. Writing `s.encode()` produces a file whose title parses as garbage and dies in
+   `read_int_str` with `OverflowError: Python int too large to convert to C int`.
+2. The header ends immediately **after** the `357.0f` data-section marker — `f.tell()`
+   after `parse_tecplot_header` is `marker_offset + 4` (verified: 416912 → 416916).
+
+Output is deterministic, so `--check` is a real staleness gate, and every fixture is
+re-read through `extract_gba_zones_from_plt` before the tool reports success.
+
+**What stayed opt-in.** `Arwen_TS.run` cannot be reserved — it is not in the repository
+and not in `../Data/run-files` either; the whole `steps_ADF_to_bondalyzer/Arwen/` directory
+is gone. The five `arwen_deck` tests skip, and the message now names where to put it:
+`find_arwen_deck()` checks `BOXMAKER_ARWEN_RUN`, then `steps_ADF_to_bondalyzer/tests/fixtures/`,
+then the historical `Arwen/`. `test_bonds.py`'s `skipif` duplicated the dead `Arwen/` path
+and now calls the same helper, so the two cannot drift.
+
+**A test that had been skipping forever.** `test_a_saved_file_without_a_camera_still_resolves`
+read a root-level `ethene4_atom1_params b.json` that is not in git and no longer exists.
+The behaviour under test is the loader tolerating a missing `camera` key, not the survival
+of one file, so the payload is now built by stripping the key from a tracked snapshot —
+and the test runs. That snapshot, `ethene3_atom1_params1.json`, was the only tracked test
+input in the repo root; it moved to `tests/fixtures/params/`.
+
+**Consequences of data living outside the repo, recorded in AGENTS.md.**
+- `sphere_viewer` writes `<stem>_atom<N>_params.json` **beside the `.plt`**, so snapshots
+  land in `../Data/PLT`, not the workspace root. `gba_topology2/AGENTS.md` said otherwise.
+- A snapshot records the **absolute** `.plt` path of its session. The four committed
+  snapshots still name `/Users/meberhar/Development/BondalyzerParaview/Pd_20K.plt`. Left
+  as-is deliberately: `--plt <path>` overrides the path, and the controls, atom and field
+  in the snapshot are still valid. Verified:
+  `diagnose_params.py tests/fixtures/params/ethene3_atom1_params1.json --plt ../Data/PLT/ethene3.plt`
+  runs the full pipeline.
+- `trame_viewer.py` searches for a companion `<stem>.run` **beside the `.plt`** and in the
+  CWD, so `Pd.run` must be copied next to `Pd.plt` in `../Data/PLT` for the Wigner-Seitz
+  mask. Code left unchanged; documented.
+
+**Gate hygiene, learned the hard way.** `ruff format .` reformatted six legacy
+`BondalyzerParaView/` + `gba_topology/` files — 2,785 lines of unrelated churn, reverted.
+`ruff check .` reports 328 pre-existing errors; `mypy .` aborts on the duplicate-module
+discovery of `plt_gba_to_vtm.py`. The documented gate commands now name the gated trees,
+`tools/` joined them in `.pre-commit-config.yaml`, and `tools/__init__.py` exists so mypy
+sees `tools.make_plt_fixture` once.
+
+**Validation.** `ruff format`/`check` clean on `gba_topology2/ tests/ tools/`;
+`mypy gba_topology2 tests tools` Success / 80 files; `uv run pytest -q`
+**0 failed, 1275 passed, 7 skipped** (from 4 failed, 1235 passed, 14 skipped). All 7
+remaining skips are the Arwen deck, each naming the reserved location. 29 new tests in
+`test_data_paths.py` and `test_make_plt_fixture.py` pin the resolution order, the
+4-bytes-per-character encoding, byte reproducibility of the committed fixture, and the
+failure modes (missing source, typo'd zone name, non-Tecplot input, stale `--check`) so a
+fixture cannot silently degrade into an empty file.
+
+**Open next.**
+1. The fixture is a slice: one atom sphere, no 1D skeleton, no zone-0 volume, no basin
+   surfaces. Any future test needing those must opt in via `require_plt()` — or a second
+   `FixtureSpec` should slice the zones it needs (`--list -s ethene4.plt` shows 132 zones
+   to choose from).
+2. `tools/make_plt_fixture.py` supports ORDERED and classic FE zone types. `FEPOLYGON` /
+   `FEPOLYHEDRON` zones raise `FixtureError` rather than guessing a connectivity size; add
+   them when a fixture actually needs one.

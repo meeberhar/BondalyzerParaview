@@ -859,3 +859,51 @@ Standby server on :8906, files set via state + Reload: camera distance after
 load is ~21.5 A (was ~4 A framing the axes), the molecule sits centred with
 margin, and zoom/rotate/pick all work.  `uv run pytest tests/` -- 293 passed;
 ruff and mypy clean.
+
+---
+
+## 2026-12-05 — The `.run` decks left the repository; the tests keep their own data
+
+**What changed.** All ADF/AMS `.run` decks moved to `/Users/meberhar/Development/Data/run-files`
+(`Pd.run`, `Pd_mesh3.run`), alongside `../Data/PLT` for the Tecplot datasets. The
+workspace keeps source only. `BONDALYZER_RUN_DIR` relocates the directory.
+
+The `Arwen/` working directory is gone from the checkout entirely — `Arwen_TS.run`,
+`Arwen.t41`, `arwen_propenyl.conf` and the `.results/` trees are all absent, and they
+were never tracked (`*.run` and `*.t41` are git-ignored).
+
+**The rule this repo now enforces.** A test may depend only on data **reserved in the
+repository**. `../Data` is ephemeral: git-ignored, hand-managed, absent on a fresh clone.
+A test pointed at it passes on one machine and silently skips on every other one, which
+is worse than failing.
+
+**What that means here.** The suite is already almost data-free: `conftest.py` writes a
+synthetic four-atom AMS deck to `tmp_path`, and 286 of 293 tests use it. The six
+`arwen_deck` integration tests are the exception, and `Arwen_TS.run` cannot be reserved
+because it exists nowhere on this machine. They stay opt-in, and the skip message now
+says where to put the file:
+
+```
+Arwen_TS.run not available: reserve it in
+.../steps_ADF_to_bondalyzer/tests/fixtures or set BOXMAKER_ARWEN_RUN to its path
+```
+
+`find_arwen_deck()` (renamed from `_find_arwen`, exported in `__all__`) checks
+`BOXMAKER_ARWEN_RUN` first, then the new reserved `tests/fixtures/` directory, then the
+historical `Arwen/` path. `test_bonds.py`'s `skipif` had hardcoded the dead
+`Arwen/Arwen_TS.run` path independently of the fixture, so the guard and the fixture
+could drift; it now calls the same helper.
+
+`.gitignore` un-ignores `steps_ADF_to_bondalyzer/tests/fixtures/**`, so a deck placed
+there is tracked — the directory is small by policy, and `.run` decks are (670 bytes for
+`Pd.run`), so that is realistic.
+
+**Documentation.** `README.md` gains a "Where the input files live" section: the
+`Arwen/...` paths in the DensfMaker example and the `read_t41.py` invocations point at a
+directory that no longer exists, so they are marked as working files and the T41 examples
+now take `/path/to/Arwen.t41`.
+
+**Validation.** `uv run pytest -q` in this directory: 286 passed, 7 skipped (6 Arwen deck
++ 1 Arwen TAPE41 sidecar), unchanged from before the move — the tests that were skipping
+on the missing deck still skip, now with an actionable message. Full-repo suite: 0 failed,
+1275 passed, 7 skipped.

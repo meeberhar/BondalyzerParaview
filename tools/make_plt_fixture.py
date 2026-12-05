@@ -261,6 +261,13 @@ def scan_zone_spans(
             itemsize = FORMAT_ITEMSIZE.get(formats[i], 4)
             pos += n_points * itemsize
 
+        if zone["zone_type"] in ("FEPOLYGON", "FEPOLYHEDRON"):
+            raise FixtureError(
+                f"zone {zone['index']} ({zone['name']!r}): {zone['zone_type']} "
+                "connectivity is variable-size and this slicer cannot size it; "
+                "choose a zone of a supported type (see --list)"
+            )
+
         nodes_per_elem = NODES_PER_ELEMENT.get(zone["zone_type"], 0)
         if nodes_per_elem and conn_share <= 0:
             pos += int(zone["jmax"]) * nodes_per_elem * 4
