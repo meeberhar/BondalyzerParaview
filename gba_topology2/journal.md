@@ -4906,3 +4906,137 @@ tests` Success / 73 files, `pytest -q` **916 passed, 1 skipped** (8.6 s).
 Environment gate, recorded because it will recur: `git push` over HTTPS fails here with
 `fatal: could not read Username for 'https://github.com'` — no `github.com` item in the
 keychain, no SSH keys. The merge is committed locally; the push runs in a normal terminal.
+
+## 2026-12-04 — Basin Locator Step 4: which extremum is this saddle a vertex of?
+
+**The question.** Step 3 asks a question about the RAY — which critical point's excision
+disc the great circle enters first — and it is perfectly happy to answer "none"
+(`occluded`, `no_target`). The operator clicking a saddle asks a different question:
+**which minimum and which maxima is this corner of?** For every launch branch the new
+step designates the nearest same-polarity extremum lying in the general direction the
+seed points at: a MAXIMUM for each ascent branch, a MINIMUM for each descent branch. A
+regular saddle (k = 2) therefore gets two maximum targets and two minimum targets, a
+monkey saddle (k = 3) three and three.
+
+**The two parameters, and which one decides.** Every candidate carries
+`distance_deg` (saddle → candidate, the great-circle angle) and `cross_track_deg` (the
+candidate's closest approach to the GREAT ARC the seed defines — the latitude out of its
+own great circle, from `max_connection.target_frame_angles`; zero means the seed points
+straight at it). The rule follows the request exactly:
+
+1. Pool the 4 nearest same-polarity extrema that lie AHEAD of the port and inside a 45°
+   forward cone. The cone is what makes this "the nearest minimum in that direction"
+   rather than "the nearest minimum".
+2. **Distance decides.** A nearest candidate that beats the runner-up by ≥ 2° wins:
+   `status="unique"`, `decider="distance"`.
+3. **Separation decides the tie.** Inside the 2° margin the tied set is re-ranked by
+   `abs(cross_track_deg)`: the candidate the seed actually aims at wins,
+   `status="tie_broken"`.
+4. Tied on distance AND indistinguishable in aim (< 0.05°) → the winner is still
+   returned, deterministically by id, flagged `status="ambiguous"`. The viewer draws
+   those dim white, and the card counts them, because a target the rule had to GUESS at
+   must not render identically to one the field resolved.
+
+All four constants (`POOL_SIZE`, `TIE_MARGIN_DEG`, `SEPARATION_EPS_DEG`,
+`DIRECTION_CONE_DEG`) are module constants, not controls. Which extrema are a basin's
+vertices is a property of the FIELD; a topology that moves when a slider moves cannot be
+diagnosed from a saved snapshot.
+
+**Why the arc is the branch's own.** The great arc comes from
+`connection_ray(seed, branch, "port_tangent", 1.0)` — the same port on the excision
+boundary and the same outward bearing Step 3 uses. Two steps measuring one seed must
+measure it in one direction, or a branch can be "pointing at" one minimum for the
+boundary and a different one for the vertex.
+
+**Why there is no occlusion test.** Occlusion is Step 3's verdict about a RAY. A vertex
+is a statement about proximity and aim, and a nearer extremum that blocks the ray is
+exactly the neighbour whose distance makes the runner-up gap meaningful. Step 4 runs on
+the same `connection_pool` Step 3 fills — so the two cannot disagree about which extrema
+exist — and on the RAW seed table, before gradification and before the smoother: bending
+a Step 3 connector must not move a vertex.
+
+**Frame contract, learned the hard way.** `SaddleLaunchSeed` positions are CENTRED atom
+frame; the pool carries WORLD-frame positions and is mapped in via `center`. A test that
+transformed the seed to world frame failed, and it was the test that was wrong. Arcs are
+emitted back in the caller's frame, and `_append_lifted_arc` applies the 1.020 lift about
+the nucleus. A candidate inside the saddle's own excision ring has negative along-track
+from the port and is rejected — the same "the ray starts at the port" rule Step 3 uses.
+
+**MEASURED** (`diagnose_params.py --only vertices`, atom 1, defaults):
+
+```text
+Pd_06_10K  16 saddles  64 branches (32 ascent / 32 descent)  64 targeted
+           64 unique, 0 tie_broken, 0 ambiguous, 0 no_target, 64 by distance
+           mean distance 40.5 deg (max 65.2)   mean aim offset 14.3 deg (max 40.7)
+           smallest runner-up gap 3.19 deg
+Pd_20K      8 saddles  48 branches (24 / 24)   48 targeted
+           48 unique, 0 tie_broken, 0 ambiguous, 0 no_target, 48 by distance
+           mean distance 45.0 deg (max 55.2)   mean aim offset 3.9 deg (max 7.8)
+           smallest runner-up gap 53.2 deg
+```
+
+The structural expectation holds exactly: Pd_06's saddles are all fold order 2 and each
+yields 2 maxima + 2 minima; Pd_20K's are all fold order 3 (monkey) and each yields 3 + 3.
+Every branch on both fields resolved on DISTANCE alone, with no ties to break — the
+"two close extrema, clear gap to the rest" case the request predicted. `E-SAD_CAT_1` is
+the readable example: its three ascent branches pick three DIFFERENT maxima
+(`E-MAX_MC19/18/22`, all ~54.8° out, aim offsets +5.7 / −5.8 / 0.0°) and its three
+descent branches pick three different minima. The separation decider is therefore
+implemented, unit-tested, and so far unused on these two fields — which is the honest
+report, not a criticism of the rule.
+
+One number to watch: Pd_06's mean aim offset is 14.3° (max 40.7°) against Pd_20K's 3.9°.
+The seeds on the 10K field point noticeably off their targets, so on that field distance
+is doing all the work and aim is weak evidence. That is the regime where the 2° tie
+margin will start firing, and it is why the margin is a constant worth revisiting with
+more fields.
+
+**A Vue 3 precedence bug the existing guards could not see.** The card first rendered
+the unresolved list as `<VListItem v_for="u in basin_vertex_stats.unresolved"
+v_if="u.status === 'ambiguous'">`. In Vue 2 that filters; in Vue 3 `v-if` is evaluated
+BEFORE `v-for`, so `u` is unbound when the condition runs — `undefined.status`, a throw,
+and the card body vanishes. The template-root guard cannot catch it: `u` IS a loop
+variable in the file, so it resolves against the global set. The list now renders every
+unresolved row with its status as a chip (no co-located filter), and
+`test_no_v_if_reads_the_loop_variable_of_its_own_v_for` is the permanent guard — it parses
+each `v_for` element's own argument list and rejects a `v_if`/`v_show` whose root is that
+element's loop variable. Verified by re-introducing the bug: the test names the offender
+and fails.
+
+**Two guards caught real bugs during this unit**, both pre-existing patterns:
+`show_basin_vertices` was wired to the card, the toggle list and the export while
+`state.show_basin_vertices` was never declared — the invisible-switch shape
+`test_the_maximum_toggles_are_declared_on_state` exists for, now extended to Step 4. And
+`lime` / `lime-darken-2` were used in the drawer without palette entries, which the theme
+guard catches (stock Material lime is 1.5:1 on white; the registered accent is `#4C5A00`,
+the 3D arc staying bright yellow-green).
+
+**Plumbing.** `params_schema` v14: the control, v13 admitted as legacy, and three metrics
+(`basin_vertex_list`, `basin_vertex_arcs_list`, `basin_vertex_stats`). A vertex is not
+derivable from the Step 3 table, so a saved observation of the overlay is unverifiable
+without the table it drew; each row carries its POOL, which is the evidence for its own
+verdict. `diagnose_params` gains a `vertices` stage between `connect` and
+`minimum_basins`, publishes `basin_vertex_stats` into the reproduce check, and writes the
+rows to `--out` — so a saved vertex table is replayable, and `vertex_target_from_state_dict`
+round-trips it byte-identically (pool unit vectors excluded by contract: the snapshot
+stores the arc, not the pool geometry).
+
+**Validation**: `ruff format` / `ruff check` clean on the repo-declared scope
+(`gba_topology2/`, `tests/`), `mypy gba_topology2 tests` Success / 75 files, `pytest -q`
+**1242 passed, 8 skipped**. Headless smoke (the `Server.start` stub recipe) constructs the
+whole layout on `Pd_20K.plt`, loads the v13 snapshot, and shows: 48 rows in
+`basin_vertex_list`, 0 arcs with no selection, 6 arcs for `E-SAD_CAT_1` (3 ascent + 3
+descent), the max/min actors visible at opacity 0.90 with the toggle on, the ambiguous
+actor empty at 0.40, both actors off with the toggle off, and the export carrying all
+three metrics JSON-safe. `diagnose_params Pd_06_10K_atom1_params.json --only vertices`
+reports **140/140 match, PASS**.
+
+**Open next.**
+1. `state.flush()` does not fire change listeners headlessly (journal: "controls are inert
+   headlessly"), so the basin-only routing of the new switch is guarded statically
+   (`_emit_vertex_arcs` in the funnel, both selection handlers clearing) and not executed.
+2. The separation decider has no field to prove itself on yet. Find a snapshot where
+   `n_by_separation > 0` and check the winner against the screen before trusting the 2°
+   margin.
+3. Two branches of one saddle can designate the same extremum (both are distinct
+   corners). Kept, as in Step 3; dedupe only if it proves redundant on screen.
