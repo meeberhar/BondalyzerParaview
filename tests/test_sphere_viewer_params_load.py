@@ -22,9 +22,13 @@ import sys
 import pytest
 
 import gba_topology2.src.sphere_viewer as sv
+from gba_topology2.src.data_paths import require_fixture
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PLT = str(ROOT / "ethene4.plt")
+# The committed slice of ethene4.plt's C1 sphere (see tests/fixtures/README.md):
+# the same mesh and fields as the research dataset, small enough to track, so
+# these tests run on a fresh clone.
+PLT = str(require_fixture("plt", "ethene4_atom1_sphere.plt"))
 
 
 # ---------------------------------------------------------------------------

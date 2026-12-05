@@ -28,6 +28,7 @@ from gba_topology2.src.camera_state import (
     capture_camera_state,
     rebase_camera_state,
 )
+from gba_topology2.src.data_paths import require_fixture
 from gba_topology2.src.params_loader import resolve_restore_plan
 from gba_topology2.src.params_schema import (
     DEFAULT_UI_STATE,
@@ -35,9 +36,9 @@ from gba_topology2.src.params_schema import (
     save_params_to_dict,
 )
 
-PLT = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ethene4.plt"
-)
+# The committed slice of ethene4.plt's C1 sphere (see tests/fixtures/README.md):
+# the same mesh and fields as the research dataset, small enough to track.
+PLT = str(require_fixture("plt", "ethene4_atom1_sphere.plt"))
 
 CENTER = (1.0, 2.0, 3.0)
 
@@ -377,14 +378,18 @@ def test_real_capture_export_load_plan_round_trip() -> None:
 
 
 def test_a_saved_file_without_a_camera_still_resolves() -> None:
-    """The two committed sample snapshots predate the camera and still load."""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    sample = os.path.join(root, "ethene4_atom1_params b.json")
-    if not os.path.exists(sample):
-        pytest.skip("sample snapshot not present")
+    """A snapshot written before the camera existed still restores its controls.
 
-    with open(sample, encoding="utf-8") as fh:
+    The repository's early sample snapshots have no ``camera`` section at all,
+    so the payload is built here by stripping one from a tracked snapshot: the
+    behaviour under test is the loader's tolerance of the missing key, not the
+    survival of any particular file.
+    """
+    tracked = require_fixture("params", "ethene3_atom1_params1.json")
+    with open(tracked, encoding="utf-8") as fh:
         payload = json.load(fh)
+    payload.pop("camera", None)
+    assert "camera" not in payload
 
     params = load_params_from_dict(payload)
     plan = resolve_restore_plan(

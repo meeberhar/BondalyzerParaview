@@ -33,10 +33,11 @@ env/
 *.t41
 
 # Committed test fixtures are the ONLY data files tracked by git.
-# Regenerate them with: uv run python tools/make_plt_fixture.py
+# Regenerate the .plt set with: uv run python tools/make_plt_fixture.py
 !tests/fixtures/
 !tests/fixtures/**
-!tests/fixtures/plt/*.plt
+!steps_ADF_to_bondalyzer/tests/fixtures/
+!steps_ADF_to_bondalyzer/tests/fixtures/**
 
 # BoxViewer T41 geometry sidecar cache (written beside a .t41)
 *.t41.geometry.json

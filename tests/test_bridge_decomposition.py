@@ -21,21 +21,24 @@ had already resolved -- the response to ``k_bridge`` became non-monotonic.
 the member whose removal most restores the anisotropy is peeled off as a
 satellite and the remainder is retested, so a valid sub-corridor survives.
 
-The regression test uses the real ``ethene4.plt`` dataset, because the failure
-needs the genuine geometry of a corrugated field: the synthetic fixtures below
+The regression test uses the genuine ethene4 C1 sphere, because the failure
+needs the real geometry of a corrugated field: the synthetic fixtures below
 provably exercise the same rules but cannot reproduce the pooled aspect ratio
-of a real corridor.
+of a real corridor. It reads the committed slice of that sphere
+(``tests/fixtures/plt/ethene4_atom1_sphere.plt``), whose mesh and scalar fields
+are bit-identical to the ones in the full research dataset, so the test runs on
+a fresh clone instead of skipping against a file that is not in the repository.
 """
 
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 import pytest
 from vtkmodules.util import numpy_support
 
+from gba_topology2.src.data_paths import require_fixture
 from gba_topology2.src.mesh_geometry import analyze_mesh_geometry
 from gba_topology2.src.micro_cluster import (
     BoundaryRingPoint,
@@ -57,8 +60,10 @@ DELTA_THETA = 0.025
 RADIUS = 1.0
 THRESHOLD = 2.0
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ETHENE4_PLT = os.path.join(REPO_ROOT, "ethene4.plt")
+# The committed slice of ethene4.plt's C1 sphere (see tests/fixtures/README.md).
+# It carries the genuine mesh and curvedness field, so this regression test runs
+# on a fresh clone instead of skipping against an ephemeral research dataset.
+ETHENE4_PLT = str(require_fixture("plt", "ethene4_atom1_sphere.plt"))
 
 
 # ---------------------------------------------------------------------------
@@ -515,10 +520,11 @@ def ethene4_clusters() -> tuple[list[MicroCluster], float, float]:
 
     Returns:
         Tuple of (micro-clusters, sphere radius, mesh pitch in radians).
-    """
-    if not os.path.exists(ETHENE4_PLT):
-        pytest.skip(f"dataset not available: {ETHENE4_PLT}")
 
+    Raises:
+        FileNotFoundError: If the committed fixture is absent. It is tracked by
+            git, so that is a repository bug, not a reason to skip.
+    """
     sphere_poly, field_items, atom_info = extract_atom_sphere_mesh(
         ETHENE4_PLT, target_atom_num=1
     )

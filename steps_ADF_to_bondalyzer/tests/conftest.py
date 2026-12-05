@@ -3,10 +3,16 @@
 The ``boxmaker`` package lives in ``steps_ADF_to_bondalyzer``, which is not an
 installed distribution, so the directory is put on ``sys.path`` here.
 
-Real ``.run`` decks are git-ignored in this repository, so the primary fixture is
-a small synthetic deck written to ``tmp_path`` with a ``.deck`` extension.  The
-checked-out ``Arwen_TS.run`` is used for the integration tests when present, and
-skipped when it is not.
+Test inputs follow the repository rule: a test depends on files reserved in the
+repository, never on the ephemeral research data in ``../Data``. The primary
+fixture is therefore a small synthetic deck written to ``tmp_path`` with a
+``.deck`` extension.
+
+The real ``Arwen_TS.run`` deck is the one exception, and it is opt-in. It is not
+in the repository (``*.run`` is git-ignored and the deck is not in ``../Data``
+either), so the integration tests skip when it is absent. To run them, drop the
+deck in ``tests/fixtures/`` (the reserved location) or point
+``BOXMAKER_ARWEN_RUN`` at it.
 """
 
 from __future__ import annotations
@@ -21,7 +27,14 @@ STEPS_DIR = Path(__file__).resolve().parent.parent
 if str(STEPS_DIR) not in sys.path:
     sys.path.insert(0, str(STEPS_DIR))
 
-__all__ = ["MINI_DECK", "MINI_SETUP", "arwen_deck", "mini_deck", "mini_setup"]
+__all__ = [
+    "MINI_DECK",
+    "MINI_SETUP",
+    "arwen_deck",
+    "find_arwen_deck",
+    "mini_deck",
+    "mini_setup",
+]
 
 #: A four-atom AMS deck in the shape a real ``.run`` file has.
 #:
@@ -83,26 +96,48 @@ def mini_setup(tmp_path: Path) -> Path:
     return path
 
 
-def _find_arwen() -> Path | None:
+#: Directory where a real ``.run`` deck is reserved for the opt-in tests.
+ARWEN_FIXTURE_DIR = STEPS_DIR / "tests" / "fixtures"
+
+#: Environment variable that overrides the reserved deck location.
+ARWEN_RUN_ENV = "BOXMAKER_ARWEN_RUN"
+
+
+def find_arwen_deck() -> Path | None:
     """Return the path of the real ``Arwen_TS.run`` deck, or ``None`` if absent.
 
-    ``BOXMAKER_ARWEN_RUN`` overrides the default location.
+    Search order: the ``BOXMAKER_ARWEN_RUN`` override, then the reserved
+    ``tests/fixtures/`` directory, then the historical ``Arwen/`` directory.
+
+    Returns:
+        The deck path when one exists, else ``None``.
     """
-    override = os.environ.get("BOXMAKER_ARWEN_RUN")
-    path = Path(override) if override else STEPS_DIR / "Arwen" / "Arwen_TS.run"
-    return path if path.is_file() else None
+    override = os.environ.get(ARWEN_RUN_ENV, "").strip()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_file() else None
+
+    for candidate in (
+        ARWEN_FIXTURE_DIR / "Arwen_TS.run",
+        STEPS_DIR / "Arwen" / "Arwen_TS.run",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 @pytest.fixture
 def arwen_deck() -> Path:
     """The real 33-atom transition-state deck, skipping when it is unavailable.
 
-    The file is git-ignored, so the integration tests are skipped on a fresh
-    clone rather than failing.
+    The deck is not stored in the repository, so the integration tests are
+    skipped on a fresh clone rather than failing. The skip message names the
+    directory to reserve it in and the variable that points at it.
     """
-    path = _find_arwen()
+    path = find_arwen_deck()
     if path is None:
         pytest.skip(
-            "Arwen_TS.run not available (set BOXMAKER_ARWEN_RUN to point at it)"
+            f"Arwen_TS.run not available: reserve it in {ARWEN_FIXTURE_DIR} "
+            f"or set {ARWEN_RUN_ENV} to its path"
         )
     return path

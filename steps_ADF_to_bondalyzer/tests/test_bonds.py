@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from boxmaker.runfile import Atom, parse_runfile
+from conftest import find_arwen_deck
 from boxviewer.bonds import detect_bonds, parse_bond_orders, resolve_bonds
 
 
@@ -132,8 +133,9 @@ def test_resolve_trusts_empty_file_block(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(
-    not (Path(__file__).resolve().parent.parent / "Arwen" / "Arwen_TS.run").is_file(),
-    reason="Arwen_TS.run not available",
+    find_arwen_deck() is None,
+    reason="Arwen_TS.run not available (reserve it in tests/fixtures/ "
+    "or set BOXMAKER_ARWEN_RUN)",
 )
 def test_real_arwen_deck_bonds(arwen_deck: Path) -> None:
     """The real deck's 33 BondOrders rows all resolve in range."""

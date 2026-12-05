@@ -11,6 +11,7 @@ tests read the files in this directory instead.
 | File | Size | Contents |
 |---|---|---|
 | `plt/ethene4_atom1_sphere.plt` | 144 KB | Atom #1 (C1) scalar-field sphere sliced from `ethene4.plt`: 995 nodes, 1986 FETRIANGLE elements, 15 condensed fields, 24 point-data arrays. |
+| `params/ethene3_atom1_params1.json` | 6.5 KB | A real `sphere_viewer` parameter snapshot (schema 6, curvedness, C1) used by the loader tests. |
 
 ## Provenance
 
@@ -50,6 +51,7 @@ research dataset explicitly:
 
 ```python
 from gba_topology2.src.data_paths import require_plt
+
 
 @pytest.fixture
 def full_ethene4() -> Path:

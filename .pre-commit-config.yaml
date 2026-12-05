@@ -6,18 +6,18 @@ repos:
         entry: uv run ruff check --fix
         language: system
         types: [python]
-        files: ^(gba_topology2/|tests/)
+        files: ^(gba_topology2/|tests/|tools/)
 
       - id: ruff-format
         name: ruff format
         entry: uv run ruff format
         language: system
         types: [python]
-        files: ^(gba_topology2/|tests/)
+        files: ^(gba_topology2/|tests/|tools/)
 
       - id: mypy
         name: mypy typecheck
-        entry: uv run mypy gba_topology2 tests
+        entry: uv run mypy gba_topology2 tests tools
         language: system
         types: [python]
         pass_filenames: false
