@@ -1,0 +1,141 @@
+"""Unit tests for :mod:`gba_topology2.src.data_paths`.
+
+The module decides where every input file is found, so its resolution order and
+its failure messages are the behaviour under test -- not the existence of the
+real data, which is exactly what the module says is not guaranteed.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from gba_topology2.src import data_paths
+
+# ---------------------------------------------------------------------------
+# Repository layout
+# ---------------------------------------------------------------------------
+
+
+def test_repo_root_is_the_checkout_containing_the_module() -> None:
+    """The root is derived from __file__, not the working directory."""
+    root = data_paths.repo_root()
+
+    assert root.name == "BondalyzerParaview"
+    assert (root / "gba_topology2" / "src" / "data_paths.py").is_file()
+
+
+def test_defaults_are_the_sibling_data_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no environment set, data lives in ``<repo>/../Data``."""
+    monkeypatch.delenv(data_paths.PLT_DIR_ENV, raising=False)
+    monkeypatch.delenv(data_paths.RUN_DIR_ENV, raising=False)
+
+    assert data_paths.plt_dir() == data_paths.repo_root().parent / "Data" / "PLT"
+    assert data_paths.run_dir() == data_paths.repo_root().parent / "Data" / "run-files"
+
+
+# ---------------------------------------------------------------------------
+# Environment overrides
+# ---------------------------------------------------------------------------
+
+
+def test_environment_variables_override_the_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A configured directory wins, for both kinds of input."""
+    monkeypatch.setenv(data_paths.PLT_DIR_ENV, str(tmp_path / "plt"))
+    monkeypatch.setenv(data_paths.RUN_DIR_ENV, str(tmp_path / "run"))
+
+    assert data_paths.plt_dir() == (tmp_path / "plt").resolve()
+    assert data_paths.run_dir() == (tmp_path / "run").resolve()
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_blank_environment_falls_back_to_the_default(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """An exported-but-empty variable is not a location."""
+    monkeypatch.setenv(data_paths.PLT_DIR_ENV, value)
+
+    assert data_paths.plt_dir() == data_paths.repo_root().parent / "Data" / "PLT"
+
+
+def test_tilde_in_the_environment_is_expanded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ``~`` in the variable resolves against the home directory."""
+    monkeypatch.setenv(data_paths.PLT_DIR_ENV, "~/somewhere")
+
+    assert data_paths.plt_dir() == Path("~/somewhere").expanduser().resolve()
+
+
+def test_directories_are_returned_even_when_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Resolution is pure; existence is the caller's question."""
+    monkeypatch.setenv(data_paths.PLT_DIR_ENV, str(tmp_path / "not-created-yet"))
+
+    assert not data_paths.plt_dir().exists()
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_fixture_path_joins_under_the_fixture_root() -> None:
+    """Components are resolved relative to ``tests/fixtures``."""
+    path = data_paths.fixture_path("plt", "ethene4_atom1_sphere.plt")
+
+    assert path == data_paths.fixture_dir() / "plt" / "ethene4_atom1_sphere.plt"
+    assert path.is_absolute()
+
+
+def test_the_committed_sphere_fixture_is_present() -> None:
+    """The fixture the suite depends on is tracked, so it must exist."""
+    path = data_paths.require_fixture("plt", "ethene4_atom1_sphere.plt")
+
+    assert path.is_file()
+    assert path.read_bytes().startswith(b"#!TDV")
+
+
+def test_require_fixture_names_the_regeneration_command(tmp_path: Path) -> None:
+    """A missing fixture is a repo bug, and the message says how to fix it."""
+    with pytest.raises(FileNotFoundError) as excinfo:
+        data_paths.require_fixture("plt", "definitely_absent.plt")
+
+    assert "make_plt_fixture.py" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Research datasets
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_plt_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ``BONDALYZER_PLT_DIR`` at an empty temporary directory."""
+    monkeypatch.setenv(data_paths.PLT_DIR_ENV, str(tmp_path))
+    return tmp_path.resolve()
+
+
+def test_require_plt_returns_the_path_when_present(fake_plt_dir: Path) -> None:
+    """A dataset that exists resolves inside the configured directory."""
+    (fake_plt_dir / "ethene4.plt").write_bytes(b"#!TDV112")
+
+    resolved = data_paths.require_plt("ethene4.plt")
+
+    assert resolved == fake_plt_dir / "ethene4.plt"
+
+
+def test_require_plt_message_names_the_env_var_and_directory(
+    fake_plt_dir: Path,
+) -> None:
+    """The old failure was a bare path; the new one says what to set."""
+    with pytest.raises(FileNotFoundError) as excinfo:
+        data_paths.require_plt("absent.plt")
+
+    message = str(excinfo.value)
+    assert data_paths.PLT_DIR_ENV in message
+    assert str(fake_plt_dir) in message

@@ -9,7 +9,13 @@ __pycache__/
 venv/
 env/
 
-# Data files (non-source code)
+# Research input data lives OUTSIDE this repository, in a sibling Data directory:
+#   ../Data/PLT/*.plt        Tecplot datasets (ethene4.plt, Pd_20K.plt, ...)
+#   ../Data/run-files/*.run  ADF/AMS decks (Pd.run, ...)
+# Override the location with BONDALYZER_PLT_DIR / BONDALYZER_RUN_DIR
+# (see gba_topology2/src/data_paths.py). Those files are ephemeral and are never
+# test dependencies; committed test inputs live in tests/fixtures/ and are
+# un-ignored below.
 *.plt
 *.vti
 *.vtr
@@ -25,6 +31,12 @@ env/
 # ADF files to be ignored
 *.run
 *.t41
+
+# Committed test fixtures are the ONLY data files tracked by git.
+# Regenerate them with: uv run python tools/make_plt_fixture.py
+!tests/fixtures/
+!tests/fixtures/**
+!tests/fixtures/plt/*.plt
 
 # BoxViewer T41 geometry sidecar cache (written beside a .t41)
 *.t41.geometry.json
