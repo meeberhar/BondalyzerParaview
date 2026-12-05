@@ -5278,3 +5278,110 @@ fixture cannot silently degrade into an empty file.
 2. `tools/make_plt_fixture.py` supports ORDERED and classic FE zone types. `FEPOLYGON` /
    `FEPOLYHEDRON` zones raise `FixtureError` rather than guessing a connectivity size; add
    them when a fixture actually needs one.
+
+---
+
+## 2026-12-05 — Derived files follow their dataset: the output-location rule
+
+**The symptom.** The repo root was littered with `Pd_1d_zones.vtm`,
+`ethene4_zone0.vti`, `arwen_1d_zones/`, `ethene_metadata.txt` — seven
+`*_1d_zones.vtm`, six `*_zone0.*`, all git-ignored, all written by accident.
+Every converter built its default output name from the input *stem* alone:
+
+```python
+base_name = os.path.splitext(os.path.basename(plt_file))[0]
+output_file = f"{base_name}_1d_zones.vtm"  # a RELATIVE path
+```
+
+A relative path resolves against the working directory. Before the data moved,
+people launched from the repo root next to the `.plt`, so input and output
+coincided and nothing looked wrong. After the move the datasets live in
+`../Data/PLT`, so every conversion wrote into whatever directory the shell
+happened to be in — and the checkout accumulated one set per launch directory.
+
+**The rule.** `data_paths.default_output_path(plt, suffix, ext)` puts derived
+files **beside the input**. One implementation, five call sites:
+`convert_1d_zones_to_vtm` (both copies), `convert_zone0_to_vtk` (both copies),
+and the `*_gba_patches.vtm` CLI default. `plt_gba_to_vtm.py`'s zone-0 path
+already did this by hand; it now calls the helper instead of repeating the
+arithmetic, which is how I noticed the rule was already the intended behaviour —
+someone had fixed it in the engine and not in the prototypes.
+
+`default_params_path()` already wrote snapshots beside the `.plt`, so
+`sphere_viewer` needed no change. I pinned it with a test anyway: the behaviour
+an operator relies on ("the viewer echoed this path, go get it") must not be
+able to regress silently.
+
+**The nastier half.** `trame_viewer.py` resolved a `.vtm`'s companion `.plt`
+with a chain that ended in:
+
+```python
+for fb in ("ethene4.plt", "ethene2.plt", "ethene.plt"):
+    if os.path.exists(fb):
+        return fb
+```
+
+Under the old CWD-writing behaviour that was a convenience. Under the new rule
+it is a correctness bug: refreshing `Pd_1d_zones.vtm` with no companion finds
+`ethene4.plt` in the working directory, converts **the wrong dataset**, and
+writes the result beside *that* one. A viewer session then silently shows the
+wrong molecule — the class of bug that costs a day because nothing looks broken.
+It also violated the rule that no dataset name may be hardcoded in code.
+
+All three copies of the lookup (module level, `load_volume_grid`, and a nested
+one in `main()` that shadowed the module-level function) now share
+`data_paths.companion_plt_for()`: the generated file's own directory, then
+`$BONDALYZER_PLT_DIR`, else `None`. `load_volume_grid` guards the `None` —
+`os.path.exists(None)` raises `TypeError`, which is not obvious and is not
+something the old code could ever hit.
+
+`inspect_pair_scales.py --svg` had the same stem-only bug for its charts.
+
+**Import plumbing.** The converters run as scripts (`python
+BondalyzerParaView/plt_1d_to_vtm.py`), where `sys.path[0]` is
+`BondalyzerParaView/` and not the repo root, so `gba_topology2` is not
+importable by its normal name. `BondalyzerParaView/_data_paths.py` re-exports
+the two helpers behind the same two-form import ladder `trame_viewer.py`
+already uses for `plt_gba_to_vtm`. It fails loudly with the `uv run` command to
+use, rather than falling back to CWD naming — a silent fallback here is exactly
+the bug being fixed.
+
+**Testing.** `tests/test_converter_output_paths.py` chdirs into a temp directory
+and asserts two things: the artifact appears next to the input, **and the launch
+directory stays empty**. The second half is what makes the test mean the rule
+rather than the path arithmetic.
+
+`plt_zone0_to_vtk.py` had no tests at all, and the committed fixture cannot
+drive it: its zone 0 is an FETRIANGLE surface, and the converter needs an
+ORDERED volume zone. The suite now writes a minimal 3x2x2 Tecplot binary
+(`write_ordered_zone_plt`) — 4 vars, one ORDERED zone, axis-aligned and
+uniformly spaced, which is what makes `grid_type="auto"` pick `.vti`. That
+builder is reusable for any future volume test.
+
+Both new behaviours were checked for being non-vacuous by reverting the source
+and watching the specific test fail: the stem-only 1d default fails the two
+location tests; the old fallback chain fails the "refuses to guess" test.
+
+**Measured, not assumed.** Real 238 MB `Pd.plt`, launched from `/tmp`:
+`Pd_1d_zones.vtm` + `Pd_1d_zones/` and `Pd_zone0.vts` (36 MB) all landed in
+`../Data/PLT`, `/tmp` stayed empty, 4.2 s. `resolve_plt_for` on the real files:
+sibling `.vtm` → `Pd.plt`; a `.vtm` copied to a temp dir → found via
+`BONDALYZER_PLT_DIR`; `Pd_zone0.vts` → `Pd.plt`; a stem that exists nowhere →
+`None`.
+
+**Validation.** `ruff format`/`check` clean on `gba_topology2/ tests/ tools/`;
+`mypy gba_topology2 tests tools` Success / 81 files; `uv run pytest -q`
+**0 failed, 1300 passed, 7 skipped** (from 1275 passed). 24 new tests: 12 in
+`test_data_paths.py` (naming, suffix stripping, the `plt_dir` fallback, the
+refusal to guess), 11 in `test_converter_output_paths.py`, 1 snapshot-adjacency
+test in `test_sphere_viewer_params_export.py`.
+
+**Open next.**
+1. The repo root's existing generated files are stale leftovers from the old
+   behaviour. They are git-ignored, so they are the operator's to delete; nothing
+   in the code depends on them, and `../Data/PLT` is now where fresh ones appear.
+2. `diagnose_params.py --out` and `inspect_basin_loops.py --dump` take explicit
+   paths with no default, so they are unaffected. If either grows a default, it
+   must use `default_output_path`.
+3. `stage0_sphere_view.py` (legacy) stores `os.path.basename(plt_file)` in
+   `state.plt_file` for display only; it writes no files, so it is left alone.

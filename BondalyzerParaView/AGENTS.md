@@ -36,7 +36,17 @@ The goal of **BondalyzerParaView** is to bring the rich Quantum Theory of Atoms 
 * `inspect_plt2.py`: Metadata extraction tool parsing dataset aux, variable aux, and zone aux headers.
 * `plt_zone0_to_vtk.py`: Converts Zone 0 (3D volume scalar fields) to VTK grid formats (`.vti`, `.vtr`, `.vts`).
 * `plt_1d_to_vtm.py`: Converts all 1D ordered point/line zones (Atoms, Inferred Bonds, CPs, Bond Paths) into a single `vtkMultiBlockDataSet` (`.vtm` + `.vtp` block directory) with explicit `atomic_number` and `RGBColor` point arrays.
-* `ethene_1d_zones.vtm`: Generated MultiBlock XML dataset containing 15 molecular skeleton blocks.
+* `ethene_1d_zones.vtm`: Generated MultiBlock XML dataset containing 15 molecular skeleton blocks. **Generated beside the `.plt` it came from** (`../Data/PLT/`), never into this directory -- see the output rule below.
+
+### Output location rule
+
+Every artifact a converter in this directory produces is written **next to the
+input `.plt`**, not into the current working directory. The default name comes
+from `gba_topology2.src.data_paths.default_output_path` (imported through
+`_data_paths.py`, which also exposes `companion_plt_for` for the reverse
+lookup). An explicit `-o/--output` overrides it. Do not add a fallback that
+searches the working directory for a dataset by name: it converts the wrong file
+and writes the result beside that one.
 * `app.py` (or `trame_viewer.py`): The `trame` frontend application providing the interactive 3D viewer.
 
 ---
@@ -80,3 +90,7 @@ The goal of **BondalyzerParaView** is to bring the rich Quantum Theory of Atoms 
 ## Reference scripts
 
 The `plt_1d_to_vtm.py` and `plt_zone0_to_vtk.py` scripts were created as standalone prototypes. They can be referenced, but are not used in any production code. For the most part, they should not be modified, unless it will be of future benefit as a reference moving forward.
+
+They are no longer untested: `tests/test_converter_output_paths.py` exercises
+both, and both share the output-location rule with `plt_gba_to_vtm.py`. Keep
+that rule intact when touching them.

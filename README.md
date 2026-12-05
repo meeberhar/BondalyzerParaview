@@ -87,7 +87,7 @@ The application will start at: **http://localhost:8080/**
 | `BondalyzerParaView/plt_zone0_to_vtk.py` | Convert 3D volume data to VTK ImageData/RectilinearGrid |
 | `BondalyzerParaView/plt_gba_to_vtm.py` | Extract and convert GBA basin patches |
 | `inspect_plt.py`, `inspect_plt2.py` | Tools for examining Tecplot file structure |
-| `gba_topology2/src/data_paths.py` | Resolve where input data lives (`../Data`, `BONDALYZER_PLT_DIR`) |
+| `gba_topology2/src/data_paths.py` | Resolve where input data lives (`../Data`, `BONDALYZER_PLT_DIR`) and where derived files go (beside the `.plt`) |
 | `tools/make_plt_fixture.py` | Slice committed test fixtures out of the research `.plt` files |
 | `tests/fixtures/` | Committed test inputs — the only data files tracked by git |
 
@@ -106,7 +106,10 @@ Input: **Tecplot binary files** (`.plt`) containing:
 - 1D point/line zones (atoms, bonds, critical points, gradient paths)
 - 2D surface patches (atomic basins, finite element surfaces)
 
-Output: **VTK formats** (`.vti`, `.vtr`, `.vtm`, `.vtp`)
+Output: **VTK formats** (`.vti`, `.vtr`, `.vtm`, `.vtp`), written **beside the
+input `.plt`** — a conversion of `../Data/PLT/Pd.plt` produces
+`../Data/PLT/Pd_1d_zones.vtm`, never a file in the checkout. Pass `-o/--output`
+to put one somewhere else.
 
 Input files are supplied from outside the repository (`../Data/PLT` by default).
 The repository tracks only the small test fixtures in `tests/fixtures/`, which

@@ -81,6 +81,12 @@ describes, and `uv run python gba_topology2/src/sphere_viewer.py <file>.plt
 viewer back into a known state without asking the operator to re-click
 through a dozen controls.
 
+Snapshots are **always** written beside the `.plt`, never into the working
+directory: `default_params_path()` derives the path from the dataset, so the
+launch directory is irrelevant. `tests/test_sphere_viewer_params_export.py`
+pins that, because a snapshot that silently landed in the checkout is a snapshot
+the operator cannot find.
+
 ### 3.2 Using `diagnose_params.py`
 
 ```bash

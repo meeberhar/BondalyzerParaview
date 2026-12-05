@@ -49,6 +49,34 @@ with a message naming the directory to reserve the file in.
 854 MB `ethene4.plt` whose mesh and all 24 point-data arrays are bit-identical to
 the original. Slice, don't copy.
 
+### Where output goes
+
+**Everything derived from a `.plt` is written beside that `.plt`, never into the
+current working directory.** `data_paths.default_output_path()` is the single
+implementation; `data_paths.companion_plt_for()` is the reverse lookup used to
+regenerate a cached conversion.
+
+| Derived from | Lands next to the `.plt` as |
+|---|---|
+| 1D skeleton zones | `<stem>_1d_zones.vtm` (+ `<stem>_1d_zones/` block dir) |
+| Zone 0 volume | `<stem>_zone0.vti` / `.vtr` / `.vts` |
+| GBA patches / atom spheres | `<stem>_gba_patches.vtm` |
+| Viewer parameter snapshot | `<stem>_atom<N>_params.json` |
+| Pair-scale charts | `<slug>_atom<N>_<field>_scales.svg` |
+
+An explicit `-o/--output` always wins; only the default moved. The rule exists
+because the datasets are outside the checkout: a tool writing to the working
+directory scatters one set of generated files per launch directory, which is the
+clutter `../Data` was created to remove. It also keeps a conversion next to the
+file it describes, which is what `trame_viewer.py`'s mtime staleness checks
+assume. `../Data/PLT` is therefore the one place to look for everything about a
+dataset.
+
+Never add a fallback that searches the working directory for a dataset by name.
+`companion_plt_for` returns `None` when no companion exists; a hardcoded
+`ethene4.plt` fallback converts the *wrong* file and writes the result beside
+that one.
+
 ### Consequences of data living outside the repo
 
 - **Parameter snapshots land in `../Data/PLT`**, not the workspace root:
