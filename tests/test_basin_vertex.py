@@ -257,15 +257,17 @@ def test_status_set_is_the_documented_four() -> None:
 # --- the direction gate -------------------------------------------------------
 
 
-def test_extremum_behind_the_port_is_not_a_candidate() -> None:
+def test_extremum_behind_the_centre_is_not_a_candidate() -> None:
     """The nearest minimum is not the target when the seed points away from it.
 
-    MIN_BEHIND sits at colatitude 1 deg, INSIDE the excision ring, so the ray's
-    along-track to it is negative. It is the closest minimum on the sphere and
-    it is not in the general direction of the seed.
+    MIN_BEHIND sits at colatitude 30 deg on the OPPOSITE meridian (azimuth 180)
+    from the az-0 branch, so its along-track from the centre is -30 deg: it is
+    behind the saddle, outside the ring, and the closest minimum on the sphere.
+    It is not in the general direction of the seed, so the forward test drops it.
     """
     target = _rank(
-        [_min("MIN_BEHIND", 1.0, 0.0), _min("MIN_AHEAD", 30.0, 0.0)], kind="descent"
+        [_min("MIN_BEHIND", 30.0, 180.0), _min("MIN_AHEAD", 40.0, 0.0)],
+        kind="descent",
     )
 
     assert target.target_id == "MIN_AHEAD"
@@ -293,6 +295,84 @@ def test_cone_gate_is_configurable() -> None:
     """Widening the cone admits the wide candidate; the rule itself is unchanged."""
     wide = _max("MAX_WIDE", 60.0, 60.0)
     assert _rank([wide], cone_deg=60.0).target_id == "MAX_WIDE"
+
+
+# --- the corridor case: a ring bigger than the nearest neighbour ---------------
+
+
+# Geometry of the Saddle Corridor that reduces to ``E-SAD_MS7`` in
+# Pd_06_10K_atom1_params.json: a 20.52 x 3.32 deg ellipse, a descent branch
+# running 90 deg off the principal axis, MC71 (pool id MIN_489) dead on that
+# branch at 16.48 deg, and MC35 at 58.57 deg / 37.42 deg off the arc.
+CORRIDOR_MAJOR_DEG = 20.52
+CORRIDOR_MINOR_DEG = 3.32
+
+
+def _corridor_pool() -> list[ConnectionTarget]:
+    """The corridor saddle (with its fitted ellipse) plus its two minima."""
+    corridor = ConnectionTarget(
+        cp_id="SAD_1",
+        polarity="saddle",
+        position=np.array(_pt(0.0, 0.0), dtype=np.float64),
+        value=0.5,
+        angular_radius_rad=math.radians(CORRIDOR_MAJOR_DEG),
+        semi_major_rad=math.radians(CORRIDOR_MAJOR_DEG),
+        semi_minor_rad=math.radians(CORRIDOR_MINOR_DEG),
+        # 90 deg off the az-0 branch, as MS7's axis is off its MC71 branch.
+        principal_axis_unit=np.array(_pt(90.0, 90.0), dtype=np.float64),
+    )
+    return [
+        corridor,
+        _min("MIN_ON_AXIS", 16.48, 0.0),
+        _min("MIN_WIDE", 58.57, 45.4),
+    ]
+
+
+def _rank_corridor(**kwargs: object) -> VertexTarget:
+    """Rank the az-0 descent branch of a corridor saddle with a 20.52 deg ring."""
+    seed = replace(_seed(), ring_radius_rad=math.radians(CORRIDOR_MAJOR_DEG))
+    return rank_branch_targets(
+        seed=seed,
+        branch=_branch(0, 0.0, "descent", ring_deg=CORRIDOR_MAJOR_DEG),
+        branch_index=0,
+        prepared=prepare_vertex_pool(_corridor_pool(), None),
+        sphere_radius=R,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def test_corridor_neighbour_inside_the_ring_radius_is_still_the_target() -> None:
+    """A corridor's ring is bigger than its neighbours, and must not gate them out.
+
+    This is MS7: MC71 sits 16.48 deg away, INSIDE the 20.52 deg circumscribed
+    ring radius, dead on the branch (-0.68 deg cross-track). Measuring the cone
+    from the port puts the origin 20.52 deg out, so MC71's along-track is
+    negative and MC35 -- 3.6x farther and 37 deg off the arc -- wins. Measuring
+    it from the centre designates MC71, which is what the field says.
+    """
+    target = _rank_corridor()
+
+    assert target.target_id == "MIN_ON_AXIS"
+    assert target.status == "unique"
+    assert target.decider == "distance"
+    assert target.distance_deg == pytest.approx(16.48, abs=1e-6)
+    assert target.cross_track_deg == pytest.approx(0.0, abs=1e-9)
+    assert target.runner_up_id == "MIN_WIDE"
+
+
+def test_corridor_core_exclusion_uses_the_fitted_ellipse_not_the_ring() -> None:
+    """The boundary is directional: the ellipse admits what the circle rejects.
+
+    Same geometry, isotropic boundary. A 20.52 deg circle around the saddle
+    covers MC71, so the honest fitted ellipse -- 3.32 deg wide transverse to a
+    corridor -- is what lets the neighbour through. Forcing the isotropic radius
+    back in reproduces the bug, which is the evidence that the directional
+    radius is load-bearing and not decoration.
+    """
+    isotropic = _rank_corridor(core_radius_deg=CORRIDOR_MAJOR_DEG)
+
+    assert isotropic.target_id == "MIN_WIDE"
+    assert [c.cp_id for c in isotropic.pool] == ["MIN_WIDE"]
 
 
 # --- polarity -----------------------------------------------------------------
@@ -364,13 +444,15 @@ def test_antipodal_target_degenerates_to_the_chord() -> None:
 
 
 def test_extremum_inside_the_excision_ring_is_not_a_candidate() -> None:
-    """The degenerate core is not a vertex: the ray starts ON the ring.
+    """The degenerate core is not a vertex: a candidate must clear the boundary.
 
-    MAX_CORE sits at colatitude 0.0001, deep inside the 3 deg ring, so its
-    along-track from the port is negative. It is the closest maximum on the
-    sphere and it is not a candidate -- the same rule Step 3 uses, for the same
-    reason: the field inside the boundary is the noise the boundary exists to
-    exclude.
+    MAX_CORE sits at colatitude 0.0001, deep inside the 3 deg ring. Under the
+    centre-anchored cone its along-track is positive, so the forward test alone
+    would admit it; it is the DIRECTIONAL core exclusion that rejects it, the
+    saddle's own boundary read toward the candidate. It is the closest maximum
+    on the sphere and it is not a candidate -- the same region Step 3 excises,
+    for the same reason: the field inside the boundary is the noise the boundary
+    exists to exclude.
     """
     target = _rank([_max("MAX_CORE", 0.0001), _max("MAX_OUTSIDE", 12.0)])
 

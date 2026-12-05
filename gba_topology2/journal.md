@@ -4926,7 +4926,8 @@ straight at it). The rule follows the request exactly:
 
 1. Pool the 4 nearest same-polarity extrema that lie AHEAD of the port and inside a 45°
    forward cone. The cone is what makes this "the nearest minimum in that direction"
-   rather than "the nearest minimum".
+   rather than "the nearest minimum". *(Superseded 2026-12-05: the cone is measured at
+   the saddle CENTRE, not ahead of the port.)*
 2. **Distance decides.** A nearest candidate that beats the runner-up by ≥ 2° wins:
    `status="unique"`, `decider="distance"`.
 3. **Separation decides the tie.** Inside the 2° margin the tied set is re-ranked by
@@ -4946,7 +4947,9 @@ diagnosed from a saved snapshot.
 `connection_ray(seed, branch, "port_tangent", 1.0)` — the same port on the excision
 boundary and the same outward bearing Step 3 uses. Two steps measuring one seed must
 measure it in one direction, or a branch can be "pointing at" one minimum for the
-boundary and a different one for the vertex.
+boundary and a different one for the vertex. *(Updated 2026-12-05: the arc is the same
+great circle, built in `"chord"` mode — origin at the saddle centre, through the same
+port. Cross-track is identical under both modes; only the forward test's origin moves.)*
 
 **Why there is no occlusion test.** Occlusion is Step 3's verdict about a RAY. A vertex
 is a statement about proximity and aim, and a nearer extremum that blocks the ray is
@@ -4961,6 +4964,9 @@ transformed the seed to world frame failed, and it was the test that was wrong. 
 emitted back in the caller's frame, and `_append_lifted_arc` applies the 1.020 lift about
 the nucleus. A candidate inside the saddle's own excision ring has negative along-track
 from the port and is rejected — the same "the ray starts at the port" rule Step 3 uses.
+**(Superseded — see the 2026-12-05 entry: the port-anchored forward test is exactly what
+broke on MS7. The cone is measured at the centre; the core is excluded by the saddle's
+own directional boundary.)**
 
 **MEASURED** (`diagnose_params.py --only vertices`, atom 1, defaults):
 
@@ -5040,3 +5046,130 @@ reports **140/140 match, PASS**.
    margin.
 3. Two branches of one saddle can designate the same extremum (both are distinct
    corners). Kept, as in Step 3; dedupe only if it proves redundant on screen.
+
+---
+
+## 2026-12-05 — Step 4's direction gate was anchored at the port, and MS7 proved it wrong
+
+**The report.** On `Pd_06_10K_atom1_params.json`, `MS7` reduces to the effective saddle
+`E-SAD_MS7`. Its two descending launch seeds should designate **MC71** and **MC38**. One
+of them designated **MC35** instead — and MC35 loses to MC71 on *both* parameters: it is
+3.6× farther (58.57° vs 16.48°) and 55× worse aimed (+37.42° vs −0.68° cross-track). A
+candidate that loses on the principal determinant *and* the decider must not be able to
+win, so the rule — not the field — was at fault.
+
+**MC71 was not even in the pool.** Under the name the operator reads, `MC71` does not
+exist in the connection pool: it is pool entry `MIN_489` (vertex 489, value 1.7601e-05, a
+raw `MIN_` basin centre, visible, not hidden). Measured on `descent#0`:
+
+```text
+MIN_489 (MC71)   d=16.48  port(along= -4.06  cross= -0.68)  centre(along=+16.46)  core→4.41
+E-MIN_MC38       d=32.70  port(along=-52.05  cross= -9.15)  centre(along=-31.53)  core→5.16
+E-MIN_MC35       d=58.57  port(along=+28.44  cross=+37.42)  centre(along=+48.96)  core→13.31
+```
+
+`MIN_489` is the nearest minimum by 16° and the best-aimed on the whole field, and its
+`along` from the **port** is **−4.06°**. The gate `if along <= 0.0` threw it away, and
+MC35 won as "nearest of what survived".
+
+**Why the port is the wrong origin here.** `E-SAD_MS7` is a 17-member Saddle Corridor:
+its excision ring radius is **0.35817 rad = 20.52°** (semi-minor 3.32°). Step 3 must
+launch from the port — it walks a ray *outward* and may not re-enter the saddle's own
+degenerate core, so its origin has to sit on the boundary. Step 4 asks a different
+question: which extremum is this corner **of**? Proximity and aim are measured *from the
+saddle*, so the bearing the seed "specifies" is the bearing of the launch arc read at the
+**centre**. Anchoring the cone at the port puts the origin 20.52° out and then rejects
+every legitimate neighbour nearer than that. The rule was written for compact saddles,
+where ring radius ≪ target distance; a corridor breaks that assumption.
+
+**The fix, and why it is cheap.** `connection_ray` already had the second mode:
+`"chord"` builds the geodesic that leaves the centre *through the same port*. Same great
+circle, same port, same tangent convention — only the origin moves. Measured above,
+`cross` is **identical under both modes** (the circle is shared), so the separation
+parameter, the tie-break, and every arc are untouched; only the forward test changes.
+`rank_branch_targets` now builds the ray in `"chord"` mode.
+
+**The core exclusion is kept, and made honest.** `along > 0` was doing double duty:
+forward test *and* "not the saddle's own degenerate core". The second job moves to an
+explicit gate — a candidate is rejected when it lies inside the saddle's excision
+boundary **in the candidate's own direction** (`ConnectionTarget.radius_toward`, the
+fitted ellipse, already carried by every pool entry and already what Step 3 tests).
+Directional is the whole point: `E-SAD_MS7`'s *circumscribed* radius is 20.52° but its
+boundary toward MC71 is **4.41°**, because the corridor is a 20.52 × 3.32° ellipse. A
+bounding circle over-rejects by 16°; the fitted ellipse admits the legitimate neighbour
+and still rejects the core. Resolution order: caller's `core_radius_deg` (isotropic, so
+it can only shrink the reach) → the saddle's pool entry → the seed's own ring radius.
+
+**The clamp the octahedron fixture forced.** The headless `vertices` stage went
+`no_target` on every branch: on that toy mesh every CP's fitted micro-cluster radius is
+**181.5°** — a whole hemisphere and more — so the core exclusion swallowed the sphere.
+The principled bound: the port sits exactly ON the ring the seed's branches were read
+from, so a candidate at or beyond that circle is outside the saddle's own substrate *by
+construction* and can never be its core. The radius is therefore clamped to
+`seed.ring_radius_rad` and the comparison is strict (`<`, not `<=`) for the same reason.
+It is a `min`, so it can only shrink the exclusion — MS7's 4.41° against a 20.52° ring is
+untouched — and it makes a degenerate fit harmless instead of fatal.
+
+**MEASURED** (`diagnose_params.py --only vertices`, atom 1, defaults):
+
+```text
+E-SAD_MS7 ascent#0 -> MAX_1353     d=29.39  aim= -2.75  margin=60.76  unique/distance
+E-SAD_MS7 ascent#1 -> MAX_441      d=28.93  aim= +2.10  margin=61.51  unique/distance
+E-SAD_MS7 descent#0 -> MIN_489     d=16.48  aim= -0.68  margin=42.10  unique/distance   <-- MC71
+E-SAD_MS7 descent#1 -> E-MIN_MC38  d=32.70  aim= +4.44  margin=14.61  unique/distance   <-- MC38
+```
+
+Both descent branches now land on the operator's answer, and each wins on **distance**
+with a 42° and 15° runner-up gap — no tie-break was needed. MC35 is *not* excluded by the
+cone (+37.42° is inside 45°): it is pooled on `descent#0` and simply loses on distance,
+which is the honest outcome — the rule beats it on the principal determinant rather than
+filtering it out. It remains the target of `SAD_9585`, `E-SAD_MS12` and `E-SAD_MS10`,
+whose branches genuinely point at it.
+
+Aggregate, Pd_06 (130 branches / 32 saddles):
+
+```text
+            before                          after
+unique      120   ->  123                   mean distance 30.49 -> 27.62 deg
+tie_broken    7   ->    6                   mean aim offset   8.25 ->  5.54 deg
+ambiguous     3   ->    1                   max  aim offset  44.06 -> 40.85 deg
+no_target     0   ->    0
+```
+
+Every metric moved the right way, and the two `E-SAD_MC1` / `E-SAD_MC2` ambiguities the
+previous entry flagged as "the 2° margin firing on a noisy field" are **gone** — they
+were the same port-anchoring artefact, not the margin. One ambiguity remains
+(`E-SAD_MS33/0`, 36.45° at −34.18° aim, runner-up `MIN_491`). Pd_20K is unchanged: 48/48
+unique, 0 ties, mean aim 3.89°, smallest runner-up gap 53.2°.
+
+**The cone constant is now load-bearing, and documented as such.** `descent#0` admits
+MC71 at −0.68° and pools MC35 at +37.42° (45° cone), where distance beats it by 42°; the
+widest candidate the gate keeps on that branch is `MIN_9588` at −42.06°. So tightening
+`DIRECTION_CONE_DEG` below ~37.5° would drop MC35 from the pool (defensible, same target),
+and widening it past 42° starts admitting extrema the branch does not point at. The
+constant carries that measurement in its comment so the next reader re-measures instead
+of nudging.
+
+**Validation.** `ruff format` / `ruff check` clean on `gba_topology2/`, `tests/`;
+`mypy gba_topology2 tests` Success / 75 files; `pytest -q` **1245 passed, 8 skipped**
+(29 → 31 in `test_basin_vertex.py`). Two new tests pin the fix:
+`test_corridor_neighbour_inside_the_ring_radius_is_still_the_target` reproduces MS7's
+geometry (20.52 × 3.32° ellipse, neighbour at 16.48° dead on the branch, competitor at
+58.57°/45.4°) and asserts the near one wins;
+`test_corridor_core_exclusion_uses_the_fitted_ellipse_not_the_ring` re-runs it with the
+isotropic radius forced in and asserts MC35 wins — the evidence that the *directional*
+radius is load-bearing, not decoration. The two gate tests were retargeted, not deleted:
+`test_extremum_behind_the_centre_is_not_a_candidate` now uses a candidate at azimuth 180°
+(genuinely behind, outside the ring), and `test_extremum_inside_the_excision_ring_is_not_a_candidate`
+now documents that the DIRECTIONAL core exclusion, not the forward test, is what rejects
+it. Headless viewer smoke on `Pd_20K.plt` unchanged: 48 rows, 6 arcs for `E-SAD_CAT_1`
+(3 maxima + 3 minima), actors and export intact.
+
+**Open next.**
+1. `E-SAD_MS33/0` is the one remaining ambiguity and the only branch on either field
+   where separation has to decide. Check it against the screen before trusting the 2°
+   margin — this is item 2 of the previous entry, now with a single concrete target.
+2. The core exclusion trusts the pool's fitted ellipse. A CP whose fit exceeds its own
+   ring is clamped, which is safe, but a fit that is *systematically* oversized on real
+   fields would silently shrink every core. Worth one measurement pass over
+   `radius_toward` vs `ring_radius_rad` across the visible saddles.

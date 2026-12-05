@@ -31,8 +31,9 @@ first is the principal determinant:
 
 The rule, in order
 ------------------
-1. Pool the ``POOL_SIZE`` nearest same-polarity extrema that lie ahead of the
-   port and inside the branch's forward cone (``DIRECTION_CONE_DEG``). The
+1. Pool the ``POOL_SIZE`` nearest same-polarity extrema that lie OUTSIDE the
+   saddle's own excision boundary and inside the branch's forward cone
+   (``DIRECTION_CONE_DEG``), the cone being measured at the SADDLE CENTRE. The
    direction gate is what makes this "the nearest minimum IN THAT DIRECTION"
    rather than "the nearest minimum".
 2. **Distance decides.** If the nearest candidate beats the runner-up by at
@@ -49,13 +50,43 @@ The rule, in order
    to break a tie on is a target the field did not resolve. The viewer draws
    those dim and the card counts them.
 
+Why the cone is measured at the centre, not at the port
+-------------------------------------------------------
+Step 3 must launch from the port: it walks a ray OUTWARD and may not re-enter
+the saddle's own degenerate core, so its origin has to sit on the boundary.
+This step measures proximity and aim FROM THE SADDLE, so the bearing the seed
+"specifies" is the bearing of the launch arc read at the centre. Anchoring the
+cone at the port puts its origin as far out as the excision ring -- 20.5 deg
+for the 17-member Saddle Corridor that reduces to ``E-SAD_MS7`` in
+``Pd_06_10K_atom1_params.json`` -- and then ``along > 0`` rejects every
+neighbour nearer than that, which is exactly how MC71 (pool id ``MIN_489``,
+16.48 deg away and dead on the arc at -0.68 deg cross-track) lost to MC35
+(58.57 deg away, 37.42 deg off the arc). The two gates are the same great
+circle re-anchored: cross-track is IDENTICAL under both origins, so only the
+forward test changes.
+
+The core exclusion that ``along > 0`` was also providing is kept, and made
+honest: a candidate is excluded when it lies inside the saddle's excision
+boundary IN THE DIRECTION OF THAT CANDIDATE. The directional radius is the
+point -- ``E-SAD_MS7`` has a circumscribed ring radius of 20.52 deg but a
+boundary only 4.41 deg wide toward MC71, because the corridor is a 20.52 x 3.32
+deg ellipse. A bounding circle over-rejects by 16 deg; the fitted ellipse
+admits the legitimate neighbour and still rejects the degenerate core. That
+radius is clamped to the seed's ring radius, because the port lies exactly on
+that ring: a candidate at or beyond it is outside the saddle's own substrate by
+construction, and the clamp is a ``min``, so it can only shrink the exclusion.
+
 Why the ray is the branch's, not a fresh one
 --------------------------------------------
-The great arc is built with :func:`gba_topology2.src.max_connection.connection_ray`
-in ``"port_tangent"`` mode: the same port on the excision boundary and the same
-outward bearing Step 3 uses. Two steps measuring the same seed must measure it
-in the same direction, or a branch can be "pointing at" one minimum for the
-boundary and a different one for the vertex.
+The great arc is :func:`gba_topology2.src.max_connection.connection_ray` in
+``"chord"`` mode: the geodesic that leaves the saddle centre through the branch's
+port on the excision boundary, i.e. the SAME great circle Step 3 walks in
+``"port_tangent"`` mode, re-anchored at the centre. Two steps measuring the same
+seed must measure it in the same direction, or a branch can be "pointing at" one
+minimum for the boundary and a different one for the vertex -- and because the
+circle is shared, ``cross_track_deg`` is identical under both modes.
+``"chord"`` is the same function, the same port and the same tangent convention,
+so the direction is not a new invention; only the origin is.
 
 Why there is no occlusion test
 ------------------------------
@@ -76,7 +107,7 @@ caller's frame on the sphere -- ready for
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -87,6 +118,7 @@ from gba_topology2.src.max_connection import (
     ConnectionRay,
     ConnectionTarget,
     connection_ray,
+    directional_support_radius,
     target_frame_angles,
 )
 from gba_topology2.src.saddle_launch import LaunchBranch, SaddleLaunchSeed
@@ -136,10 +168,19 @@ TIE_MARGIN_DEG = 2.0
 SEPARATION_EPS_DEG = 0.05
 
 # "In the general direction specified by the launch seed." Generous on purpose:
-# the seed's bearing is measured on the excision ring, and a legitimate branch
-# whose target sits well off the great circle is exactly the case the operator
-# wants resolved. The gate exists to stop a branch claiming the nearest
-# extremum BEHIND it, not to reject wide angles.
+# the cone is measured at the saddle centre, and a legitimate branch whose
+# target sits well off the great circle is exactly the case the operator wants
+# resolved. The gate exists to stop a branch claiming the nearest extremum
+# BEHIND it, not to reject wide angles.
+#
+# 45 deg is not a number chosen for comfort. On Pd_06 the MS7 corridor's
+# descent#0 admits MC71 at -0.68 deg cross-track (16.48 deg, the target) and
+# MC35 at +37.42 (58.57 deg, pooled and beaten on distance by 42 deg); the
+# widest candidate the gate keeps anywhere on that branch is MIN_9588 at
+# -42.06. Tightening this constant below ~37.5 deg drops MC35 from the pool
+# entirely -- defensible, and it does not change the target -- while widening
+# it past 42 deg starts admitting extrema the branch does not point at.
+# Re-measure both Pd systems before changing it.
 DIRECTION_CONE_DEG = 45.0
 
 # The four verdicts a branch can receive, in decreasing order of confidence.
@@ -170,9 +211,9 @@ class VertexCandidate:
             distance parameter and the pooling key.
         cross_track_deg: Signed latitude of the candidate out of the branch's
             great arc; its absolute value is the separation parameter.
-        along_deg: Arc-length along the great arc from the launch port to the
+        along_deg: Arc-length along the great arc from the SADDLE CENTRE to the
             candidate's closest point. Always positive -- a candidate behind
-            the port is rejected.
+            the centre is rejected.
         value: Representative scalar field value.
         position_unit: Candidate's unit radial in the CENTRED frame. A row
             rehydrated from a saved snapshot carries the zero vector, because
@@ -248,17 +289,50 @@ class VertexTarget:
 class _PreparedTarget:
     """A pool entry mapped into the centred unit frame.
 
+    Carries the entry's fitted excision boundary for the same reason
+    ``max_connection._prepare_targets`` does: the source saddle's boundary is
+    what a candidate must lie outside, and that boundary is an ellipse whose
+    width depends on the direction it is read in.
+
     Attributes:
         cp_id: Identifier.
         polarity: ``"maximum"`` / ``"minimum"`` / ``"saddle"``.
         value: Representative field value.
         position_unit: Unit radial in the centred frame.
+        angular_radius_rad: Isotropic boundary radius, the fallback when the
+            fitted ellipse has no axis.
+        semi_major_rad: Semi-major angular radius of the fitted ellipse.
+        semi_minor_rad: Semi-minor angular radius of the fitted ellipse.
+        principal_axis_unit: Major-axis direction, centred frame; a zero vector
+            means "no axis" and the radius is taken isotropically.
     """
 
     cp_id: str
     polarity: str
     value: float
     position_unit: npt.NDArray[np.float64]
+    angular_radius_rad: float = 0.0
+    semi_major_rad: float = 0.0
+    semi_minor_rad: float = 0.0
+    principal_axis_unit: npt.NDArray[np.float64] = field(
+        default_factory=lambda: np.zeros(3, dtype=np.float64)
+    )
+
+    def radius_toward(self, target_unit: npt.NDArray[np.float64]) -> float:
+        """Excision-boundary radius in the direction of ``target_unit``.
+
+        Mirrors :meth:`gba_topology2.src.max_connection.ConnectionTarget.radius_toward`:
+        isotropic when no axis was fitted, the ellipse's polar radius otherwise.
+        """
+        if float(np.linalg.norm(self.principal_axis_unit)) <= 1e-12:
+            return float(self.angular_radius_rad)
+        return directional_support_radius(
+            self.position_unit,
+            self.semi_major_rad,
+            self.semi_minor_rad,
+            self.principal_axis_unit,
+            target_unit,
+        )
 
 
 def prepare_vertex_pool(
@@ -286,16 +360,101 @@ def prepare_vertex_pool(
         u = unit(local)
         if u is None:
             continue
+        # A principal axis is a DIRECTION, so it is translation invariant and
+        # needs no to_local; it is normalised because radius_toward only tests
+        # it for zero length and then projects it.
+        axis_unit = unit(np.asarray(t.principal_axis_unit, dtype=np.float64))
         prepared.append(
             _PreparedTarget(
                 cp_id=str(t.cp_id),
                 polarity=t.polarity,
                 value=float(t.value),
                 position_unit=u,
+                angular_radius_rad=float(t.angular_radius_rad),
+                semi_major_rad=float(t.semi_major_rad),
+                semi_minor_rad=float(t.semi_minor_rad),
+                principal_axis_unit=(
+                    np.zeros(3, dtype=np.float64) if axis_unit is None else axis_unit
+                ),
             )
         )
     prepared.sort(key=lambda t: t.cp_id)
     return prepared
+
+
+def _saddle_boundary(
+    saddle_id: str,
+    seed: SaddleLaunchSeed,
+    prepared: Sequence[_PreparedTarget],
+    core_radius_deg: float | None = None,
+) -> _PreparedTarget:
+    """The source saddle's own excision boundary, for the core exclusion.
+
+    Resolution order, most to least trusted:
+
+    1. ``core_radius_deg``, when the caller supplies one. It is isotropic, which
+       is the conservative choice -- it can only shrink the reach, never widen
+       it, so a caller can never admit a candidate the pool's fitted ellipse
+       would have excluded.
+    2. The saddle's pool entry, which carries the fitted ellipse Step 3 tests
+       (``build_connection_pool`` fills it from ``disc_by_vertex`` /
+       ``disc_by_id``).
+    3. The isotropic ring radius the seed itself records -- the substrate its
+       branches were read from. This is what a raw seed hidden by the reduction
+       has, since it never entered the pool.
+
+    Whatever the source, the radius is clamped to ``seed.ring_radius_rad``: the
+    port sits exactly ON that ring, so a candidate at or beyond it is outside
+    the saddle's own substrate by construction and can never be its degenerate
+    core. The clamp is a ``min``, so it only ever SHRINKS the exclusion -- the
+    MS7 fix (directional 4.41 deg against a 20.52 deg ring) is untouched -- and
+    it is what keeps a degenerate fit (a toy mesh whose micro-cluster radius
+    exceeds a hemisphere) from swallowing the whole sphere.
+
+    Args:
+        saddle_id: The seed's id, used to find its pool entry.
+        seed: The seed, for the fallback ring radius and the clamp.
+        prepared: The pool, centred unit positions, sorted by id.
+        core_radius_deg: Caller-supplied isotropic boundary radius, degrees.
+
+    Returns:
+        A pool entry standing in for the saddle; only its radii and axis are
+        read, and its position is the saddle's own.
+    """
+    centre = np.asarray(seed.saddle_position, dtype=np.float64)
+    ring = max(0.0, float(seed.ring_radius_rad))
+
+    def _clamp(r: float) -> float:
+        return min(r, ring) if ring > 0.0 else r
+
+    if core_radius_deg is not None:
+        rad = _clamp(math.radians(max(0.0, float(core_radius_deg))))
+        return _PreparedTarget(
+            cp_id=saddle_id,
+            polarity="saddle",
+            value=float(seed.saddle_value),
+            position_unit=centre,
+            angular_radius_rad=rad,
+            semi_major_rad=rad,
+            semi_minor_rad=rad,
+        )
+    for t in prepared:
+        if t.cp_id == saddle_id:
+            return replace(
+                t,
+                angular_radius_rad=_clamp(t.angular_radius_rad),
+                semi_major_rad=_clamp(t.semi_major_rad),
+                semi_minor_rad=_clamp(t.semi_minor_rad),
+            )
+    return _PreparedTarget(
+        cp_id=saddle_id,
+        polarity="saddle",
+        value=float(seed.saddle_value),
+        position_unit=centre,
+        angular_radius_rad=ring,
+        semi_major_rad=ring,
+        semi_minor_rad=ring,
+    )
 
 
 def _score_candidates(
@@ -305,21 +464,31 @@ def _score_candidates(
     centre_unit: npt.NDArray[np.float64],
     prepared: Sequence[_PreparedTarget],
     cone_rad: float,
+    core: _PreparedTarget,
 ) -> list[VertexCandidate]:
     """Score every same-polarity extremum against one branch's great arc.
 
+    Three gates, in the order the request states them. The candidate must be
+    AHEAD of the saddle (``along > 0``, measured at the centre), INSIDE the
+    branch's forward cone, and OUTSIDE the saddle's own excision boundary read
+    in the candidate's direction. The last one replaces the forward test's
+    side-effect of hiding the degenerate core, which is why the forward test
+    can afford to be anchored at the centre.
+
     Args:
         seed: The source saddle, whose own id is excluded from the candidates.
-        ray: The branch's great-circle ray.
+        ray: The branch's great-circle ray, origin at the saddle centre.
         polarity: Polarity a candidate must have to be eligible.
         centre_unit: Unit radial of the saddle, for the distance parameter.
         prepared: The pool, centred unit positions, sorted by id.
         cone_rad: Forward-cone half-angle, radians.
+        core: The saddle's own boundary, from :func:`_saddle_boundary`.
 
     Returns:
-        Every candidate ahead of the port and inside the cone, ordered by
-        (distance, |cross|, id). Deterministic: the order depends only on the
-        candidate SET, never on the caller's list order.
+        Every candidate ahead of the centre, inside the cone and outside the
+        saddle's boundary, ordered by (distance, |cross|, id). Deterministic:
+        the order depends only on the candidate SET, never on the caller's list
+        order.
     """
     scored: list[VertexCandidate] = []
     for t in prepared:
@@ -327,6 +496,16 @@ def _score_candidates(
             continue
         along, cross = target_frame_angles(t.position_unit, ray)
         if along <= 0.0 or abs(cross) > cone_rad:
+            continue
+        # Inside the saddle's own boundary: the field there is the degenerate
+        # core the boundary exists to exclude, not a neighbouring vertex.
+        # Directional, because a corridor's boundary is an ellipse -- the
+        # circumscribed radius would reject legitimate neighbours. Strict,
+        # because the port lies exactly ON the boundary: a candidate at that
+        # distance is on the saddle's own circle, not inside it.
+        if angular_distance(centre_unit, t.position_unit) < core.radius_toward(
+            t.position_unit
+        ):
             continue
         scored.append(
             VertexCandidate(
@@ -404,6 +583,7 @@ def rank_branch_targets(
     cone_deg: float = DIRECTION_CONE_DEG,
     sphere_radius: float = 1.0,
     center: tuple[float, float, float] | None = None,
+    core_radius_deg: float | None = None,
 ) -> VertexTarget:
     """Designate the basin vertex one launch branch points at.
 
@@ -416,9 +596,15 @@ def rank_branch_targets(
         prepared: The centred pool from :func:`prepare_vertex_pool`.
         pool_size: How many nearest same-polarity extrema to pool.
         tie_margin_deg: Distance gap that makes the nearest candidate a decision.
-        cone_deg: Forward-cone half-angle of "the general direction".
+        cone_deg: Forward-cone half-angle of "the general direction", measured
+            at the saddle centre.
         sphere_radius: Atom sphere radius, for the emitted arc.
         center: World-frame nucleus; the arc is emitted in the caller's frame.
+        core_radius_deg: Caller's radius for the saddle's own excision boundary,
+            degrees. It overrides the pool's, which is what lets a caller whose
+            pool carries no saddle entry (the viewer's minimal test pool, a
+            reduced system's raw seed) still exclude its degenerate core. None
+            uses the pool entry, then the seed's own ring radius.
 
     Returns:
         A :class:`VertexTarget`. ``status`` is ``"no_target"`` with a null
@@ -427,7 +613,7 @@ def rank_branch_targets(
     """
     polarity = _TARGET_POLARITY.get(branch.kind, "")
     centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
-    ray = connection_ray(seed, branch, "port_tangent", 1.0)
+    ray = connection_ray(seed, branch, "chord", 1.0)
     verified = bool(seed.index_agrees)
 
     def _no_target(pool: tuple[VertexCandidate, ...] = ()) -> VertexTarget:
@@ -447,7 +633,13 @@ def rank_branch_targets(
         return _no_target()
 
     scored = _score_candidates(
-        seed, ray, polarity, centre_unit, prepared, math.radians(cone_deg)
+        seed,
+        ray,
+        polarity,
+        centre_unit,
+        prepared,
+        math.radians(cone_deg),
+        _saddle_boundary(seed.saddle_id, seed, prepared, core_radius_deg),
     )
     pool = tuple(scored[: max(0, int(pool_size))])
     if not pool:
