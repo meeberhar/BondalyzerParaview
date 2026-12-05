@@ -83,6 +83,13 @@ except ImportError:
             build_pyramidal_wedge_polydata,
         )
 
+# Companion-.plt lookup: the generated file's own directory, then
+# $BONDALYZER_PLT_DIR. Never the working directory, never a guessed name.
+try:
+    from _data_paths import companion_plt_for
+except ImportError:  # pragma: no cover - exercised via package import
+    from BondalyzerParaView._data_paths import companion_plt_for
+
 # Trame Imports
 try:
     from trame.app import get_server
@@ -1349,16 +1356,7 @@ def parse_dataset_metadata(mb, volume_grid=None) -> Tuple[Dict[str, Any], List[D
 
 def resolve_plt_for(vtm_path: str) -> Optional[str]:
     """Find the companion .plt used to (re)generate a .vtm file."""
-    cand = vtm_path.replace("_1d_zones.vtm", ".plt").replace(".vtm", ".plt")
-    if os.path.exists(cand):
-        return cand
-    base = os.path.splitext(os.path.basename(vtm_path))[0].replace("_1d_zones", "")
-    if os.path.exists(f"{base}.plt"):
-        return f"{base}.plt"
-    for fb in ("ethene4.plt", "ethene2.plt", "ethene.plt"):
-        if os.path.exists(fb):
-            return fb
-    return None
+    return companion_plt_for(vtm_path)
 
 
 def prepare_dataset_file(file_path: str) -> str:
@@ -1415,23 +1413,16 @@ def load_volume_grid(vtm_path: str):
     vts_candidate = os.path.splitext(vti_candidate)[0] + ".vts"
 
     # Resolve the companion .plt used for on-demand generation
-    plt_for_vol = vtm_path.replace("_1d_zones.vtm", ".plt").replace(".vtm", ".plt")
-    if not os.path.exists(plt_for_vol):
-        candidate_plt = f"{base_no_ext}.plt"
-        if os.path.exists(candidate_plt):
-            plt_for_vol = candidate_plt
-        elif os.path.exists("ethene4.plt"):
-            plt_for_vol = "ethene4.plt"
-        elif os.path.exists("ethene2.plt"):
-            plt_for_vol = "ethene2.plt"
-        elif os.path.exists("ethene.plt"):
-            plt_for_vol = "ethene.plt"
+    plt_for_vol = resolve_plt_for(vtm_path)
 
     # Generate grid on demand when missing, forced, or stale relative to the .plt
     has_any_grid = os.path.exists(vti_candidate) or os.path.exists(vtr_candidate) or os.path.exists(vts_candidate)
-    
+    # resolve_plt_for returns None when no companion .plt exists; the grid then
+    # stays absent and the UI reports it, rather than converting a guessed file.
+    have_plt_for_vol = plt_for_vol is not None and os.path.exists(plt_for_vol)
+
     if not has_any_grid:
-        if os.path.exists(plt_for_vol):
+        if have_plt_for_vol:
             try:
                 print(f"[Bondalyzer] Generating volume grid from '{plt_for_vol}'...")
                 convert_zone0_to_vtk(plt_for_vol, grid_type="auto")
@@ -1440,7 +1431,7 @@ def load_volume_grid(vtm_path: str):
     else:
         for cand in (vts_candidate, vti_candidate, vtr_candidate):
             if os.path.exists(cand) and is_output_stale(cand, plt_for_vol):
-                if os.path.exists(plt_for_vol):
+                if have_plt_for_vol:
                     try:
                         print(f"[Bondalyzer] Volume grid '{cand}' is older than '{plt_for_vol}'. Regenerating...")
                         convert_zone0_to_vtk(plt_for_vol, grid_type="auto")
@@ -2063,19 +2054,9 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
     # GBA Basin Sphere Patches & Atom Sphere Boundary Setup
     gba_patch_actors = []
     gba_surface_blocks = []
-    plt_candidate = vtm_path.replace("_1d_zones.vtm", ".plt").replace(".vtm", ".plt")
-    if not os.path.exists(plt_candidate):
-        base_no_ext = os.path.splitext(os.path.basename(vtm_path))[0].replace("_1d_zones", "")
-        if os.path.exists(f"{base_no_ext}.plt"):
-            plt_candidate = f"{base_no_ext}.plt"
-        elif os.path.exists("ethene4.plt"):
-            plt_candidate = "ethene4.plt"
-        elif os.path.exists("ethene2.plt"):
-            plt_candidate = "ethene2.plt"
-        elif os.path.exists("ethene.plt"):
-            plt_candidate = "ethene.plt"
+    plt_candidate = resolve_plt_for(vtm_path)
 
-    if os.path.exists(plt_candidate):
+    if plt_candidate and os.path.exists(plt_candidate):
         try:
             gba_mb, gba_meta = extract_gba_zones_from_plt(
                 plt_candidate,
@@ -4517,19 +4498,6 @@ def main():
         clean_argv.append(args.vtm_file)
     sys.argv = clean_argv + unknown
     vtm_file = args.vtm_file
-
-    def resolve_plt_for(vtm_path: str) -> Optional[str]:
-        """Find the companion .plt used to (re)generate a .vtm file."""
-        cand = vtm_path.replace("_1d_zones.vtm", ".plt").replace(".vtm", ".plt")
-        if os.path.exists(cand):
-            return cand
-        base = os.path.splitext(os.path.basename(vtm_path))[0].replace("_1d_zones", "")
-        if os.path.exists(f"{base}.plt"):
-            return f"{base}.plt"
-        for fb in ("ethene4.plt", "ethene2.plt", "ethene.plt"):
-            if os.path.exists(fb):
-                return fb
-        return None
 
     # If the user supplied a .plt directly (e.g. `trame_viewer.py ethene2.plt`), convert target .vtm name
     if vtm_file:

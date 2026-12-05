@@ -41,6 +41,7 @@ from pathlib import Path
 __all__ = [
     "PLT_DIR_ENV",
     "RUN_DIR_ENV",
+    "companion_plt_for",
     "default_output_path",
     "fixture_dir",
     "fixture_path",
@@ -153,6 +154,43 @@ def require_fixture(*parts: str) -> Path:
             f"Regenerate the fixtures with: uv run python tools/make_plt_fixture.py"
         )
     return path
+
+
+def companion_plt_for(derived_path: str | os.PathLike[str]) -> str | None:
+    """Find the ``.plt`` a generated file was made from, or ``None``.
+
+    Used to regenerate a cached conversion that is missing or stale. The search
+    is deliberately short:
+
+    1. the sibling of the generated file, i.e. ``Pd_1d_zones.vtm`` ->
+       ``Pd.plt`` in the same directory, which is where :func:`default_output_path`
+       puts both;
+    2. :func:`plt_dir` by stem, for a ``.vtm`` that was moved into the checkout.
+
+    Args:
+        derived_path: Path of a generated file, e.g. a ``*_1d_zones.vtm``.
+
+    Returns:
+        The path of the companion dataset as a string, or ``None`` when no
+        candidate exists. Never searches the working directory and never
+        guesses a dataset name: a tool that fell back to a hardcoded
+        ``ethene4.plt`` in the current directory would silently convert the
+        wrong file and write the result next to *that* one.
+    """
+    abs_path = os.path.abspath(os.fspath(derived_path))
+    stem = os.path.splitext(os.path.basename(abs_path))[0]
+    for suffix in ("_1d_zones", "_gba_patches", "_zone0"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    if not stem:
+        return None
+
+    directory = os.path.dirname(abs_path)
+    for candidate in (Path(directory) / f"{stem}.plt", plt_dir() / f"{stem}.plt"):
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def default_output_path(plt_path: str | os.PathLike[str], suffix: str, ext: str) -> str:

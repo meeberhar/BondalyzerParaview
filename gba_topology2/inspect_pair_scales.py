@@ -265,7 +265,13 @@ def main() -> None:
         print(render_intermediate_registry(records))
 
         if args.svg:
-            out = f"{stem}_atom{args.atom}_{_slug(field)}_scales.svg"
+            # Beside the .plt, not in the working directory. The stem is
+            # slugified, so default_output_path (which uses the raw stem) does
+            # not apply; the directory rule is what matters here.
+            out = os.path.join(
+                os.path.dirname(os.path.abspath(args.plt_file)),
+                f"{stem}_atom{args.atom}_{_slug(field)}_scales.svg",
+            )
             write_svg_histogram(
                 gaps,
                 centroids,

@@ -21,7 +21,12 @@ from pathlib import Path
 
 import pytest
 
-from BondalyzerParaView import plt_1d_to_vtm, plt_gba_to_vtm, plt_zone0_to_vtk
+from BondalyzerParaView import (
+    plt_1d_to_vtm,
+    plt_gba_to_vtm,
+    plt_zone0_to_vtk,
+    trame_viewer,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_PLT = REPO_ROOT / "tests" / "fixtures" / "plt" / "ethene4_atom1_sphere.plt"
@@ -255,3 +260,70 @@ def test_cli_default_writes_beside_the_plt(data_dir: Path, launch_dir: Path) -> 
     assert result.returncode == 0, result.stderr
     assert (data_dir / "Pd_1d_zones.vtm").is_file()
     assert list(launch_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Secondary writers: SVG charts and the viewer's companion-.plt lookup
+# ---------------------------------------------------------------------------
+
+
+def test_pair_scale_svgs_land_beside_the_plt(data_dir: Path, launch_dir: Path) -> None:
+    """``inspect_pair_scales.py --svg`` follows the dataset too.
+
+    Run as a subprocess: the script is a CLI, and launching it by path is how
+    it is documented to be used.
+    """
+    plt = _copy_fixture(data_dir)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "gba_topology2/inspect_pair_scales.py",
+            str(plt),
+            "-a",
+            "1",
+            "--fields",
+            "V",
+            "--svg",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    svgs = sorted(p.name for p in data_dir.glob("*.svg"))
+    assert svgs, result.stdout[-2000:]
+    assert list(launch_dir.iterdir()) == []
+
+
+def test_viewer_lookup_finds_the_sibling_plt(data_dir: Path, launch_dir: Path) -> None:
+    """The viewer regenerates a .vtm from the .plt sitting next to it."""
+    plt = _copy_fixture(data_dir)
+    vtm = data_dir / "Pd_1d_zones.vtm"
+    vtm.write_bytes(b"<VTKFile/>")
+
+    assert trame_viewer.resolve_plt_for(str(vtm)) == str(plt)
+
+
+def test_viewer_lookup_refuses_to_guess_a_dataset(
+    data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No companion means None -- not a dataset borrowed from the CWD.
+
+    The lookup used to end with hardcoded fallbacks to ethene4.plt /
+    ethene2.plt / ethene.plt in the working directory. Refreshing
+    ``Pd_1d_zones.vtm`` could then convert a *different* dataset and write the
+    result beside that one, which is how a viewer session silently ends up
+    showing the wrong molecule.
+
+    The stem names a dataset that exists in no directory, so the only way the
+    old behaviour could pass is by picking up the CWD fallback.
+    """
+    (tmp_path / "ethene4.plt").write_bytes(b"#!TDV112")
+    monkeypatch.chdir(tmp_path)
+    vtm = data_dir / "ghost_dataset_1d_zones.vtm"
+    vtm.write_bytes(b"<VTKFile/>")
+
+    assert trame_viewer.resolve_plt_for(str(vtm)) is None

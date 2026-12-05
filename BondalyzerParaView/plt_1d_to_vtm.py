@@ -18,9 +18,9 @@ import numpy as np
 # gba_topology2.src.data_paths; the two import forms cover script execution
 # (this directory is sys.path[0]) and package execution (BondalyzerParaView.*).
 try:
-    from _output_paths import default_output_path
+    from _data_paths import default_output_path
 except ImportError:  # pragma: no cover - exercised via package import
-    from BondalyzerParaView._output_paths import default_output_path
+    from BondalyzerParaView._data_paths import default_output_path
 
 try:
     import vtk

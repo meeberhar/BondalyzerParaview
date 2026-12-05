@@ -421,6 +421,30 @@ def test_default_params_path_naming(tmp_path: pathlib.Path) -> None:
     assert out == str(tmp_path / "sub" / "Pd_20K_atom7_params.json")
 
 
+def test_default_params_path_ignores_the_working_directory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A snapshot follows its dataset, it does not land where the viewer ran.
+
+    The .plt lives outside the checkout, so a snapshot written to the working
+    directory would scatter one JSON per launch directory -- the clutter the
+    Data directory was created to remove. The viewer prints the absolute path
+    it used, which is how an operator finds it again.
+    """
+    data_dir = tmp_path / "Data" / "PLT"
+    data_dir.mkdir(parents=True)
+    plt = data_dir / "Pd_20K.plt"
+    plt.write_text("")
+    launch_dir = tmp_path / "launch"
+    launch_dir.mkdir()
+    monkeypatch.chdir(launch_dir)
+
+    out = default_params_path(str(plt), 1)
+
+    assert out == str(data_dir / "Pd_20K_atom1_params.json")
+    assert list(launch_dir.iterdir()) == []
+
+
 def test_control_key_tables_partition_defaults() -> None:
     """bool/float/string tables cover DEFAULT_UI_STATE exactly once each."""
     bools, floats, strings = (

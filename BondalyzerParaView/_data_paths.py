@@ -13,12 +13,20 @@ set of generated files per launch directory -- the clutter the ``Data``
 directory was created to remove. Writing beside the input also keeps a
 conversion next to the file it describes, which is what ``trame_viewer.py``'s
 mtime staleness checks assume.
+
+:func:`companion_plt_for` is the reverse lookup, used to regenerate a cached
+conversion. It searches the generated file's own directory and then
+``$BONDALYZER_PLT_DIR``; it never searches the working directory and never
+guesses a dataset name.
 """
 
 from __future__ import annotations
 
 try:
-    from gba_topology2.src.data_paths import default_output_path
+    from gba_topology2.src.data_paths import (
+        companion_plt_for,
+        default_output_path,
+    )
 except ImportError as exc:  # pragma: no cover - the package is installed
     raise ImportError(
         "the BondalyzerParaView converters need gba_topology2.src.data_paths "
@@ -27,4 +35,4 @@ except ImportError as exc:  # pragma: no cover - the package is installed
         "`uv run python BondalyzerParaView/plt_1d_to_vtm.py <file>.plt`."
     ) from exc
 
-__all__ = ["default_output_path"]
+__all__ = ["companion_plt_for", "default_output_path"]

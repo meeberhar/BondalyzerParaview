@@ -223,3 +223,63 @@ def test_output_path_does_not_create_the_directory(tmp_path: Path) -> None:
 
     assert Path(out) == tmp_path / "absent" / "Pd_1d_zones.vtm"
     assert not (tmp_path / "absent").exists()
+
+
+# ---------------------------------------------------------------------------
+# Companion .plt lookup
+# ---------------------------------------------------------------------------
+
+
+def test_companion_is_the_sibling_of_a_generated_file(
+    fake_plt_dir: Path,
+) -> None:
+    """The conversion and its source sit together, so the lookup is local."""
+    vtm = fake_plt_dir / "Pd_1d_zones.vtm"
+    plt = fake_plt_dir / "Pd.plt"
+    plt.write_bytes(b"#!TDV112")
+
+    assert data_paths.companion_plt_for(str(vtm)) == str(plt)
+
+
+def test_companion_strips_each_generated_suffix(fake_plt_dir: Path) -> None:
+    """Every derived naming scheme round-trips back to the dataset."""
+    plt = fake_plt_dir / "Pd.plt"
+    plt.write_bytes(b"#!TDV112")
+
+    for name in ("Pd_1d_zones.vtm", "Pd_gba_patches.vtm", "Pd_zone0.vts"):
+        assert data_paths.companion_plt_for(str(fake_plt_dir / name)) == str(plt)
+
+
+def test_companion_falls_back_to_the_configured_plt_dir(
+    fake_plt_dir: Path, tmp_path: Path
+) -> None:
+    """A .vtm moved into the checkout still finds its dataset in ../Data/PLT."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    plt = fake_plt_dir / "Pd.plt"
+    plt.write_bytes(b"#!TDV112")
+
+    found = data_paths.companion_plt_for(str(checkout / "Pd_1d_zones.vtm"))
+
+    assert found == str(plt)
+
+
+def test_companion_never_guesses_a_dataset_name(
+    fake_plt_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No companion means None.
+
+    The old lookup ended with hardcoded fallbacks to ethene4.plt / ethene2.plt
+    / ethene.plt in the working directory, so a viewer asked to refresh
+    Pd_1d_zones.vtm could silently convert a *different* dataset and write the
+    result beside that one.
+    """
+    (tmp_path / "ethene4.plt").write_bytes(b"#!TDV112")
+    monkeypatch.chdir(tmp_path)
+
+    assert data_paths.companion_plt_for(str(tmp_path / "Pd_1d_zones.vtm")) is None
+
+
+def test_companion_returns_none_for_a_bare_suffix(tmp_path: Path) -> None:
+    """A file named only by its suffix has no stem to search for."""
+    assert data_paths.companion_plt_for(str(tmp_path / "_1d_zones.vtm")) is None
