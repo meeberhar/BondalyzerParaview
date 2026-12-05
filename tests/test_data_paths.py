@@ -139,3 +139,87 @@ def test_require_plt_message_names_the_env_var_and_directory(
     message = str(excinfo.value)
     assert data_paths.PLT_DIR_ENV in message
     assert str(fake_plt_dir) in message
+
+
+# ---------------------------------------------------------------------------
+# Derived-artifact output location
+# ---------------------------------------------------------------------------
+
+
+def test_derived_output_lands_beside_the_input_not_in_the_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rule under test: a conversion follows its dataset, not the shell.
+
+    Launching from an unrelated directory is the normal case -- the datasets
+    live outside the checkout -- and it used to drop the .vtm in the launch
+    directory, scattering one set of generated files per working directory.
+    """
+    data_dir = tmp_path / "Data" / "PLT"
+    data_dir.mkdir(parents=True)
+    plt = data_dir / "Pd.plt"
+    plt.write_bytes(b"#!TDV112")
+    launch_dir = tmp_path / "somewhere" / "else"
+    launch_dir.mkdir(parents=True)
+    monkeypatch.chdir(launch_dir)
+
+    out = data_paths.default_output_path(str(plt), "_1d_zones", ".vtm")
+
+    assert Path(out) == data_dir / "Pd_1d_zones.vtm"
+    assert list(launch_dir.iterdir()) == []
+
+
+def test_output_path_replaces_the_extension_with_suffix_plus_ext(
+    tmp_path: Path,
+) -> None:
+    """The input's own extension is dropped, exactly once."""
+    plt = tmp_path / "ethene4.plt"
+
+    out = data_paths.default_output_path(str(plt), "_zone0", ".vts")
+
+    assert Path(out) == tmp_path / "ethene4_zone0.vts"
+
+
+def test_a_leading_dot_on_the_extension_is_optional(tmp_path: Path) -> None:
+    """Callers pass ``"vtm"`` as readily as ``".vtm"``; both work."""
+    plt = tmp_path / "Pd.plt"
+
+    assert data_paths.default_output_path(
+        str(plt), "_gba_patches", "vtm"
+    ) == data_paths.default_output_path(str(plt), "_gba_patches", ".vtm")
+
+
+def test_a_bare_filename_resolves_against_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Pd.plt`` opened from the data directory writes into it.
+
+    This is the compatibility case: when the input is already relative to the
+    launch directory, beside-the-input and the old behaviour coincide, so
+    existing invocations are unaffected.
+    """
+    (tmp_path / "Pd.plt").write_bytes(b"#!TDV112")
+    monkeypatch.chdir(tmp_path)
+
+    out = data_paths.default_output_path("Pd.plt", "_1d_zones", ".vtm")
+
+    assert Path(out) == tmp_path / "Pd_1d_zones.vtm"
+
+
+def test_output_path_accepts_a_path_like(tmp_path: Path) -> None:
+    """Callers holding a ``Path`` need no ``str()`` conversion."""
+    plt = tmp_path / "arwen.plt"
+
+    out = data_paths.default_output_path(plt, "_1d_zones", ".vtm")
+
+    assert Path(out) == tmp_path / "arwen_1d_zones.vtm"
+
+
+def test_output_path_does_not_create_the_directory(tmp_path: Path) -> None:
+    """Building a default is pure; the writer owns directory creation."""
+    missing = tmp_path / "absent" / "Pd.plt"
+
+    out = data_paths.default_output_path(str(missing), "_1d_zones", ".vtm")
+
+    assert Path(out) == tmp_path / "absent" / "Pd_1d_zones.vtm"
+    assert not (tmp_path / "absent").exists()

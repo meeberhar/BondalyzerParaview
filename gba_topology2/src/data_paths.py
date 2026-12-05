@@ -25,6 +25,11 @@ tied to one machine's directory layout:
 Both default to a sibling ``Data`` directory next to the repository, i.e.
 ``<repo>/../Data/PLT`` and ``<repo>/../Data/run-files``.
 
+Because the datasets live outside the checkout, everything derived from one is
+written **beside that dataset**, never into the working directory: see
+:func:`default_output_path`. A conversion run against ``../Data/PLT/Pd.plt``
+therefore leaves ``../Data/PLT/Pd_1d_zones.vtm``, and the checkout stays clean.
+
 This module is pure: no VTK, no trame, no file reads at import time.
 """
 
@@ -36,6 +41,7 @@ from pathlib import Path
 __all__ = [
     "PLT_DIR_ENV",
     "RUN_DIR_ENV",
+    "default_output_path",
     "fixture_dir",
     "fixture_path",
     "plt_dir",
@@ -147,6 +153,46 @@ def require_fixture(*parts: str) -> Path:
             f"Regenerate the fixtures with: uv run python tools/make_plt_fixture.py"
         )
     return path
+
+
+def default_output_path(plt_path: str | os.PathLike[str], suffix: str, ext: str) -> str:
+    """Build the default path for a file derived from a ``.plt``.
+
+    The file lands **next to the input dataset**, not in the current working
+    directory. That is the project-wide policy for every artifact generated from
+    a ``.plt``: VTK conversions (``*_1d_zones.vtm``, ``*_zone0.vts``,
+    ``*_gba_patches.vtm``), parameter snapshots, and diagnostic dumps.
+
+    The rule exists because the datasets live outside the checkout. A tool that
+    wrote its output to the working directory would scatter one set of generated
+    files per dataset across whatever directory it happened to be launched from,
+    which is exactly the clutter the ``Data`` directory was created to remove.
+    Writing beside the input also keeps a conversion next to the file it
+    describes, so the cache-invalidation checks that compare a ``.vtm`` against
+    its ``.plt`` mtime keep working, and ``../Data/PLT`` becomes the single
+    place to look for everything about a dataset.
+
+    An explicit ``-o/--output`` argument always wins; this function only builds
+    the default.
+
+    Args:
+        plt_path: Path of the input ``.plt`` (or any input file whose stem names
+            the output). Made absolute without resolving symlinks, so the
+            output sits in the same directory the user named.
+        suffix: Text appended to the input stem, e.g. ``"_1d_zones"``.
+        ext: Extension of the output, with or without a leading dot, e.g.
+            ``".vtm"``.
+
+    Returns:
+        ``<plt_dir>/<stem><suffix><ext>`` as a string, ready to hand to a VTK
+        writer or :func:`open`. The directory is not created and the result is
+        not checked for collisions.
+    """
+    abs_plt = os.path.abspath(os.fspath(plt_path))
+    directory = os.path.dirname(abs_plt)
+    stem = os.path.splitext(os.path.basename(abs_plt))[0]
+    extension = ext if ext.startswith(".") else f".{ext}"
+    return os.path.join(directory, f"{stem}{suffix}{extension}")
 
 
 def require_plt(name: str) -> Path:
