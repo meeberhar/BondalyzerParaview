@@ -50,6 +50,9 @@ MIN_KEY = "show_basin_for_selected_minimum"
 MIN_ALL_KEY = "show_all_minimum_basins"
 MAX_KEY = "show_basin_for_selected_maximum"
 MAX_ALL_KEY = "show_all_maximum_basins"
+# basin Step 4: the vertex arcs are the fifth pure overlay -- the table is
+# computed on every rebuild, the switch only shows or hides what is already drawn.
+VERTEX_KEY = "show_basin_vertices"
 
 
 def _ring(
@@ -474,10 +477,16 @@ class TestClassifyBasinConnection:
 
 
 class TestToggleRouting:
-    def test_all_four_basin_switches_skip_the_pipeline_rebuild(self) -> None:
+    def test_all_basin_switches_skip_the_pipeline_rebuild(self) -> None:
         """A basin switch is a pure overlay: a rebuild clears the caches and
         re-emits the selection arcs over the ring (v10's incident)."""
-        assert set(BASIN_ONLY_TOGGLES) == {MIN_KEY, MIN_ALL_KEY, MAX_KEY, MAX_ALL_KEY}
+        assert set(BASIN_ONLY_TOGGLES) == {
+            MIN_KEY,
+            MIN_ALL_KEY,
+            MAX_KEY,
+            MAX_ALL_KEY,
+            VERTEX_KEY,
+        }
         for key in BASIN_ONLY_TOGGLES:
             assert is_basin_only_change({key}), key
 
@@ -603,6 +612,52 @@ class TestToggleRouting:
         assert DEFAULT_UI_STATE[MAX_ALL_KEY] is False
         assert DEFAULT_UI_STATE[MIN_KEY] is False
         assert DEFAULT_UI_STATE[MIN_ALL_KEY] is False
+
+    # -- basin Step 4: the vertex switch joins the overlay family -------------
+
+    def test_the_vertex_toggle_is_declared_on_state(self) -> None:
+        src = SOURCE.read_text(encoding="utf-8")
+        assert f"state.{VERTEX_KEY} = False" in src
+
+    def test_the_vertex_card_is_declared(self) -> None:
+        src = SOURCE.read_text(encoding="utf-8")
+        assert f'v_model=("{VERTEX_KEY}",)' in src
+
+    def test_the_vertex_switch_is_registered_as_a_control(self) -> None:
+        from gba_topology2.src.params_schema import (
+            DEFAULT_UI_STATE,
+            PARAM_BOOL_KEYS,
+            PARAM_CONTROL_KEYS,
+        )
+
+        assert VERTEX_KEY in DEFAULT_UI_STATE
+        assert VERTEX_KEY in PARAM_CONTROL_KEYS
+        assert VERTEX_KEY in PARAM_BOOL_KEYS
+
+    def test_the_vertex_switch_defaults_off(self) -> None:
+        from gba_topology2.src.params_schema import DEFAULT_UI_STATE
+
+        assert DEFAULT_UI_STATE[VERTEX_KEY] is False
+
+    def test_the_funnel_refreshes_the_vertex_arcs(self) -> None:
+        """The vertex switch is basin-only, so the funnel is the ONLY path that
+        redraws on it -- it must re-emit the vertex arcs, or the switch is inert.
+
+        The coarse_ridge_curves lesson: a key in BASIN_ONLY_TOGGLES whose refresh
+        does not draw it toggles nothing.
+        """
+        calls = _calls_in("_refresh_basin_overlays")
+        assert "_emit_vertex_arcs" in calls, sorted(calls)
+
+    def test_both_selection_handlers_clear_the_vertex_arcs(self) -> None:
+        """The arcs are saddle-scoped, so BOTH selections must clear them.
+
+        ``select_basin_center`` clears the saddle, and a stale saddle's vertex
+        arcs would stay lit under a maximum's halo; ``select_saddle`` draws the
+        new saddle's arcs.
+        """
+        assert "_emit_vertex_arcs" in _calls_in("select_basin_center")
+        assert "_emit_vertex_arcs" in _calls_in("select_saddle")
 
 
 # ---------------------------------------------------------------------------

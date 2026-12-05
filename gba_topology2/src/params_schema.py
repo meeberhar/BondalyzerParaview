@@ -191,6 +191,15 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     # nothing says "off", which is why the old file's silence is not a mismatch.
     "show_basin_for_selected_maximum": False,
     "show_all_maximum_basins": False,
+    # Basin Locator Step 4: basin VERTEX targets. Every launch branch designates
+    # the nearest same-polarity extremum in the direction its seed points at -- a
+    # maximum for each ascent branch, a minimum for each descent branch -- and
+    # the arcs are drawn only from the SELECTED saddle, so this too is an
+    # inspection overlay. The pool size, the tie margin and the direction cone
+    # are module constants in basin_vertex, not controls: which extrema are a
+    # basin's vertices is a property of the field, and a topology that moves when
+    # a slider moves cannot be diagnosed from a saved snapshot.
+    "show_basin_vertices": False,
 }
 
 # Schema version of the JSON file written by the "Save Parameters" button.
@@ -295,14 +304,26 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # how many arrived, and how many DISAGREED with the ray the straight arc came from.
 # v12 is admitted as legacy: the switch fills to False, so a v12 file replays the
 # straight arcs it recorded. The metric is absent there because no trace was run.
-PARAMS_SCHEMA_VERSION = 13
+#
+# Version 14 adds the basin VERTEX overlay (show_basin_vertices) and exports the
+# table it draws (derived_metrics.basin_vertex_list), the selection's arcs
+# (basin_vertex_arcs_list) and the summary (basin_vertex_stats). A vertex is a NEW
+# relation -- the extremum a launch branch
+# is a corner of, named from the seed's direction rather than from the first disc
+# the ray enters -- and it is not recoverable from the Step 3 table: Step 3 answers
+# with occlusion and "no target", and a vertex exists precisely where Step 3 says
+# nothing. v13 is admitted as legacy: the switch did not exist, so it fills to
+# False, and a v13 file replays exactly the arcs it recorded. The two metrics are
+# absent from those files because the measurement was never made, which
+# diagnose_params reports as "no comparable metric", not as a zero.
+PARAMS_SCHEMA_VERSION = 14
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.
@@ -394,6 +415,16 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     "active_min_basins",
     "active_max_basins",
     "basin_group_stats",
+    # basin Step 4: the vertex table, the arcs the selection drew, and the summary.
+    # A vertex is not derivable from the Step 3 table -- Step 3 answers with
+    # occlusion and "no target", and a vertex exists precisely where Step 3 says
+    # nothing -- so a saved observation of the vertex overlay is unverifiable
+    # without the table it drew. The per-branch POOL travels with each row, which
+    # is the evidence for the verdict: the runner-up's distance is what makes a
+    # "unique" target unique, and a margin of zero is what makes one ambiguous.
+    "basin_vertex_list",
+    "basin_vertex_arcs_list",
+    "basin_vertex_stats",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so

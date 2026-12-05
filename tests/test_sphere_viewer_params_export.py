@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 import gba_topology2.src.sphere_viewer as sv
+from gba_topology2.src.basin_vertex import summarize_vertex_targets
 from gba_topology2.src.params_schema import (
     ARC_GRADIFY_STAT_KEYS,
     TRACE_CONNECTOR_STAT_KEYS,
@@ -134,6 +135,12 @@ def _make_state(**overrides: Any) -> _FakeState:
     values["active_min_basins"] = []
     values["active_max_basins"] = []
     values["basin_group_stats"] = {"minimum": {}, "maximum": {}}
+    # basin Step 4: the vertex table, the arcs the selection drew, and the summary.
+    # Same discipline as above -- the exporter skips a None metric, so a state that
+    # never ran Step 4 would export a subset of PARAM_METRIC_KEYS.
+    values["basin_vertex_list"] = []
+    values["basin_vertex_arcs_list"] = []
+    values["basin_vertex_stats"] = summarize_vertex_targets([])
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None

@@ -355,3 +355,61 @@ def test_summary_on_flags_follow_their_switch_not_a_constant() -> None:
         in source
     )
     assert 'state.connection_stats["trace_connector_stats"]["descent"]' not in source
+
+
+def _elements_with_v_for_and_directive(source: str) -> list[tuple[str, str, str]]:
+    """Find every element carrying BOTH ``v_for`` and a ``v_if``/``v_show``.
+
+    Args:
+        source: The viewer module's text.
+
+    Returns:
+        Tuples of (loop variable, directive name, directive expression), one per
+        element that repeats AND conditionally renders itself.
+    """
+    out: list[tuple[str, str, str]] = []
+    for match in re.finditer(r'v_for=(?:f?)"\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)', source):
+        loop_var = match.group(1)
+        # The element's own argument list: scan forward to the closing paren of
+        # the call the v_for lives in, tracking nesting.
+        depth = 0
+        end = len(source)
+        for i in range(match.end(), len(source)):
+            ch = source[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    end = i
+                    break
+                depth -= 1
+        segment = source[match.start() : end]
+        for directive in re.finditer(r'v_(if|show)="([^"]*)"', segment):
+            out.append((loop_var, f"v_{directive.group(1)}", directive.group(2)))
+    return out
+
+
+def test_no_v_if_reads_the_loop_variable_of_its_own_v_for() -> None:
+    """``v-if`` is evaluated BEFORE ``v-for`` in Vue 3, so it cannot see the item.
+
+    Vue 2 let a filter ride on the repeated element; Vue 3 raises the directive
+    precedence, so ``<li v-for="u in list" v-if="u.ok">`` evaluates ``u.ok``
+    while ``u`` is unbound -- the expression is ``undefined.ok``, which throws
+    and takes the card's body down with it. The global root check above cannot
+    catch this: ``u`` IS a loop variable somewhere in the file, so it resolves.
+
+    The fix is to render the status per row (a chip inside the loop) or to
+    pre-filter on the server, never to filter with a co-located ``v-if``.
+    """
+    offenders = [
+        (loop_var, directive, expression)
+        for loop_var, directive, expression in _elements_with_v_for_and_directive(
+            _source()
+        )
+        if re.match(rf"\s*{re.escape(loop_var)}\b", expression)
+    ]
+    assert not offenders, (
+        f"v-for element filtered by a v-if on its own loop variable: {offenders}. "
+        "Vue 3 evaluates v-if first, so the loop variable is unbound and the "
+        "template throws."
+    )

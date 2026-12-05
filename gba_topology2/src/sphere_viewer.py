@@ -92,6 +92,12 @@ from gba_topology2.src.basin_center import (
     BasinCenter,
     extract_basin_centers,
 )
+from gba_topology2.src.basin_vertex import (
+    VertexTarget,
+    designate_basin_vertices,
+    summarize_vertex_targets,
+    vertex_target_to_state_dict,
+)
 from gba_topology2.src.camera_state import (
     CameraState,
     apply_camera_state,
@@ -275,6 +281,11 @@ VUE3_THEME_CONFIG: dict[str, Any] = {
                     "orange": "#7A4100",
                     "deep-orange": "#9F2D0A",
                     "grey": "#5A5A5A",
+                    # Basin Step 4's accent. The vertex arcs in the 3D scene are a
+                    # bright yellow-green (VERTEX_MAX_RGB); the UI accent is the same
+                    # hue pushed to an olive dark enough to read on white, since the
+                    # stock Material lime (#cddc39) is 1.5:1 on a white card.
+                    "lime": "#4C5A00",
                     # trame's layout footer hardcodes ``text-grey-lighten-1`` on
                     # its "Powered by trame" links. The static Material value
                     # (#bdbdbd) is legible on the dark footer it was written for
@@ -294,6 +305,7 @@ VUE3_THEME_CONFIG: dict[str, Any] = {
                     "deep-orange-darken-1": "#993414",
                     "cyan-darken-2": "#006069",
                     "purple-darken-2": "#7B1FA2",
+                    "lime-darken-2": "#3A4600",
                     "grey-darken-1": "#4A4A4A",
                 },
                 "variables": {
@@ -418,6 +430,11 @@ BASIN_ONLY_TOGGLES: frozenset[str] = frozenset(
         "show_all_minimum_basins",
         "show_basin_for_selected_maximum",
         "show_all_maximum_basins",
+        # basin Step 4: the vertex arcs are re-rendered from the table the last
+        # rebuild already computed, so showing them is a view change, not a
+        # topology change -- rebuilding for it would clear the selection overlay
+        # the operator is looking at.
+        "show_basin_vertices",
     }
 )
 
@@ -1873,6 +1890,22 @@ MAX_ARC_OPACITY = 0.85
 # for one on screen.
 GRADIENT_ARC_RGB = (0.0, 0.85, 1.0)
 
+# Basin VERTEX arcs (basin Step 4). A vertex arc names the extremum a launch
+# branch is a corner of, which is a statement about the basin's ADJACENCY, not
+# about the boundary Step 3 draws -- so it gets its own hues, taken from the two
+# extrema it joins: lime for a hill (the maximum a branch climbs to) and violet
+# for a valley (the minimum it drains to). Neither is gold, because a vertex and
+# a boundary arc on the same saddle must be tellable apart at a glance.
+VERTEX_MAX_RGB = (0.55, 0.95, 0.10)
+VERTEX_MIN_RGB = (0.72, 0.32, 0.95)
+# An AMBIGUOUS vertex -- a pool the distance parameter tied AND the separation
+# parameter could not separate -- is drawn dim white. It is the rule's own
+# admission that it guessed, and it must be visible without being able to pass
+# for a resolved vertex.
+VERTEX_AMBIG_RGB = (0.92, 0.92, 0.92)
+VERTEX_ARC_OPACITY = 0.9
+VERTEX_AMBIG_OPACITY = 0.4
+
 # The ridge probe's two glyph sets. Knots are BLACK: they mark a position on the
 # traced path (a sharp continuous bend), and black is the one hue that reads as
 # "a mark on the geometry" against the cyan path, the gold arcs and the sphere.
@@ -2446,6 +2479,25 @@ def run_sphere_viewer(
         renderer, MAX_ARC_RGB, opacity=MAX_ARC_OPACITY * 0.30
     )
 
+    # 10b. Basin VERTEX arcs (Basin Locator Step 4)
+    # Great-circle connectors from the SELECTED saddle to the extremum each of
+    # its launch branches designates as a basin vertex: one arc per branch, to a
+    # maximum for each ascent branch and to a minimum for each descent branch.
+    # Three actors, not one, because the three verdicts mean different things:
+    # a resolved hill vertex, a resolved valley vertex, and an AMBIGUOUS vertex
+    # the rule had to break a tie on. Filled by _emit_vertex_arcs, so -- like the
+    # Step 3 arcs -- which arcs exist is a function of the selection and a
+    # pipeline rebuild must not be needed to draw them.
+    vertex_max_poly, vertex_max_actor = _make_seed_actor(
+        renderer, VERTEX_MAX_RGB, opacity=VERTEX_ARC_OPACITY
+    )
+    vertex_min_poly, vertex_min_actor = _make_seed_actor(
+        renderer, VERTEX_MIN_RGB, opacity=VERTEX_ARC_OPACITY
+    )
+    vertex_ambig_poly, vertex_ambig_actor = _make_seed_actor(
+        renderer, VERTEX_AMBIG_RGB, opacity=VERTEX_AMBIG_OPACITY
+    )
+
     # The ridge probe overlay: black circles at the sharp continuous bends of a
     # traced connector, white circles at the ridge the field puts beside it. Filled
     # by _emit_max_arcs, so it is scoped to the SELECTION like the arcs and costs
@@ -2559,6 +2611,15 @@ def run_sphere_viewer(
     state.min_connections_list = []
     state.descent_connection_stats = {}
     state.max_arcs_list = []
+    # Basin Step 4: the vertex-target table and its summary. The summary is built
+    # from the empty table so the KEY SET EXISTS BEFORE ANY MEASUREMENT -- the
+    # trace_connector_stats lesson: a trame template that reads an attribute the
+    # state never defined evaluates to ``undefined``, throws in the browser, and
+    # takes the card's whole body down with it.
+    state.basin_vertex_stats = summarize_vertex_targets([])
+    state.basin_vertex_list = []
+    # The SELECTED saddle's vertices, the drawer-table analogue of max_arcs_list.
+    state.basin_vertex_arcs_list = []
     # The ridge probe's summary for the drawer AND for the saved snapshot. It is
     # display-only in the sense that nothing downstream reads it, so it is absent
     # from DEFAULT_UI_STATE and the @state.change decorator like max_arcs_list --
@@ -2603,6 +2664,10 @@ def run_sphere_viewer(
     # False on BOTH sides -- a maximum's ring is drawn only when asked.
     state.show_basin_for_selected_maximum = False
     state.show_all_maximum_basins = False
+    # Basin Locator Step 4: the vertex arcs. A fifth pure overlay -- the table is
+    # computed on every rebuild and this switch only shows or hides it, so it
+    # belongs to BASIN_ONLY_TOGGLES and must be declared here like the others.
+    state.show_basin_vertices = False
     state.selected_minimum_id = None
     # The selected maximum, named so the selection-driven basin toggles can find
     # the basin of the CP on screen. The center itself is state.selected_basin_center.
@@ -2652,6 +2717,9 @@ def run_sphere_viewer(
     # Every saddle_id the launch stage seeded. Selecting a saddle glyph resolves
     # to its seed through this set, which is the join the connection table uses.
     runtime_seed_ids: set[str] = set()
+    # Basin Step 4: the vertex-target table, kept as objects (not the flattened UI
+    # dicts) because _emit_vertex_arcs needs the arc polylines.
+    runtime_vertex_targets: list[VertexTarget] = []
 
     # Re-entrancy latch for bulk state writes (see reset_defaults). Trame fires a
     # @state.change callback per changed key, so a 19-key batched reset would
@@ -2665,6 +2733,7 @@ def run_sphere_viewer(
         nonlocal runtime_max_connections
         nonlocal runtime_traced_connections
         nonlocal runtime_seed_ids
+        nonlocal runtime_vertex_targets
         cur_field = _state_str(state.selected_field, "selected_field")
         pd = session.sphere_poly.GetPointData()
         # The field name comes from state and is typed Any|None; an unset selection
@@ -3502,6 +3571,31 @@ def run_sphere_viewer(
             # exist to name.
             trace_connectors=bool(state.trace_connectors),
         )
+        # 10b. Basin vertices (Basin Locator Step 4)
+        # Every launch branch designates the nearest same-polarity extremum in
+        # the direction its seed points at: a maximum for each ascent branch, a
+        # minimum for each descent branch. This is the basin's ADJACENCY read
+        # from the SEED, and it is deliberately computed off the same
+        # ``connection_pool`` Step 3 uses -- the visible extrema, carrying their
+        # fitted excision boundaries -- so the two steps cannot disagree about
+        # which extrema exist.
+        #
+        # It runs on the RAW tables, before gradification and before the
+        # smoother, and it reads nothing from them: the vertex is a property of
+        # the launch direction and the extremum SET, so bending a Step 3
+        # connector must not move a vertex. Computed for ALL branches on every
+        # rebuild (the sidebar lists it) while the arcs themselves are drawn
+        # only for the SELECTED saddle, by _emit_vertex_arcs.
+        runtime_vertex_targets = designate_basin_vertices(
+            seeds=[*seeds, *unverified_seeds],
+            targets=connection_pool,
+            sphere_radius=session.sphere_radius,
+            center=session.center,
+        )
+        state.basin_vertex_stats = summarize_vertex_targets(runtime_vertex_targets)
+        state.basin_vertex_list = [
+            vertex_target_to_state_dict(v) for v in runtime_vertex_targets
+        ]
         # Step 3, arc GRADIFICATION: the ray's answer about an endpoint, drawn as a
         # great circle, is not a gradient path -- a true one crosses the contours
         # perpendicular to them. This bends each straight connector onto the crest
@@ -4224,6 +4318,63 @@ def run_sphere_viewer(
         # of the selection, so the list travels with the geometry that draws it.
         state.max_arcs_list = rows
 
+    def _emit_vertex_arcs(saddle_id: str | None) -> None:
+        """Draw the basin vertex arcs of one saddle.
+
+        Basin Step 4. A vertex arc runs from the saddle centre to the extremum
+        one of its launch branches designates: a maximum for each ascent
+        branch, a minimum for each descent branch. The arcs exist ONLY for the
+        selected saddle -- the same selection-scoped contract as the Step 3
+        overlay, because the operator's question ("what is this saddle a vertex
+        OF?") is asked by clicking it.
+
+        Three actors, because the three verdicts mean different things: a
+        resolved hill vertex (lime), a resolved valley vertex (violet), and an
+        AMBIGUOUS vertex the rule tied on distance and could not separate by
+        aim (dim white). A guessed vertex is drawn, because hiding it would
+        make the rule's uncertainty invisible; it is drawn dim, because it must
+        not pass for a resolved one.
+
+        Args:
+            saddle_id: The selected saddle's seed id; None draws nothing.
+        """
+        groups: dict[str, tuple[vtkPoints, vtkCellArray]] = {
+            "maximum": (vtkPoints(), vtkCellArray()),
+            "minimum": (vtkPoints(), vtkCellArray()),
+            "ambiguous": (vtkPoints(), vtkCellArray()),
+        }
+        rows: list[dict[str, Any]] = []
+        if saddle_id is not None:
+            for v in runtime_vertex_targets:
+                if v.saddle_id != saddle_id or not v.arc_points:
+                    continue
+                # The AMBIGUOUS verdict owns its own actor, whatever polarity it
+                # targets: the uncertainty is the fact being drawn.
+                key = "ambiguous" if v.status == "ambiguous" else v.polarity
+                pts, cells = groups[key]
+                _append_lifted_arc(pts, cells, v.arc_points, session.center)
+                rows.append(vertex_target_to_state_dict(v))
+
+        show = bool(state.show_basin_vertices)
+        for (poly, actor), key in zip(
+            (
+                (vertex_max_poly, vertex_max_actor),
+                (vertex_min_poly, vertex_min_actor),
+                (vertex_ambig_poly, vertex_ambig_actor),
+            ),
+            ("maximum", "minimum", "ambiguous"),
+        ):
+            pts, cells = groups[key]
+            poly.SetPoints(pts)
+            poly.SetLines(cells)
+            poly.Modified()
+            actor.SetVisibility(show and cells.GetNumberOfCells() > 0)
+
+        # The drawer table shows the SELECTION's vertices, the way max_arcs_list
+        # shows the selection's connectors; the full table stays in
+        # state.basin_vertex_list for the card's counts and the export.
+        state.basin_vertex_arcs_list = rows
+
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
         # The two selections are one overlay with two ends: naming a maximum shows
@@ -4257,6 +4408,10 @@ def run_sphere_viewer(
             if basin_item is not None and basin_item.get("polarity") == "maximum"
             else None
         )
+        # Basin Step 4: the vertex arcs are saddle-scoped, and this selection
+        # just cleared the saddle -- so they go with it. Without this line a
+        # saddle's vertex arcs stay on screen under a maximum's halo.
+        _emit_vertex_arcs(None)
         # Trigger basin visualization if "Show Basin Boundary For Selected Minimum"
         # is enabled. Both polarities are selection-driven overlays now (basin
         # v11), so selecting a maximum starts drawing its basin under its own
@@ -4440,6 +4595,13 @@ def run_sphere_viewer(
         """
         compute_and_show_basin(state.selected_minimum_id)
         compute_and_show_max_basin(state.selected_maximum_id)
+        # basin Step 4: the vertex arcs are the third basin overlay, and they are
+        # scoped to the SELECTED SADDLE rather than to a selected extremum, so
+        # they cannot be refreshed by either compute function above. Every entry
+        # point funnels through here for exactly the reason the rings do: a
+        # rebuild that leaves the previous parameter set's vertices on screen is
+        # the failure v10 spent a release eliminating.
+        _emit_vertex_arcs(state.selected_saddle_id)
 
     @state.change(
         "selected_field",
@@ -4487,6 +4649,10 @@ def run_sphere_viewer(
         # toggling it draws nothing.
         "show_basin_for_selected_maximum",
         "show_all_maximum_basins",
+        # basin Step 4: the vertex overlay, watched for the same reason -- it is
+        # in BASIN_ONLY_TOGGLES, so an unwatched key means the switch draws
+        # nothing at all.
+        "show_basin_vertices",
     )
     def on_param_change(**kwargs: Any) -> None:
         if suppress_param_change:
@@ -4544,7 +4710,11 @@ def run_sphere_viewer(
         ridge_probe_actor.SetVisibility(False)
         ridge_tick_actor.SetVisibility(False)
         ridge_refuse_actor.SetVisibility(False)
+        vertex_max_actor.SetVisibility(False)
+        vertex_min_actor.SetVisibility(False)
+        vertex_ambig_actor.SetVisibility(False)
         state.max_arcs_list = []
+        state.basin_vertex_arcs_list = []
         state.selected_saddle_id = None
         cluster_members_pts.Reset()
         cluster_members_poly.SetPoints(cluster_members_pts)
@@ -4844,6 +5014,10 @@ def run_sphere_viewer(
             select_basin_center(None)
         state.selected_saddle_id = saddle_id
         _emit_max_arcs(None, saddle_id=saddle_id)
+        # Basin Step 4: the vertex arcs are the saddle's other half. Selecting a
+        # saddle shows both what its branches RUN INTO (Step 3) and what they are
+        # VERTICES of (Step 4); clearing the saddle clears both.
+        _emit_vertex_arcs(saddle_id)
         render_window.Render()
         request_view_update()
 
@@ -7038,6 +7212,236 @@ def run_sphere_viewer(
                             ):
                                 html.Div(
                                     "Each ascent branch launches from its port on the saddle's excision boundary and walks outward, connecting to the FIRST maximum in its forward sector; a minimum or saddle whose excision disc the ray enters occludes it. The connector drawn is the single great circle from saddle centre to maximum centre. Along = arc-length to the basin boundary (the ranking key), Cross = perpendicular deviation, Sep = centre-to-centre angle."
+                                )
+
+                # Basin Locator Step 4: Basin Vertex Targets Card
+                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            with html.Div(classes="d-flex align-center"):
+                                v3.VIcon(
+                                    "mdi-pentagon-outline",
+                                    classes="mr-2",
+                                    color="lime",
+                                )
+                                html.Span("Basins: Step 4 Vertex Targets")
+                            v3.VChip(
+                                "{{ basin_vertex_stats.n_targeted }}/{{ basin_vertex_stats.n_branches }} vertices",
+                                size="x-small",
+                                color="lime-darken-2",
+                            )
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        v3.VSwitch(
+                            label="Show Basin Vertex Targets (Lime=Max, Violet=Min)",
+                            v_model=("show_basin_vertices",),
+                            density="compact",
+                            color="lime",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+
+                        with html.Div(v_if="show_basin_vertices"):
+                            with html.Div(classes="mt-2 pa-2 rounded surface"):
+                                with v3.VRow(
+                                    dense=True, classes="text-caption text-center"
+                                ):
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "To maxima", classes="text-medium-emphasis"
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_ascent }}",
+                                            classes="text-subtitle-2 font-weight-bold text-lime",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "To minima", classes="text-medium-emphasis"
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_descent }}",
+                                            classes="text-subtitle-2 font-weight-bold text-purple",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Saddles", classes="text-medium-emphasis"
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_saddles }}",
+                                            classes="text-subtitle-2 font-weight-bold",
+                                        )
+                                with v3.VRow(
+                                    dense=True, classes="text-caption text-center"
+                                ):
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "By distance",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_by_distance }}",
+                                            classes="text-subtitle-2 font-weight-bold text-success",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "By separation",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_by_separation }}",
+                                            classes="text-subtitle-2 font-weight-bold text-warning",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "No target",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_no_target }}",
+                                            classes="text-subtitle-2 font-weight-bold text-grey",
+                                        )
+                                html.Div(
+                                    "Mean distance {{ basin_vertex_stats.mean_distance_deg.toFixed(1) }}° (max {{ basin_vertex_stats.max_distance_deg.toFixed(1) }}°) · mean aim offset {{ basin_vertex_stats.mean_separation_deg.toFixed(1) }}° · smallest gap between the two nearest {{ basin_vertex_stats.min_tie_margin_deg.toFixed(2) }}°",
+                                    classes="text-caption text-medium-emphasis text-center mt-1",
+                                )
+
+                            # Every branch the rule could NOT resolve, named. An
+                            # AMBIGUOUS vertex is its admission that it guessed --
+                            # tied on distance AND indistinguishable in aim -- and a
+                            # NO_TARGET branch is a launch direction with no
+                            # same-polarity extremum in front of it. Both are drawn
+                            # here rather than counted and buried, because a field
+                            # the rule cannot resolve is a finding.
+                            #
+                            # One list, status per row: v-if is evaluated BEFORE
+                            # v-for in Vue 3, so a v_if on the looped element cannot
+                            # read the loop variable -- filtering here would be a
+                            # template that throws.
+                            with html.Div(
+                                v_if="basin_vertex_stats.unresolved.length > 0",
+                                classes="mt-2 pa-2 rounded surface",
+                            ):
+                                html.Div(
+                                    "Unresolved vertices: {{ basin_vertex_stats.n_ambiguous }} tied, {{ basin_vertex_stats.n_no_target }} with no target in front",
+                                    classes="text-caption font-weight-bold text-deep-orange",
+                                )
+                                with v3.VList(
+                                    density="compact", classes="pa-0 bg-transparent"
+                                ):
+                                    with v3.VListItem(
+                                        v_for="u in basin_vertex_stats.unresolved",
+                                        key="u.id + '-' + u.kind",
+                                        classes="px-1 py-0",
+                                    ):
+                                        v3.VChip(
+                                            "{{ u.status }}",
+                                            size="x-small",
+                                            color="deep-orange",
+                                            classes="mr-1",
+                                        )
+                                        html.Span(
+                                            "{{ u.id }}",
+                                            classes="text-caption font-mono font-weight-bold text-deep-orange",
+                                        )
+                                        html.Span(
+                                            " {{ u.kind }} · {{ u.distance_deg != null ? u.distance_deg.toFixed(1) : '-' }}°"
+                                            + "{{ u.runner_up_id ? ' vs ' + u.runner_up_id : '' }}"
+                                            + " · aim {{ u.cross_track_deg != null ? u.cross_track_deg.toFixed(1) : '-' }}°",
+                                            classes="text-caption font-mono text-medium-emphasis ml-1",
+                                        )
+
+                            with html.Div(
+                                v_if="!selected_saddle_id",
+                                classes="text-caption text-medium-emphasis mt-2 font-italic",
+                            ):
+                                html.Div(
+                                    "Select a saddle to draw the extremum each of its launch branches is a vertex of.",
+                                )
+
+                            with html.Div(v_if="selected_saddle_id"):
+                                html.Div(
+                                    "Basin vertices of {{ selected_saddle_id }}: one arc per launch branch, to the nearest maximum (ascent) or minimum (descent) in the direction the seed points.",
+                                    classes="text-caption text-lime mt-1 font-italic",
+                                )
+                                with v3.VTable(classes="text-caption"):
+                                    with html.Thead():
+                                        with html.Tr():
+                                            html.Th("Branch")
+                                            html.Th("Target")
+                                            html.Th("Dist", classes="text-center")
+                                            html.Th("Aim", classes="text-center")
+                                            html.Th("Gap", classes="text-center")
+                                    with html.Tbody():
+                                        with html.Tr(
+                                            v_for="v in basin_vertex_arcs_list",
+                                            key="v.saddle_id + '-' + v.kind + '-' + v.branch_index",
+                                        ):
+                                            with html.Td(
+                                                classes="font-mono font-weight-bold"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.kind === 'ascent' ? '↑' : '↓' }}{{ v.branch_index }}"
+                                                )
+                                                v3.VChip(
+                                                    "amb",
+                                                    size="x-small",
+                                                    color="grey",
+                                                    classes="ml-1",
+                                                    v_if="v.status === 'ambiguous'",
+                                                )
+                                                v3.VChip(
+                                                    "tie",
+                                                    size="x-small",
+                                                    color="orange",
+                                                    classes="ml-1",
+                                                    v_if="v.status === 'tie_broken'",
+                                                )
+                                                v3.VChip(
+                                                    "prov",
+                                                    size="x-small",
+                                                    color="warning",
+                                                    classes="ml-1",
+                                                    v_if="!v.verified",
+                                                )
+                                            with html.Td(
+                                                classes="font-mono",
+                                            ):
+                                                html.Span(
+                                                    "{{ v.target_id || '—' }}",
+                                                    classes="font-weight-bold",
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.distance_deg != null ? v.distance_deg.toFixed(1) : '-' }}"
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.cross_track_deg != null ? v.cross_track_deg.toFixed(1) : '-' }}"
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.tie_margin_deg != null ? v.tie_margin_deg.toFixed(1) : '-' }}",
+                                                    classes="text-medium-emphasis",
+                                                )
+                                                html.Span(
+                                                    " · pool {{ v.n_candidates }}",
+                                                    classes="text-caption text-medium-emphasis",
+                                                )
+
+                            with html.Div(
+                                classes="text-caption text-medium-emphasis mt-1 font-italic",
+                            ):
+                                html.Div(
+                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Gap = how far the runner-up was. Pool size, tie margin and cone are fixed constants, not controls."
                                 )
 
                 # Inspector Card: Selected Catastrophe
