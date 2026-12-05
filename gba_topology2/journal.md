@@ -5385,3 +5385,61 @@ test in `test_sphere_viewer_params_export.py`.
    must use `default_output_path`.
 3. `stage0_sphere_view.py` (legacy) stores `os.path.basename(plt_file)` in
    `state.plt_file` for display only; it writes no files, so it is left alone.
+
+---
+
+## 2026-12-05 — Parameter snapshots are timestamped: the second save no longer erases the first
+
+**The problem.** `default_params_path` returned
+`<stem>_atom<N>_params.json` — one name per (dataset, atom). Every "Save
+Parameters" click overwrote the previous snapshot. Snapshots are the whole
+debugging protocol (§3 of `gba_topology2/AGENTS.md`): you save a state, change a
+control, save again, diff. Overwriting meant the earlier observation was gone
+exactly when you wanted to compare against it, and the file is git-ignored, so
+there was no recovery.
+
+**The naming.** `<stem>_atom<N>_<stamp>_params.json` with `<stamp>` =
+`YYYYMMDDTHHMMSSZ` (UTC). Three properties, each tested:
+
+- *Sortable.* Digits plus a trailing `Z` sort chronologically, so `ls` lists a
+  dataset's snapshots oldest-first. The payload's ISO
+  `2026-12-05T15:33:50+00:00` would not: `:` and `+` are hostile in a shell.
+- *Shell-safe.* `[A-Za-z0-9._-]` only — the operator pastes the path the viewer
+  echoed into `diagnose_params.py`, and quoting is where sessions go to die.
+- *UTC, always.* `timestamp_slug` renders a non-UTC instant in UTC and treats a
+  naive datetime as UTC, so the sort order does not depend on the machine's zone.
+
+**Same-second collisions.** Second resolution is not enough for rapid A/B
+iteration, which is the primary use. `unique_params_path` appends `_2`, `_3`, …
+until the name is free. It is a tiebreak, not a permanent shift: the next second
+gets a clean name again.
+
+**One instant, two places.** The payload already recorded `timestamp_utc`. If the
+filename came from a second `now()` call, the two would drift by microseconds and
+a snapshot's name would not match its own contents — the file you match back to a
+session. So `snapshot_timestamp()` is called once per save and passed to both
+`save_params_to_dict(..., timestamp=...)` and `unique_params_path(...)`;
+`save_params_to_dict` gained the optional `timestamp` for exactly this.
+
+**Consumers.** Nothing globs these names: `diagnose_params.py`,
+`inspect_max_connections.py` and `inspect_basin_loops.py` all take an explicit
+path, and the viewer's load dialog is a text field. The `*_params.json` gitignore
+pattern and the `Path("...").name` display in the confirmation chip are
+unaffected. Docstring examples that showed `Pd20k_atom1_params.json` were updated
+to the new shape, because a copied command that names an impossible file is a
+small trap.
+
+**Verified end-to-end** on the real `../Data/PLT/Pd.plt`: three saves inside one
+second produced `Pd_atom1_20261205T224013Z_params.json`, `..._2_...`, `..._3_...`,
+all beside the `.plt`, launch directory empty; `diagnose_params.py` then loaded
+the timestamped file and ran the full pipeline (the earlier failure in the probe
+was my fake `field_items` shape and a field named `V` instead of
+`V (condensed)` — the loader's schema validation caught both, which is the
+behaviour it is for).
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success / 81 files;
+`uv run pytest -q` **0 failed, 1309 passed, 7 skipped**. 9 new tests in
+`test_sphere_viewer_params_export.py` cover naming, the default-to-now stamp,
+shell-safety, chronological sorting, naive and offset instants, the no-overwrite
+guarantee, the `_2`/`_3`/`_4` cascade, the clean name after a second, and
+filename/payload stamp agreement.

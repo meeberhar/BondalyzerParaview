@@ -40,7 +40,8 @@ run answers "does this parameter set reproduce what I saw?" with an exit code
 num_contours) have no headless analogue and are accepted but inert.
 
 Run with:
-    uv run python gba_topology2/diagnose_params.py ethene4_atom1_params.json
+    uv run python gba_topology2/diagnose_params.py \
+        ../Data/PLT/ethene4_atom1_20261205T153350Z_params.json
     uv run python gba_topology2/diagnose_params.py <params.json> --only clusters
     uv run python gba_topology2/diagnose_params.py <params.json> --set k_pitch=3.0
     uv run python gba_topology2/diagnose_params.py <params.json> --out results.json

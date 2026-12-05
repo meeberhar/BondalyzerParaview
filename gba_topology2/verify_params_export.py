@@ -24,9 +24,10 @@ from gba_topology2.src.mesh_geometry import analyze_mesh_geometry
 from gba_topology2.src.morse_detector import compute_discrete_morse_cps
 from gba_topology2.src.sphere_viewer import (
     DEFAULT_UI_STATE,
-    default_params_path,
     extract_atom_sphere_mesh,
     save_params_to_dict,
+    snapshot_timestamp,
+    unique_params_path,
 )
 
 PLT = os.path.join(workspace_root, "ethene4.plt")
@@ -99,13 +100,17 @@ values["selected_catastrophe"] = None
 values["selected_basin_center"] = None
 
 state = SimpleNamespace(**values)
+# One instant for the filename and the payload's timestamp_utc, matching what
+# the viewer does, so a snapshot's name and its own stamp always agree.
+save_instant = snapshot_timestamp()
 payload = save_params_to_dict(
     state,
     plt_path=PLT,
     atom_info={**atom_info, "field_items": field_items},
     atom_num=ATOM,
+    timestamp=save_instant,
 )
-out_path = default_params_path(PLT, ATOM)
+out_path = unique_params_path(PLT, ATOM, save_instant)
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2, sort_keys=True)
     fh.write("\n")

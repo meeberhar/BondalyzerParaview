@@ -91,7 +91,8 @@ uv run python BondalyzerParaView/plt_1d_to_vtm.py ../Data/PLT/Pd.plt
 ```
 
 So `../Data/PLT` accumulates `Pd_1d_zones.vtm`, `Pd_zone0.vts`,
-`Pd_atom1_params.json` and friends next to `Pd.plt`. Pass `-o/--output` to send
+`Pd_atom1_20261205T153350Z_params.json` and friends next to `Pd.plt`. Pass
+`-o/--output` to send
 one elsewhere. The checkout stays clean, and a conversion always sits next to
 the dataset it came from.
 

@@ -31,7 +31,7 @@ spliced into one open chain, and an arc that cannot close is reported as an
 open walk instead of being dropped.
 
 Run with:
-    uv run python gba_topology2/inspect_basin_loops.py Pd20k_atom1_params.json
+    uv run python gba_topology2/inspect_basin_loops.py ../Data/PLT/Pd_atom1_<stamp>_params.json
 """
 
 import math

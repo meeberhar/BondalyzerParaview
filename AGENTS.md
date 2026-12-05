@@ -61,7 +61,7 @@ regenerate a cached conversion.
 | 1D skeleton zones | `<stem>_1d_zones.vtm` (+ `<stem>_1d_zones/` block dir) |
 | Zone 0 volume | `<stem>_zone0.vti` / `.vtr` / `.vts` |
 | GBA patches / atom spheres | `<stem>_gba_patches.vtm` |
-| Viewer parameter snapshot | `<stem>_atom<N>_params.json` |
+| Viewer parameter snapshot | `<stem>_atom<N>_<stamp>_params.json` |
 | Pair-scale charts | `<slug>_atom<N>_<field>_scales.svg` |
 
 An explicit `-o/--output` always wins; only the default moved. The rule exists
@@ -80,9 +80,13 @@ that one.
 ### Consequences of data living outside the repo
 
 - **Parameter snapshots land in `../Data/PLT`**, not the workspace root:
-  `sphere_viewer` writes `<stem>_atom<N>_params.json` *next to the `.plt` it was
-  launched with*. Ask the operator for the path the viewer echoed; do not assume
-  it is in the checkout.
+  `sphere_viewer` writes `<stem>_atom<N>_<stamp>_params.json` *next to the `.plt`
+  it was launched with*, where `<stamp>` is the save instant in UTC
+  (`20261205T153350Z`). Saves are append-only: the name is timestamped and a
+  same-second collision gains a `_2`/`_3` suffix, so an earlier snapshot is never
+  overwritten. Ask the operator for the path the viewer echoed; do not assume it
+  is in the checkout, and do not glob for "the" params file — a dataset now has
+  several, newest last in `ls` order.
 - **A snapshot records the absolute `.plt` path from the session that saved it.**
   Snapshots predating the move name the old in-repo location. Launch with
   `--plt <path>` (and `-a`/`-f`) to override, or pass the snapshot to

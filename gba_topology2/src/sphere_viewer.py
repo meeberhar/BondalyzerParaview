@@ -158,6 +158,8 @@ from gba_topology2.src.params_schema import (
     make_ridge_probe_stats,
     make_trace_connector_stats,
     save_params_to_dict,
+    snapshot_timestamp,
+    unique_params_path,
 )
 from gba_topology2.src.point_locator import make_kdtree_nearest_finder
 from gba_topology2.src.polarity_detector import (
@@ -203,6 +205,8 @@ __all__ = [
     "saddle_seed_id_for_cluster",
     "saddle_seed_id_for_cp",
     "save_params_to_dict",
+    "snapshot_timestamp",
+    "unique_params_path",
 ]
 
 # Module-level caches for basin topology. These hold Python objects that
@@ -4882,9 +4886,15 @@ def run_sphere_viewer(
 
         Diagnostic capture for reproducing an observed viewer state in
         headless scripts. The snapshot goes to
-        ``default_params_path(plt_file, atom_num)`` next to the .plt file,
-        with ``indent=2`` and sorted keys for stable diffs. The absolute
-        path is printed to the terminal and mirrored into
+        ``unique_params_path(plt_file, atom_num, stamp)`` next to the .plt
+        file, with ``indent=2`` and sorted keys for stable diffs. The name
+        carries the save instant (``..._atom1_20261205T153350Z_params.json``)
+        and a ``_2``/``_3`` suffix on a same-second collision, so a save never
+        overwrites an earlier snapshot -- these files are how an observation is
+        reproduced, and the second click used to destroy the first. The same
+        instant is written to the payload's ``timestamp_utc``, so a file on
+        disk and the session that produced it always agree. The absolute path
+        is printed to the terminal and mirrored into
         ``state.params_last_saved_path`` for the drawer confirmation chip.
         The write is a pure state read, so no pipeline recompute is needed.
         """
@@ -4898,6 +4908,9 @@ def run_sphere_viewer(
             _minimum_basins_cache = None
             _maximum_basins_cache = None
             _connection_graph = None
+            # One instant for both the filename and the payload's
+            # timestamp_utc, so the two can never disagree.
+            save_instant = snapshot_timestamp()
             payload = save_params_to_dict(
                 state,
                 plt_path=session.plt_path,
@@ -4908,8 +4921,11 @@ def run_sphere_viewer(
                 atom_num=session.atom_number,
                 camera=capture_current_camera(),
                 camera_center=session.center,
+                timestamp=save_instant,
             )
-            out_path = default_params_path(session.plt_path, session.atom_number)
+            out_path = unique_params_path(
+                session.plt_path, session.atom_number, save_instant
+            )
             with open(out_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2, sort_keys=True)
                 fh.write("\n")

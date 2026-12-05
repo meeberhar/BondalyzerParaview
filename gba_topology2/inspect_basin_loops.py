@@ -9,10 +9,13 @@ minimum's) and chains the arcs into closed loops, so a basin becomes an ordered
 polygon on the sphere.
 
 Run with:
-    uv run python gba_topology2/inspect_basin_loops.py Pd20k_atom1_params.json
-    uv run python gba_topology2/inspect_basin_loops.py Pd20k_atom1_params.json --basin E-MAX_MC31
-    uv run python gba_topology2/inspect_basin_loops.py Pd20k_atom1_params.json --basin E-MAX_MC31 --dump loop.json
-    uv run python gba_topology2/inspect_basin_loops.py Pd20k_atom1_params.json --list
+Snapshots are timestamped and saved beside the .plt, so the path the viewer
+echoed is the one to pass.
+
+    uv run python gba_topology2/inspect_basin_loops.py ../Data/PLT/Pd_atom1_<stamp>_params.json
+    uv run python gba_topology2/inspect_basin_loops.py <params.json> --basin E-MAX_MC31
+    uv run python gba_topology2/inspect_basin_loops.py <params.json> --basin E-MAX_MC31 --dump loop.json
+    uv run python gba_topology2/inspect_basin_loops.py <params.json> --list
 """
 
 import argparse

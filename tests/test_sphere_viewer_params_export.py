@@ -5,7 +5,8 @@ Covers the JSON parameter snapshot helpers added to ``sphere_viewer``:
    state object (the trame ``state`` satisfies the same protocol).
 2. ``load_params_from_dict`` -- validates and coerces a saved payload back
    into a flat dict safe for ``state.update()``.
-3. ``default_params_path`` -- the deterministic output naming.
+3. ``default_params_path`` / ``unique_params_path`` -- the timestamped output
+   naming, so a save cannot overwrite an earlier snapshot.
 
 The control-key coverage test reads the module source the same way
 ``test_sphere_viewer_reduction.py`` does, so the export cannot silently drift
@@ -17,6 +18,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -28,6 +30,7 @@ from gba_topology2.src.params_schema import (
     TRACE_CONNECTOR_STAT_KEYS,
     make_arc_gradify_stats,
     make_trace_connector_stats,
+    timestamp_slug,
 )
 from gba_topology2.src.sphere_viewer import (
     DEFAULT_UI_STATE,
@@ -36,6 +39,8 @@ from gba_topology2.src.sphere_viewer import (
     load_params_from_dict,
     make_ridge_probe_stats,
     save_params_to_dict,
+    snapshot_timestamp,
+    unique_params_path,
 )
 
 
@@ -410,15 +415,133 @@ def test_load_sections_passthrough() -> None:
     assert params["selection"]["selected_cluster_id"] == "MC3"
 
 
+STAMP = datetime(2026, 12, 5, 15, 33, 50, tzinfo=timezone.utc)
+
+
 def test_default_params_path_naming(tmp_path: pathlib.Path) -> None:
-    """The default path sits next to the .plt with the atom-tagged stem."""
+    """The default path sits next to the .plt, atom-tagged and timestamped."""
     plt = tmp_path / "sub" / "Pd_20K.plt"
     plt.parent.mkdir()
     plt.write_text("")
 
-    out = default_params_path(str(plt), 7)
+    out = default_params_path(str(plt), 7, STAMP)
 
-    assert out == str(tmp_path / "sub" / "Pd_20K_atom7_params.json")
+    assert out == str(tmp_path / "sub" / "Pd_20K_atom7_20261205T153350Z_params.json")
+
+
+def test_the_stamp_defaults_to_now_in_utc(tmp_path: pathlib.Path) -> None:
+    """Omitting the instant still yields a timestamped, sortable name."""
+    plt = tmp_path / "Pd.plt"
+
+    out = pathlib.Path(default_params_path(str(plt), 1)).name
+
+    assert re.fullmatch(r"Pd_atom1_\d{8}T\d{6}Z_params\.json", out)
+
+
+def test_the_stamp_is_shell_and_glob_safe(tmp_path: pathlib.Path) -> None:
+    """No ``:``, ``+``, ``.`` or space: the name survives a shell and a glob.
+
+    The payload stores ``2026-12-05T15:33:50+00:00``; a filename needs the same
+    instant in a form an operator can paste into a command without quoting.
+    """
+    name = pathlib.Path(default_params_path(str(tmp_path / "Pd.plt"), 1, STAMP)).name
+
+    assert re.fullmatch(r"[A-Za-z0-9._-]+", name), name
+    assert timestamp_slug(STAMP) == "20261205T153350Z"
+
+
+def test_the_stamp_sorts_chronologically() -> None:
+    """``ls`` lists a dataset's snapshots oldest-first, which is the point."""
+    stamps = [STAMP + timedelta(minutes=n) for n in (0, 2, 15, 90)]
+
+    slugs = [timestamp_slug(s) for s in stamps]
+
+    assert slugs == sorted(slugs)
+
+
+def test_a_naive_timestamp_is_treated_as_utc() -> None:
+    """A naive datetime is not silently interpreted in local time."""
+    naive = datetime(2026, 12, 5, 15, 33, 50)  # noqa: DTZ001 - naive on purpose
+    assert timestamp_slug(naive) == "20261205T153350Z"
+
+
+def test_a_non_utc_timestamp_is_renders_in_utc() -> None:
+    """The stamp is UTC regardless of the machine's zone, so it stays sortable."""
+    offset = datetime(2026, 12, 5, 10, 33, 50, tzinfo=timezone(timedelta(hours=-5)))
+
+    assert timestamp_slug(offset) == "20261205T153350Z"
+
+
+def test_saving_twice_never_overwrites(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The behaviour this naming exists for.
+
+    Snapshots are how an observation is reproduced, and a debugging session
+    saves several of them. The fixed name meant the second "Save Parameters"
+    click destroyed the first, so the earlier state could not be diffed or
+    re-opened.
+    """
+    plt = tmp_path / "Pd.plt"
+
+    first = unique_params_path(str(plt), 1, STAMP)
+    pathlib.Path(first).write_text("{}")
+    second = unique_params_path(str(plt), 1, STAMP)
+
+    assert first != second
+    assert pathlib.Path(second).name == "Pd_atom1_20261205T153350Z_2_params.json"
+    assert pathlib.Path(first).read_text() == "{}"
+
+
+def test_repeated_collisions_keep_counting_up(tmp_path: pathlib.Path) -> None:
+    """A burst of same-second saves gets 2, 3, 4 ... and keeps every file."""
+    plt = str(tmp_path / "Pd.plt")
+    written = []
+    for _ in range(4):
+        path = unique_params_path(plt, 1, STAMP)
+        pathlib.Path(path).write_text("{}")
+        written.append(path)
+
+    assert len(set(written)) == 4
+    assert [pathlib.Path(p).name for p in written[1:]] == [
+        "Pd_atom1_20261205T153350Z_2_params.json",
+        "Pd_atom1_20261205T153350Z_3_params.json",
+        "Pd_atom1_20261205T153350Z_4_params.json",
+    ]
+
+
+def test_a_later_second_gets_a_clean_name_again(tmp_path: pathlib.Path) -> None:
+    """The ``_2`` suffix is a same-second tiebreak, not a permanent shift."""
+    plt = str(tmp_path / "Pd.plt")
+    first = unique_params_path(plt, 1, STAMP)
+    pathlib.Path(first).write_text("{}")
+
+    later = unique_params_path(plt, 1, STAMP + timedelta(seconds=1))
+
+    assert pathlib.Path(later).name == "Pd_atom1_20261205T153351Z_params.json"
+
+
+def test_the_filename_stamp_matches_the_payload_stamp(
+    tmp_path: pathlib.Path,
+) -> None:
+    """One instant names the file and is recorded inside it.
+
+    Two separate ``now()`` calls would drift, and a snapshot whose name and
+    payload disagree cannot be matched to the session that produced it.
+    """
+    instant = snapshot_timestamp()
+
+    payload = save_params_to_dict(
+        _make_state(),
+        plt_path=str(tmp_path / "Pd.plt"),
+        atom_info=ATOM_INFO,
+        atom_num=1,
+        timestamp=instant,
+    )
+    name = pathlib.Path(default_params_path(str(tmp_path / "Pd.plt"), 1, instant)).name
+
+    assert timestamp_slug(instant) in name
+    assert payload["timestamp_utc"].startswith(instant.isoformat())
 
 
 def test_default_params_path_ignores_the_working_directory(
@@ -439,9 +562,9 @@ def test_default_params_path_ignores_the_working_directory(
     launch_dir.mkdir()
     monkeypatch.chdir(launch_dir)
 
-    out = default_params_path(str(plt), 1)
+    out = default_params_path(str(plt), 1, STAMP)
 
-    assert out == str(data_dir / "Pd_20K_atom1_params.json")
+    assert out == str(data_dir / "Pd_20K_atom1_20261205T153350Z_params.json")
     assert list(launch_dir.iterdir()) == []
 
 

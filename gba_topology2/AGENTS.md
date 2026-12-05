@@ -61,14 +61,17 @@ investigated.
    `uv run python gba_topology2/src/sphere_viewer.py <file>.plt`, set the
    controls that expose the problem, and observe it.
 2. **User clicks "Save Parameters"** (toolbar button). This writes
-   `<stem>_atom<N>_params.json` **next to the `.plt`** — i.e. into
+   `<stem>_atom<N>_<stamp>_params.json` (e.g. `Pd_atom1_20261205T153350Z_params.json`)
+   **next to the `.plt`** — i.e. into
    `../Data/PLT/`, not the workspace root — and echoes the absolute
    path to the terminal and to a confirmation chip in the drawer. The
    snapshot records every control, the run context (`.plt`, atom, field
    list), the view camera, and the derived metrics.
 3. **User describes the issue** and **points the agent at the exported
    params file** (the path the viewer echoed, typically
-   `../Data/PLT/<stem>_atom<N>_params.json`).
+   `../Data/PLT/<stem>_atom<N>_<stamp>_params.json`). The stamp is the save
+   instant in UTC, and a same-second collision gains a `_2`/`_3` suffix, so a
+   save never overwrites an earlier snapshot — keep every observation you make.
 4. **Agent investigates with `gba_topology2/diagnose_params.py`**, which
    re-runs the analysis subroutines headlessly from that JSON and diffs the
    recomputed metrics against the ones recorded at observation time.

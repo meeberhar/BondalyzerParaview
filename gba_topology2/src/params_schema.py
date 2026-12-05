@@ -63,6 +63,9 @@ __all__ = [
     "make_ridge_probe_stats",
     "make_trace_connector_stats",
     "save_params_to_dict",
+    "snapshot_timestamp",
+    "timestamp_slug",
+    "unique_params_path",
 ]
 
 
@@ -660,20 +663,89 @@ def make_trace_connector_stats(
 PARAM_CAMERA_SECTION = "camera"
 
 
-def default_params_path(plt_path: str, atom_num: int) -> str:
+def snapshot_timestamp() -> datetime:
+    """Return the instant a snapshot is being taken, in UTC.
+
+    Call this once per save and pass the result to both
+    :func:`save_params_to_dict` and :func:`default_params_path`, so the
+    filename and the ``timestamp_utc`` inside the file name the same instant.
+    """
+    return datetime.now(timezone.utc)
+
+
+def timestamp_slug(when: datetime) -> str:
+    """Render a snapshot instant as a filesystem-safe, sortable stamp.
+
+    ``2026-12-05T15:33:50.123456+00:00`` is what the payload stores; a filename
+    needs the same instant without the characters that hurt a shell (``:``,
+    ``+``, ``.``). Digits plus a trailing ``Z`` sort chronologically, so
+    ``ls`` lists a dataset's snapshots oldest-first.
+
+    Args:
+        when: The snapshot instant. A naive datetime is treated as UTC.
+
+    Returns:
+        ``YYYYMMDDTHHMMSSZ``, e.g. ``20261205T153350Z``.
+    """
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def default_params_path(
+    plt_path: str, atom_num: int, timestamp: datetime | None = None
+) -> str:
     """Return the default output path for a saved parameter snapshot.
+
+    The name carries a timestamp so a save never overwrites an earlier one:
+    snapshots are how an observation is reproduced, and the second "Save
+    Parameters" click in a debugging session used to destroy the first. The
+    stamp is the same instant the payload records in ``timestamp_utc`` when the
+    caller passes one, so a file on disk and the session that produced it can
+    always be matched.
 
     Args:
         plt_path: Path to the .plt file the viewer was launched with.
         atom_num: Target atom number (1-based).
+        timestamp: Instant to name the file with. Defaults to now, in UTC.
 
     Returns:
-        ``<plt_dir>/<plt_stem>_atom<atom_num>_params.json``.
+        ``<plt_dir>/<plt_stem>_atom<atom_num>_<stamp>_params.json``, beside the
+        .plt. The directory is not created.
     """
+    when = snapshot_timestamp() if timestamp is None else timestamp
     abs_plt = os.path.abspath(plt_path)
     directory = os.path.dirname(abs_plt)
     stem = os.path.splitext(os.path.basename(abs_plt))[0]
-    return os.path.join(directory, f"{stem}_atom{atom_num}_params.json")
+    return os.path.join(
+        directory, f"{stem}_atom{atom_num}_{timestamp_slug(when)}_params.json"
+    )
+
+
+def unique_params_path(plt_path: str, atom_num: int, timestamp: datetime) -> str:
+    """Return a snapshot path that does not clobber an existing file.
+
+    A second-resolution stamp collides when two snapshots are saved inside the
+    same second, which is exactly the rapid A/B iteration the viewer is used
+    for. The first collision gains a ``_2`` suffix, then ``_3``, and so on.
+
+    Args:
+        plt_path: Path to the .plt file the viewer was launched with.
+        atom_num: Target atom number (1-based).
+        timestamp: Instant to name the file with.
+
+    Returns:
+        :func:`default_params_path` for ``timestamp``, with a ``_<n>`` suffix
+        inserted before ``_params.json`` until the path is unused.
+    """
+    base = default_params_path(plt_path, atom_num, timestamp)
+    candidate = base
+    head = base[: -len("_params.json")]
+    suffix = 2
+    while os.path.exists(candidate):
+        candidate = f"{head}_{suffix}_params.json"
+        suffix += 1
+    return candidate
 
 
 def _coerce_bool(key: str, raw: Any) -> bool:
@@ -755,6 +827,7 @@ def save_params_to_dict(
     atom_num: int,
     camera: CameraState | None = None,
     camera_center: tuple[float, float, float] | None = None,
+    timestamp: datetime | None = None,
 ) -> dict[str, Any]:
     """Snapshot every editable viewer control plus context and metrics.
 
@@ -778,6 +851,9 @@ def save_params_to_dict(
         camera_center: The world-frame nucleus the camera was captured
             around. Required when ``camera`` is given, so the camera can be
             re-based when it is restored against a different atom.
+        timestamp: Instant recorded as ``timestamp_utc``. Pass the same value
+            given to :func:`default_params_path` so the filename and the file's
+            own stamp agree. Defaults to now, in UTC.
 
     Returns:
         Schema-versioned export dict with keys: schema_version, tool,
@@ -851,7 +927,9 @@ def save_params_to_dict(
     payload: dict[str, Any] = {
         "schema_version": PARAMS_SCHEMA_VERSION,
         "tool": "gba_topology2.sphere_viewer",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": (
+            snapshot_timestamp() if timestamp is None else timestamp
+        ).isoformat(),
         "params": {"bools": bools, "floats": floats, "strings": strings},
         "context": context,
         "derived_metrics": metrics,
