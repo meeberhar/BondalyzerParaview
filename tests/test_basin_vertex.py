@@ -1,0 +1,610 @@
+"""Unit tests for the Basin Vertex Targeting subroutine (Basin Locator Step 4).
+
+The rule under test: every launch branch designates the nearest same-polarity
+extremum lying in the direction the seed points at. Distance from the saddle is
+the PRINCIPAL determinant; when the two nearest are tied on distance, the
+separation from the launch great arc decides; when neither separates them, the
+target is reported ambiguous.
+
+Every fixture is a unit sphere with the saddle at the north pole, so a branch
+at azimuth phi is the meridian phi and a target at colatitude t on that meridian
+has distance t from the saddle, along-track (t - RING_DEG) from the port, and
+cross-track 0. The frame tests run the same geometry offset from the origin and
+require identical answers, because Pd_20K sits at the origin and hides any
+centred/world mixup.
+"""
+
+import math
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from gba_topology2.src.basin_vertex import (
+    DIRECTION_CONE_DEG,
+    POOL_SIZE,
+    TIE_MARGIN_DEG,
+    VERTEX_STATUSES,
+    VertexTarget,
+    designate_basin_vertices,
+    prepare_vertex_pool,
+    rank_branch_targets,
+    summarize_vertex_targets,
+    vertex_target_from_state_dict,
+    vertex_target_to_state_dict,
+)
+from gba_topology2.src.max_connection import (
+    ARC_SAMPLES,
+    ConnectionTarget,
+)
+from gba_topology2.src.saddle_launch import LaunchBranch, SaddleLaunchSeed
+from gba_topology2.src.sphere_frame import angular_distance, to_global, unit
+
+R = 1.0
+CENTER = (2.0, -1.5, 0.8)
+# Excision ring radius used by the fixtures: small, so a target on the branch's
+# own meridian at colatitude t has along-track (t - RING_DEG) from the port.
+RING_DEG = 3.0
+
+
+def _pt(
+    colat_deg: float, az_deg: float, radius: float = R
+) -> tuple[float, float, float]:
+    """Point on the sphere at a colatitude from +z and an azimuth from +x."""
+    t = math.radians(colat_deg)
+    p = math.radians(az_deg)
+    return (
+        radius * math.sin(t) * math.cos(p),
+        radius * math.sin(t) * math.sin(p),
+        radius * math.cos(t),
+    )
+
+
+def _branch(
+    index: int,
+    az_deg: float,
+    kind: str = "ascent",
+    ring_deg: float = RING_DEG,
+) -> LaunchBranch:
+    """A branch whose port sits at (ring_deg, az_deg) from the pole."""
+    pos = np.array(_pt(ring_deg, az_deg), dtype=np.float64)
+    origin = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    tangent = pos - float(np.dot(pos, origin)) * origin
+    tangent /= float(np.linalg.norm(tangent))
+    return LaunchBranch(
+        kind=kind,
+        sector_index=index,
+        tangent_direction=(float(tangent[0]), float(tangent[1]), float(tangent[2])),
+        launch_position=(float(pos[0]), float(pos[1]), float(pos[2])),
+        sector_width_rad=math.radians(60.0),
+        sector_centroid_value=1.0,
+    )
+
+
+def _seed(
+    saddle_id: str = "SAD_1",
+    n_ascent: int = 2,
+    n_descent: int = 2,
+    position: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    index_agrees: bool = True,
+) -> SaddleLaunchSeed:
+    """A k-gon saddle with branches evenly spaced in azimuth.
+
+    Ascent branches land at azimuths 0, 180 (k=2) or 0, 120, 240 (k=3); the
+    descent branches interleave them, exactly as the cyclic-link sector scan
+    produces them.
+    """
+    ascent = [_branch(i, 360.0 * i / n_ascent, "ascent") for i in range(n_ascent)]
+    descent = [
+        _branch(i, 360.0 * (i + 0.5) / n_descent, "descent") for i in range(n_descent)
+    ]
+    return SaddleLaunchSeed(
+        saddle_id=saddle_id,
+        saddle_position=position,
+        saddle_value=0.5,
+        vertex_id=-1,
+        multiplicity=max(n_ascent, n_descent) - 1,
+        fold_order=max(n_ascent, n_descent),
+        index_agrees=index_agrees,
+        ascent_branches=ascent,
+        descent_branches=descent,
+        ring_radius_rad=math.radians(RING_DEG),
+    )
+
+
+def _target(
+    cp_id: str,
+    polarity: str,
+    colat_deg: float,
+    az_deg: float = 0.0,
+    value: float = 0.0,
+) -> ConnectionTarget:
+    """A pool entry at a spherical position (a point target; no disc needed)."""
+    return ConnectionTarget(
+        cp_id=cp_id,
+        polarity=polarity,
+        position=np.array(_pt(colat_deg, az_deg), dtype=np.float64),
+        value=value,
+    )
+
+
+def _max(cp_id: str, colat_deg: float, az_deg: float = 0.0) -> ConnectionTarget:
+    return _target(cp_id, "maximum", colat_deg, az_deg, value=2.0)
+
+
+def _min(cp_id: str, colat_deg: float, az_deg: float = 0.0) -> ConnectionTarget:
+    return _target(cp_id, "minimum", colat_deg, az_deg, value=-2.0)
+
+
+def _rank(
+    pool: list[ConnectionTarget],
+    branch_index: int = 0,
+    kind: str = "ascent",
+    az_deg: float = 0.0,
+    **kwargs: object,
+) -> VertexTarget:
+    """Rank one ascent (or descent) branch at azimuth ``az_deg`` against a pool."""
+    seed = _seed()
+    branch = _branch(branch_index, az_deg, kind)
+    prepared = prepare_vertex_pool(pool, None)
+    return rank_branch_targets(
+        seed=seed,
+        branch=branch,
+        branch_index=branch_index,
+        prepared=prepared,
+        sphere_radius=R,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+# --- the distance parameter is principal --------------------------------------
+
+
+def test_clear_nearest_wins_on_distance_alone() -> None:
+    """A 40 deg gap is a decision, not a coin flip: distance names the target."""
+    target = _rank([_max("MAX_NEAR", 20.0), _max("MAX_FAR", 60.0)])
+
+    assert target.target_id == "MAX_NEAR"
+    assert target.status == "unique"
+    assert target.decider == "distance"
+    assert target.distance_deg == pytest.approx(20.0, abs=1e-6)
+    assert target.runner_up_id == "MAX_FAR"
+    assert target.tie_margin_deg == pytest.approx(40.0, abs=1e-6)
+
+
+def test_distance_beats_a_target_the_seed_points_at_more_directly() -> None:
+    """The nearer extremum wins even when the seed aims harder at the far one.
+
+    This is the request's ordering made explicit: distance is principal, and
+    separation is only consulted on a tie. MAX_WIDE is 10 deg away and 10 deg
+    off the arc; MAX_STRAIGHT is 40 deg away and dead on the arc.
+    """
+    target = _rank(
+        [
+            _max("MAX_WIDE", 10.0, 10.0),
+            _max("MAX_STRAIGHT", 40.0, 0.0),
+        ]
+    )
+
+    assert target.target_id == "MAX_WIDE"
+    assert target.status == "unique"
+    assert target.cross_track_deg == pytest.approx(
+        math.degrees(
+            math.asin(math.sin(math.radians(10.0)) * math.sin(math.radians(10.0)))
+        ),
+        abs=1e-6,
+    )
+
+
+def test_only_the_nearest_pool_size_candidates_are_pooled() -> None:
+    """The pool is the first POOL_SIZE, and the record says how big it was."""
+    pool = [_max(f"MAX_{i:02d}", 10.0 + 5.0 * i) for i in range(POOL_SIZE + 2)]
+    target = _rank(pool)
+
+    assert target.n_candidates == POOL_SIZE
+    assert len(target.pool) == POOL_SIZE
+    assert [c.cp_id for c in target.pool] == ["MAX_00", "MAX_01", "MAX_02", "MAX_03"]
+
+
+# --- separation decides the tie ----------------------------------------------
+
+
+def test_tie_on_distance_is_broken_by_separation_from_the_great_arc() -> None:
+    """Two minima 0.5 deg apart in distance: the one the seed aims at wins."""
+    target = _rank(
+        [
+            _max("MAX_ON_AXIS", 20.5, 10.0),
+            _max("MAX_AIMED", 20.0, 0.0),
+        ]
+    )
+
+    assert target.tie_margin_deg is not None
+    assert target.tie_margin_deg < TIE_MARGIN_DEG
+    assert target.target_id == "MAX_AIMED"
+    assert target.status == "tie_broken"
+    assert target.decider == "separation"
+    assert target.cross_track_deg == pytest.approx(0.0, abs=1e-9)
+
+
+def test_tie_broken_by_separation_survives_pool_order() -> None:
+    """The winner depends on the candidate SET, not the caller's list order."""
+    pool = [_max("MAX_ON_AXIS", 20.5, 10.0), _max("MAX_AIMED", 20.0, 0.0)]
+    forward = _rank(pool)
+    backward = _rank(list(reversed(pool)))
+
+    assert forward.target_id == backward.target_id
+    assert forward.status == backward.status
+
+
+def test_indistinguishable_on_both_parameters_is_ambiguous() -> None:
+    """Mirror-symmetric candidates: neither distance nor separation separates them."""
+    target = _rank([_max("MAX_A", 20.0, 12.0), _max("MAX_B", 20.0, -12.0)])
+
+    assert target.status == "ambiguous"
+    assert target.decider == "separation"
+    # Deterministic: the id order decides, and it decides the same way twice.
+    assert target.target_id == "MAX_A"
+    assert _rank([_max("MAX_B", 20.0, -12.0), _max("MAX_A", 20.0, 12.0)]).target_id == (
+        "MAX_A"
+    )
+
+
+def test_status_set_is_the_documented_four() -> None:
+    """The card and the export both switch on this tuple; it must not drift."""
+    assert VERTEX_STATUSES == ("unique", "tie_broken", "ambiguous", "no_target")
+
+
+# --- the direction gate -------------------------------------------------------
+
+
+def test_extremum_behind_the_port_is_not_a_candidate() -> None:
+    """The nearest minimum is not the target when the seed points away from it.
+
+    MIN_BEHIND sits at colatitude 1 deg, INSIDE the excision ring, so the ray's
+    along-track to it is negative. It is the closest minimum on the sphere and
+    it is not in the general direction of the seed.
+    """
+    target = _rank(
+        [_min("MIN_BEHIND", 1.0, 0.0), _min("MIN_AHEAD", 30.0, 0.0)], kind="descent"
+    )
+
+    assert target.target_id == "MIN_AHEAD"
+    assert [c.cp_id for c in target.pool] == ["MIN_AHEAD"]
+
+
+def test_extremum_outside_the_forward_cone_is_not_a_candidate() -> None:
+    """The cone gate is what makes this "in that direction", not "nearest"."""
+    # cross-track = asin(sin(60) * sin(60)) = 48.6 deg, outside the 45 deg cone.
+    wide = _max("MAX_WIDE", 60.0, 60.0)
+    assert (
+        math.degrees(
+            math.asin(math.sin(math.radians(60.0)) * math.sin(math.radians(60.0)))
+        )
+        > DIRECTION_CONE_DEG
+    )
+
+    target = _rank([wide])
+    assert target.status == "no_target"
+    assert target.target_id is None
+    assert target.n_candidates == 0
+
+
+def test_cone_gate_is_configurable() -> None:
+    """Widening the cone admits the wide candidate; the rule itself is unchanged."""
+    wide = _max("MAX_WIDE", 60.0, 60.0)
+    assert _rank([wide], cone_deg=60.0).target_id == "MAX_WIDE"
+
+
+# --- polarity -----------------------------------------------------------------
+
+
+def test_ascent_targets_maxima_and_descent_targets_minima() -> None:
+    """Every launch seed is associated with either a maximum or a minimum."""
+    pool = [_max("MAX_1", 25.0), _min("MIN_1", 25.0), _target("SAD_9", "saddle", 25.0)]
+
+    up = _rank(pool, kind="ascent")
+    down = _rank(pool, kind="descent")
+
+    assert up.target_id == "MAX_1"
+    assert up.polarity == "maximum"
+    assert down.target_id == "MIN_1"
+    assert down.polarity == "minimum"
+
+
+def test_branch_with_no_candidate_of_its_polarity_has_no_target() -> None:
+    """A saddle ringed only by minima has no maximum vertices; say so, don't guess."""
+    target = _rank([_min("MIN_1", 20.0), _min("MIN_2", 25.0)], kind="ascent")
+
+    assert target.status == "no_target"
+    assert target.target_id is None
+    assert target.arc_points == ()
+    assert not target.has_target
+
+
+def test_the_saddle_itself_is_never_its_own_target() -> None:
+    """A saddle in the pool with the seed's id is excluded, not ranked."""
+    pool = [_target("SAD_1", "maximum", 5.0, 0.0, value=0.5), _max("MAX_1", 25.0)]
+    assert _rank(pool).target_id == "MAX_1"
+
+
+def test_degenerate_saddle_at_the_centre_has_no_target() -> None:
+    """A saddle at the nucleus has no radial, so no arc and no verdict."""
+    seed = replace(_seed(), saddle_position=(0.0, 0.0, 0.0))
+    target = rank_branch_targets(
+        seed=seed,
+        branch=_branch(0, 0.0),
+        branch_index=0,
+        prepared=prepare_vertex_pool([_max("MAX_1", 25.0)], None),
+        sphere_radius=R,
+    )
+    assert target.status == "no_target"
+
+
+# --- the arc ------------------------------------------------------------------
+
+
+def test_arc_is_a_great_circle_on_the_sphere_from_saddle_to_target() -> None:
+    """The drawn vertex arc starts at the saddle, ends at the target, stays on R."""
+    target = _rank([_max("MAX_1", 40.0)])
+    pts = np.asarray(target.arc_points, dtype=np.float64)
+
+    assert len(pts) == ARC_SAMPLES + 1
+    assert np.linalg.norm(pts, axis=1) == pytest.approx(R, abs=1e-9)
+    assert pts[0] == pytest.approx(np.array([0.0, 0.0, 1.0]), abs=1e-9)
+    assert pts[-1] == pytest.approx(np.asarray(_pt(40.0, 0.0)), abs=1e-9)
+    # Every sample lies on the meridian the target is on: a great circle, not a
+    # chord sagging through the sphere.
+    assert np.allclose(pts[:, 1], 0.0, atol=1e-12)
+
+
+def test_antipodal_target_degenerates_to_the_chord() -> None:
+    """No unique geodesic to the antipode, so the honest two-point drawing."""
+    target = _rank([_max("MAX_ANTIPODE", 180.0)])
+    assert len(target.arc_points) == 2
+
+
+def test_extremum_inside_the_excision_ring_is_not_a_candidate() -> None:
+    """The degenerate core is not a vertex: the ray starts ON the ring.
+
+    MAX_CORE sits at colatitude 0.0001, deep inside the 3 deg ring, so its
+    along-track from the port is negative. It is the closest maximum on the
+    sphere and it is not a candidate -- the same rule Step 3 uses, for the same
+    reason: the field inside the boundary is the noise the boundary exists to
+    exclude.
+    """
+    target = _rank([_max("MAX_CORE", 0.0001), _max("MAX_OUTSIDE", 12.0)])
+
+    assert [c.cp_id for c in target.pool] == ["MAX_OUTSIDE"]
+    assert target.target_id == "MAX_OUTSIDE"
+
+
+# --- frame invariance ---------------------------------------------------------
+
+
+def test_offset_nucleus_gives_identical_verdicts_and_world_arcs() -> None:
+    """The rule is frame-independent, and the arcs come back in the caller's frame.
+
+    The frame contract is Step 3's: the SEEDS are centred (the ray normalises
+    raw positions, which is only a radial in the centred frame) and the POOL
+    carries the caller's world positions, mapped in by ``center``. The arcs are
+    emitted back out into the caller's frame.
+    """
+    pool_centred = [_max("MAX_NEAR", 20.0), _max("MAX_FAR", 60.0)]
+    pool_world = [
+        ConnectionTarget(
+            cp_id=t.cp_id,
+            polarity=t.polarity,
+            position=np.array(
+                to_global(np.asarray(t.position), CENTER), dtype=np.float64
+            ),
+            value=t.value,
+        )
+        for t in pool_centred
+    ]
+
+    in_world = rank_branch_targets(
+        seed=_seed(),
+        branch=_branch(0, 0.0),
+        branch_index=0,
+        prepared=prepare_vertex_pool(pool_world, CENTER),
+        sphere_radius=R,
+        center=CENTER,
+    )
+    in_centred = _rank(pool_centred)
+
+    assert in_world.target_id == in_centred.target_id
+    assert in_world.distance_deg == pytest.approx(in_centred.distance_deg, abs=1e-9)
+    assert in_world.cross_track_deg == pytest.approx(
+        in_centred.cross_track_deg, abs=1e-9
+    )
+    # The arc is emitted in the caller's (world) frame: the endpoint is the
+    # target's world position, on the sphere of radius R about CENTER.
+    end = np.asarray(in_world.arc_points[-1], dtype=np.float64)
+    assert end == pytest.approx(np.asarray(_pt(20.0, 0.0)) + np.array(CENTER), abs=1e-9)
+    start = np.asarray(in_world.arc_points[0], dtype=np.float64)
+    assert start == pytest.approx(
+        np.array([0.0, 0.0, 1.0]) + np.array(CENTER), abs=1e-9
+    )
+
+
+# --- the batch API ------------------------------------------------------------
+
+
+def test_simple_saddle_designates_two_maxima_and_two_minima() -> None:
+    """k=2: two ascent vertices and two descent vertices, one per branch."""
+    pool = [
+        _max("MAX_E", 25.0, 0.0),
+        _max("MAX_W", 25.0, 180.0),
+        _min("MIN_N", 25.0, 90.0),
+        _min("MIN_S", 25.0, 270.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+
+    assert len(rows) == 4
+    assert [r.kind for r in rows] == ["ascent", "ascent", "descent", "descent"]
+    assert [r.branch_index for r in rows] == [0, 1, 0, 1]
+    assert sorted(r.target_id or "" for r in rows if r.kind == "ascent") == [
+        "MAX_E",
+        "MAX_W",
+    ]
+    assert sorted(r.target_id or "" for r in rows if r.kind == "descent") == [
+        "MIN_N",
+        "MIN_S",
+    ]
+    assert all(r.status == "unique" for r in rows)
+
+
+def test_monkey_saddle_designates_three_and_three() -> None:
+    """k=3: the same rule, three ascent vertices and three descent vertices."""
+    pool = [_max(f"MAX_{i}", 25.0, 360.0 * i / 3) for i in range(3)] + [
+        _min(f"MIN_{i}", 25.0, 360.0 * (i + 0.5) / 3) for i in range(3)
+    ]
+    rows = designate_basin_vertices(
+        [_seed(n_ascent=3, n_descent=3)], pool, sphere_radius=R
+    )
+
+    assert len(rows) == 6
+    assert sum(1 for r in rows if r.kind == "ascent") == 3
+    assert sum(1 for r in rows if r.kind == "descent") == 3
+    assert all(r.has_target for r in rows)
+
+
+def test_rows_are_ordered_by_seed_then_branch() -> None:
+    """The join key (saddle_id, branch_index, kind) is stable across rebuilds."""
+    seeds = [_seed("SAD_A"), _seed("SAD_B")]
+    rows = designate_basin_vertices(seeds, [_max("MAX_1", 25.0)], sphere_radius=R)
+
+    assert [(r.saddle_id, r.kind, r.branch_index) for r in rows] == [
+        ("SAD_A", "ascent", 0),
+        ("SAD_A", "ascent", 1),
+        ("SAD_A", "descent", 0),
+        ("SAD_A", "descent", 1),
+        ("SAD_B", "ascent", 0),
+        ("SAD_B", "ascent", 1),
+        ("SAD_B", "descent", 0),
+        ("SAD_B", "descent", 1),
+    ]
+
+
+def test_provisional_seed_marks_its_rows_unverified() -> None:
+    """The ring's verdict travels with the vertex, as it does on Step 3."""
+    rows = designate_basin_vertices(
+        [_seed(index_agrees=False)], [_max("MAX_1", 25.0)], sphere_radius=R
+    )
+    assert all(not r.verified for r in rows)
+
+
+def test_pool_order_does_not_change_the_table() -> None:
+    """Determinism: shuffling the pool cannot move a vertex."""
+    pool = [
+        _max("MAX_A", 20.0, 8.0),
+        _max("MAX_B", 20.4, 1.0),
+        _min("MIN_C", 22.0, 180.0),
+    ]
+    forward = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    backward = designate_basin_vertices(
+        [_seed()], list(reversed(pool)), sphere_radius=R
+    )
+
+    assert [r.target_id for r in forward] == [r.target_id for r in backward]
+    assert [r.status for r in forward] == [r.status for r in backward]
+
+
+# --- the summary --------------------------------------------------------------
+
+
+def test_summary_counts_statuses_deciders_and_unresolved_rows() -> None:
+    """The card reads counts, not the table; every branch must be counted once."""
+    rows = [
+        _rank([_max("MAX_NEAR", 20.0), _max("MAX_FAR", 60.0)]),
+        _rank(
+            [_max("MAX_ON_AXIS", 20.5, 10.0), _max("MAX_AIMED", 20.0, 0.0)],
+            branch_index=1,
+        ),
+        _rank([_max("MAX_A", 20.0, 12.0), _max("MAX_B", 20.0, -12.0)]),
+        _rank([_min("MIN_1", 20.0)], kind="descent"),
+        _rank([], kind="ascent"),
+    ]
+    stats = summarize_vertex_targets(rows)
+
+    assert stats["n_branches"] == 5
+    # Row 1 (clear nearest) and row 4 (the only minimum in the cone -- a pool
+    # of one has no runner-up, so distance decides it outright) are unique.
+    assert stats["n_unique"] == 2
+    assert stats["n_tie_broken"] == 1
+    assert stats["n_ambiguous"] == 1
+    assert stats["n_no_target"] == 1
+    assert stats["n_targeted"] == 4
+    assert stats["n_by_distance"] == 2
+    assert stats["n_by_separation"] == 2
+    assert stats["n_ascent"] == 4
+    assert stats["n_descent"] == 1
+    assert stats["n_saddles"] == 1
+    assert stats["mean_distance_deg"] == pytest.approx(20.0, abs=1e-6)
+    assert stats["max_distance_deg"] == pytest.approx(20.0, abs=1e-6)
+    # The mirror-symmetric row has two candidates at the SAME distance, so the
+    # smallest margin in the table is exactly zero -- the number that says the
+    # field did not separate them.
+    assert stats["min_tie_margin_deg"] == pytest.approx(0.0, abs=1e-12)
+    # Every unresolved branch is attributable by (saddle, branch) id.
+    assert {u["status"] for u in stats["unresolved"]} == {"ambiguous", "no_target"}
+    assert all(u["id"].startswith("SAD_1/") for u in stats["unresolved"])
+
+
+def test_summary_of_an_empty_table_is_zeros_not_nan() -> None:
+    """A field with no seeded saddles must not divide by zero."""
+    stats = summarize_vertex_targets([])
+    assert stats["n_branches"] == 0
+    assert stats["mean_distance_deg"] == 0.0
+    assert stats["max_separation_deg"] == 0.0
+    assert stats["unresolved"] == []
+
+
+# --- the export round trip ----------------------------------------------------
+
+
+def test_state_dict_round_trips_a_targeted_row() -> None:
+    """A saved snapshot redraws the same arcs and reports the same numbers."""
+    row = _rank([_max("MAX_NEAR", 20.0), _max("MAX_FAR", 60.0)])
+    back = vertex_target_from_state_dict(vertex_target_to_state_dict(row))
+
+    assert back.target_id == row.target_id
+    assert back.status == row.status
+    assert back.decider == row.decider
+    assert back.distance_deg == pytest.approx(row.distance_deg or 0.0, abs=1e-12)
+    assert back.tie_margin_deg == pytest.approx(row.tie_margin_deg or 0.0, abs=1e-12)
+    assert np.asarray(back.arc_points) == pytest.approx(
+        np.asarray(row.arc_points), abs=1e-12
+    )
+    assert [c.cp_id for c in back.pool] == [c.cp_id for c in row.pool]
+    assert back.verified == row.verified
+
+
+def test_state_dict_round_trips_a_no_target_row() -> None:
+    """A null target is a legitimate stored value, not a row to drop."""
+    row = _rank([_min("MIN_1", 20.0)], kind="ascent")
+    back = vertex_target_from_state_dict(vertex_target_to_state_dict(row))
+
+    assert back.target_id is None
+    assert back.status == "no_target"
+    assert back.distance_deg is None
+    assert back.arc_points == ()
+
+
+def test_state_dict_is_json_safe() -> None:
+    """The exporter json.dumps()s the metrics, so no numpy scalars may survive."""
+    import json
+
+    row = _rank([_max("MAX_NEAR", 20.0), _max("MAX_FAR", 60.0)])
+    json.dumps(vertex_target_to_state_dict(row))
+
+
+def test_arc_endpoints_are_the_saddle_and_the_target_unit_radials() -> None:
+    """The arc's own geometry is the record's claim; check it, not a constant."""
+    row = _rank([_max("MAX_1", 37.0, 15.0)])
+    start = unit(np.asarray(row.arc_points[0], dtype=np.float64))
+    end = unit(np.asarray(row.arc_points[-1], dtype=np.float64))
+    assert start is not None and end is not None
+    assert math.degrees(angular_distance(start, end)) == pytest.approx(
+        row.distance_deg or 0.0, abs=1e-6
+    )
