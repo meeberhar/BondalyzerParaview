@@ -5443,3 +5443,143 @@ behaviour it is for).
 shell-safety, chronological sorting, naive and offset instants, the no-overwrite
 guarantee, the `_2`/`_3`/`_4` cascade, the clean name after a second, and
 filename/payload stamp agreement.
+
+---
+
+## 2026-12-06 — The connection matrix must be planar, so a crossing is a bug we can now name
+
+**Where this came from.** The operator's workflow is: import a `.plt`, pick a
+field, tune Steps 1-6 until the topology is acceptable, then *Show launch seeds*,
+then *Gradient Path Connectors*. Stepping through `Pd_06_10k_rotated_system` with
+*Vertex targets* on, they saw by eye what no tool could tell them: two connectors
+crossing in the middle of a large flat region, with no critical point there. Their
+instruction was explicit and narrow — **flag it, do not repair it**:
+
+> so for the moment don't get preoccupied with trying to fix a system with
+> crossing connections. We will just flag it and decide what to do in the future.
+
+**Why planarity is a theorem, not a heuristic.** On `S^2` the Morse-Smale complex
+of a gradient field *is* a cell decomposition: maxima and minima are the 0-cells,
+saddles the 0-cells where the stable and unstable manifolds meet, and each
+separatrix is a 1-cell bounding two 2-cells. Two 1-cells of a cell decomposition
+cannot cross in their interiors — if they do, the graph is not the 1-skeleton of
+any cell decomposition, so it is not the complex of any gradient field. That is
+what makes the check worth writing: a crossing is not "the trace went wrong", it
+contradicts the topology the operator spent six steps establishing. The same
+theorem gives a free global check, Euler's: `V - E + F = 2`.
+
+Two facts from the operator's framing shaped the design:
+
+1. The **real** field is smooth and does have a gradient path between every
+   maximum and the saddles it claims. The **computed** field is noisy, condensed
+   and excised, and may not. So the trace's job under a settled topology is
+   *rendering*, not discovery, and a trace that misses is evidence against the
+   trace.
+2. The connection matrix is currently derived only from launch seeds. Adding the
+   full ascending/descending target sets gives a second, independent constraint —
+   planarity — which is exactly this module.
+
+**The test is projective, so there is no frame problem.** `arc_points` in a
+params snapshot are world frame; the sphere centre is a 1.5e-5 nudge off the
+origin on this dataset. A great circle through two points is the plane spanned by
+them, and every quantity used — the normal `cross(a, b)`, the candidate
+`+/- normalize(cross(n_a, n_b))`, the containment signs, the tangent angle — is
+invariant under translation and scaling of the whole configuration. So the module
+consumes `arc_points` as-is. No `centred_targets`, no radius, no centre. A test
+translates by `(12.5, -3.25, 7.0)` and scales by 2.75 and gets the same crossing.
+
+**Containment: linear, not arccos.** `p` lies on the segment `a -> b` of the
+circle with normal `n` iff `dot(cross(n, a), p) >= 0` *and* `dot(cross(n, p), b)
+>= 0`. Both are linear in `p`, so the whole M x N candidate grid is two `einsum`
+products, and neither expression degenerates near the antipode. My first attempt
+used the triangle equality `d(a,p) + d(p,b) <= span + tol`; it is dimensionally
+delicate, it needs three arccos per candidate, and it threw
+`ValueError: too many values to unpack` on the real data before I replaced it.
+
+**Degenerate segments are dropped, not tolerated.** A segment whose endpoints
+coincide has no normal; one whose endpoints are antipodal has no *unique* great
+circle. Both can only generate false positives, so `_segment_normals` drops them
+and returns the keep-mask, which the caller uses to slice its endpoint arrays and
+to map a reported segment index back to a polyline index.
+
+**Three exclusions, and this is the part that matters.** A naive crossing test on
+real data is worthless because it drowns in true positives. The categories:
+
+- `shared_vertex` — arcs incident to a common vertex meet *at* that vertex. Excluded
+  within `DEFAULT_ENDPOINT_TOL_DEG = 1.0`. All four endpoint pairings are checked
+  (source-source, target-target, and both cross pairings), because the module is
+  written for an arbitrary graph on the sphere, not only for saddle-to-extremum
+  arcs. The octahedron test is what caught the original source-source/target-target
+  omission: it lit up with 14 false crossings until the cross pairings were added.
+- `grazing` — intersection angle below `DEFAULT_MIN_ANGLE_DEG = 5.0`. The connectors
+  are geodesic approximations of curved crests, so a shallow meeting is likely the
+  bow artifact, not a crossing. 5 deg is a couple of mesh pitches on the Pd
+  datasets (`mesh_pitch_deg = 2.33`).
+- `through_vertex` — a crossing near an endpoint of exactly **one** arc. That is an
+  occlusion failure: an edge running into a critical point it does not claim. It is
+  a *different* real finding, so it is reported separately, and it takes precedence
+  over `grazing` — labelling it "shallow" would bury an actionable failure in the
+  artifact bucket.
+
+Arcs sharing **both** endpoints (parallel branches, `basin_loop`'s LENS) are skipped
+outright: they coincide along their whole length, so they have no isolated
+intersection. Transits are **flagged, not excluded** — `transited_ids` names the
+regions a straight carried line bridges, and the snapshot does not export region
+geometry, so the crossing cannot be localised onto the bridge.
+
+**The resolved-only split is the headline, and it is the whole story.** An
+`occluded` row's `arc_points` is a straight stub to whatever blocked it, not a
+separatrix. Its crossings are artifacts of drawing an edge the pipeline refused to
+commit to. So the report separates them, and on the operator's worst case:
+
+```
+chi   = 16 min - 44 sad + 30 max = 2  OK
+graph = V 90 - E 176 + F 88 = 2
+descent: 88 arcs
+  crossing 56  grazing 0  through-vertex 4  (on a transit: 0)
+  angles: min 22.8 deg, median 78.6 deg, over 40 arcs
+  among RESOLVED arcs only: 64/88 arcs -> 0 crossing(s)  <-- matrix is PLANAR
+ascent: 88 arcs
+  crossing 0  grazing 0  through-vertex 0
+  among RESOLVED arcs only: 88/88 arcs -> 0 crossing(s)  <-- matrix is PLANAR
+```
+
+Every one of the 56 involves an unresolved arc, and all 24 occluded branches are
+implicated; the 64 committed arcs are perfectly planar. The angles are 23-88 deg
+(median 78.6), and every crossing is 11-20 deg from the nearest critical point, so
+none is a vertex artifact. The pattern is 8-fold symmetric — the coordinates come
+in `+/-` pairs, which is the crystal. **The operator's eye was right, and the
+diagnosis is precise: the crossings are not in the topology, they are in the 24
+branches the pipeline refused to resolve.** The flat region produces occlusions,
+and drawing an occlusion as a straight stub is what crosses. The ascent matrix is
+clean, and its two odd-degree maxima (`MAX_9277`, `MAX_9279`, degree 3) are
+legitimate — a maximum may have three ascending separatrices.
+
+The 4 `through_vertex` findings are the second real result: three of them are
+`SAD_9584`/`SAD_9587` stubs landing on committed arcs at 64 deg, i.e. edges running
+into regions they do not claim.
+
+**What this buys the targeting work.** The operator's plan — take all descending
+paths, get basins with one maximum in the centre ringed by a min-saddle-min loop,
+then complete the loop edges with a great circle where the seed aligns with the
+target and gradient following where it does not — needs a connection matrix it can
+trust. This is the gate that says so, and it runs *before* the tracing, which is
+where the operator asked for it. A trace that misses its target is now
+distinguishable from a matrix that was never planar.
+
+**Deliberately not done.** No repair, no planarity enforcement, no re-routing, no
+crossing resolution. Flag only, as instructed. Also out: wiring `basin_loop` into
+the viewer, the angle-gated trace skip, `target_id` as a preferred capture in
+`trace_uphill`/`trace_downhill`, the maximin/MaxST path, and narrowing
+`DIRECTION_CONE_DEG = 45.0` from measured data.
+
+**Files.** `gba_topology2/src/arc_crossings.py` (module) and
+`gba_topology2/inspect_connection_matrix.py` (CLI: Euler, vertex degrees, crossings,
+`--dump`). 30 tests in `tests/test_arc_crossings.py`, all analytic — exact unit
+vectors, so positions and angles are known to machine precision and both tolerances
+are tested *at* their boundary (1.0 deg inclusive, 0.95 deg not). The planarity
+class is the proof of the theorem: the inscribed octahedron's 12 quarter-arcs give
+zero crossings, and the same six vertices with a crossed pairing give one at 90 deg.
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success / 84 files;
+`uv run pytest -q` **1339 passed, 7 skipped**.
