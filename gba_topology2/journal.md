@@ -5689,3 +5689,110 @@ segment, and the vertex targets carry full mesh-following paths.
 
 **Validation.** `ruff format`/`check` clean; `mypy` Success / 86 files;
 `uv run pytest -q` **1386 passed, 7 skipped**.
+
+## 2026-12-07 — Vertex targets move to Step 3, and the loops they imply are the connections
+
+**What the operator asked for.** The workflow is: import a `.plt`, pick a field,
+tune Steps 1-6 until the topology is acceptable, show the launch seeds — and
+*then* the connections the seeds imply are already fully determined. Reading them
+before refining anything is the natural next look, so Vertex Targets became
+**Basin Step 3**, sitting directly after the launch seeds, with exactly five
+switches: show targets, all maximum rings, all minimum rings, selected maximum,
+selected minimum. Everything the old Step 3 does — Smooth Sawtooth, Coarse
+Structural, Probe Ridge Points, Gradient Path Connectors, Gradify Arcs, the four
+basin-boundary toggles — moved wholesale to a new **Basin Step 4 Additional
+Tools**.
+
+The naming is not cosmetic and the operator asked for it explicitly: at Step 3
+these are **connections** and **connection loops**. They become **boundaries** in
+Step 4, after smoothing, ridge probing, gradient tracing and gradification have
+refined them. A card that calls a raw association a boundary claims work that has
+not been done.
+
+**The loop module is in the previous entry** (`connection_loops.py`, built only
+from the vertex-target table, grouped by the CP each saddle feeds, crossings
+gating discovery). This entry is the wiring.
+
+**The crossing check is too slow to run on every rebuild.** Measured on the Pd
+snapshot's 176 vertex-target rows: the ring chaining is **0.00 s**, the crossing
+check is **2.18 s** — it is quadratic in the branch count. Running
+`check_connections` on every rebuild would add ~4 s to every parameter tweak, for
+an overlay the operator usually has off. So the pair of reports is computed
+**lazily and cached**: `_connection_loop_report(kind)` builds a kind's report the
+first time a loop switch is on, and the cache is cleared at the one site that
+rebuilds `runtime_vertex_targets` — the loop finder's only input. A cached ring
+set from the previous parameter set would be a lie, and
+`test_the_cache_is_invalidated_when_the_vertex_table_is_rebuilt` guards the clear.
+
+**A ring is drawn in the hue of the CP it ENCLOSES**, which is the opposite
+polarity from the arcs that form it: a maximum's ring is built from DESCENT arcs
+(violet) and a minimum's from ASCENT arcs (lime). Reusing those hues would make a
+ring and its arcs indistinguishable, so the rings got gold (max) and cyan (min) —
+gold reading as "the enclosed CP's own colour" against the CP glyphs.
+
+**The import collision that would have been silent.** `params_schema` already
+exports a `summarize_connections` for the Step 3 connector table, and
+`sphere_viewer` imports it at line 138. Importing the loop module's
+same-named function at line 108 meant the later import **won**, so every loop
+summary call was quietly calling the connector-table summariser. Ruff and mypy
+both accepted it. It is now aliased to
+`summarize_connection_loops_report`, with a comment naming the hazard. Two
+modules exporting one name where one is already in scope is the failure mode to
+watch in this file.
+
+**`state[key]` is not the trame convention.** The emit loop iterates
+`(kind, poly, actor, all_key, sel_key, sel_id)` tuples, so reading the switches
+needs a dynamic lookup; `getattr(state, key)` is what the rest of the file's
+dynamic reads use.
+
+**The stats panel distinguishes "never asked" from "asked, found none".**
+`connection_loop_stats` is `{"descent": None, "ascent": None}` until a switch
+asks, and the Vue bindings use `?.` and `?? '-'` so an unasked kind prints a dash
+rather than a zero. A zero would claim a tiling with no rings, which is a
+completely different statement. The four readouts are max rings / min rings
+(each over the CP count, so the theorem's count check is on screen), open walks,
+and crossings; every warning from both kinds is listed under them, in the order
+the module wrote them — crossings first, since they stopped the search, then the
+open walks and the extrema with no ring, each **named**.
+
+**Schema v15.** Four new bool keys, `PARAMS_SCHEMA_VERSION = 15`, and 14 admitted
+as legacy. The operator's whole vertex-target record — including the 176-row
+table the loops are chained from — is v14, so refusing it would destroy the
+evidence; the four switches fill to False, which is the faithful reading of a
+control that did not exist. Verified against the real file:
+`Pd_06_10k_rotated_system_atom1_20261206T043118Z_params.json` loads under v15 and
+keeps its `show_basin_vertices: True`. `connection_loop_stats` joined
+`PARAM_METRIC_KEYS` so a saved observation records the verdict, not just the
+switches — a short ring count is a finding about the field, and a screenshot of a
+warning chip is not a record of it.
+
+**Guards added.** `TestConnectionLoopWiring` (12 tests) asserts the whole chain:
+each switch is a control, defaults off, is in a `@state.change` list (AST, not
+string matching), is in `BASIN_ONLY_TOGGLES`, is bound in the **Step 3** card,
+and that the funnel and `select_basin_center` both redraw. Two guards are
+mutation-tested — deleting the funnel refresh and deleting the cache clear each
+fail exactly one test. One guard asserts the ring finder imports **no** boundary
+machinery (`min_connections_list`, `max_connections_list`, `find_minimum_basins`),
+which is the operator's "do not use the old routines" instruction written down as
+a test. One asserts the three cards are in workflow order.
+
+**Not verified in a browser.** `run_sphere_viewer` cannot start here: VTK's
+`vtkCocoaRenderWindow` raises an NSException creating a window in this headless
+session. The layout is covered statically — the template-state-key guard validates
+every new Vue expression against the declared state, and the wiring guards above
+cover the Python side. **The five switches have not been clicked.** The first
+live run should confirm the rings draw, that a selected CP's ring follows the
+selection, and that the warning list renders.
+
+**Files.** `sphere_viewer.py` (two loop actors, `_connection_loop_report`,
+`_emit_connection_loops`, the lazy cache, the five-switch card, the card move),
+`params_schema.py` (v15), `inspect_connection_matrix.py --loops`, plus
+`tests/test_sphere_viewer_basin_groups.py` and `tests/test_sphere_viewer_params_export.py`.
+
+**Deliberately not done.** No crossing repair. The old Step 3's "Show Arcs From
+Selected Maximum" stays as it was, per instruction to ignore it for now. Nothing
+yet consumes the loop findings to *refine* a boundary — that is Step 4's job and
+the next conversation.
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success / 86 files;
+`uv run pytest -q` **1399 passed, 7 skipped**.

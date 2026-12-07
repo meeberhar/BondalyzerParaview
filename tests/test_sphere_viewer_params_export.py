@@ -146,6 +146,11 @@ def _make_state(**overrides: Any) -> _FakeState:
     values["basin_vertex_list"] = []
     values["basin_vertex_arcs_list"] = []
     values["basin_vertex_stats"] = summarize_vertex_targets([])
+    # basin Step 3: the connection-loop verdicts, per kind. A kind is None until a
+    # loop toggle has asked for it, so the KEY is present with a None per kind --
+    # "never asked for" must survive the round trip, and it is not "asked, found
+    # none", which is a dict with n_loops == 0.
+    values["connection_loop_stats"] = {"descent": None, "ascent": None}
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None
@@ -291,6 +296,40 @@ def test_load_rejects_unknown_schema_version() -> None:
         payload["schema_version"] = bad
         with pytest.raises(ValueError):
             load_params_from_dict(payload)
+
+
+def test_a_version_14_snapshot_loads_the_connection_loops_as_off() -> None:
+    """The Pd_06_10k vertex-target snapshots on disk are version 14.
+
+    v15 moves the vertex overlay from Step 4 to Step 3 and adds the four
+    CONNECTION LOOP switches. A v14 file has no such key, and the switch did not
+    exist, so it was not on screen -- filling it from the default (off) is the
+    faithful reading, exactly as the v13 -> v14 step did for the vertex switch.
+    Rejecting the file would make the operator's whole vertex-target record,
+    including the 176-row table the loops are chained from, unreadable.
+    """
+    payload = _export()
+    payload["schema_version"] = 14
+    for key in (
+        "show_all_max_connection_loops",
+        "show_all_min_connection_loops",
+        "show_connection_loops_for_selected_maximum",
+        "show_connection_loops_for_selected_minimum",
+    ):
+        del payload["params"]["bools"][key]
+    # v14 has no loop metric either, and a metric the file never had stays absent.
+    payload["derived_metrics"].pop("connection_loop_stats", None)
+
+    params = load_params_from_dict(payload)
+    for key in (
+        "show_all_max_connection_loops",
+        "show_all_min_connection_loops",
+        "show_connection_loops_for_selected_maximum",
+        "show_connection_loops_for_selected_minimum",
+    ):
+        assert params[key] is False, key
+    # The vertex table the loops read is a v14 metric and survives untouched.
+    assert "basin_vertex_list" in payload["derived_metrics"]
 
 
 def test_legacy_version_loads_with_defaults_for_new_controls() -> None:

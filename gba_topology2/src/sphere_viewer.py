@@ -108,6 +108,17 @@ from gba_topology2.src.catastrophe_classifier import (
     EffectiveCatastrophe,
     classify_catastrophes,
 )
+
+# `summarize_connections` is aliased: params_schema exports a function of that
+# name for the Step 3 connector table, and a later import would silently shadow
+# whichever came first.
+from gba_topology2.src.connection_loops import (
+    ConnectionReport,
+    check_connections,
+)
+from gba_topology2.src.connection_loops import (
+    summarize_connections as summarize_connection_loops_report,
+)
 from gba_topology2.src.excision_boundary import (
     KNearestFinder,
     profile_boundary_loop,
@@ -439,6 +450,14 @@ BASIN_ONLY_TOGGLES: frozenset[str] = frozenset(
         # topology change -- rebuilding for it would clear the selection overlay
         # the operator is looking at.
         "show_basin_vertices",
+        # basin Step 3: the connection loops chain from the vertex table the last
+        # rebuild computed, so showing a ring is a view change. Rebuilding for it
+        # would clear the selection the operator is inspecting, and the ring is
+        # exactly what they are looking at.
+        "show_all_max_connection_loops",
+        "show_all_min_connection_loops",
+        "show_connection_loops_for_selected_maximum",
+        "show_connection_loops_for_selected_minimum",
     }
 )
 
@@ -1910,6 +1929,17 @@ VERTEX_AMBIG_RGB = (0.92, 0.92, 0.92)
 VERTEX_ARC_OPACITY = 0.9
 VERTEX_AMBIG_OPACITY = 0.4
 
+# Basin Step 3 CONNECTION LOOPS: the closed ring of connections around one
+# extremum, chained from the vertex-target table. The ring is drawn in the hue of
+# the CP it ENCLOSES, which is the opposite polarity from the arcs that form it --
+# a maximum's ring is made of descent arcs (violet) and a minimum's of ascent arcs
+# (lime) -- so the ring needs its own pair. Gold reads as "the enclosed CP's own
+# colour" against the CP glyphs, so a ring is told from its arcs by being a closed
+# loop of a hue its arcs never use.
+LOOP_MAX_RGB = (1.00, 0.80, 0.10)
+LOOP_MIN_RGB = (0.10, 0.80, 0.95)
+LOOP_OPACITY = 0.95
+
 # The ridge probe's two glyph sets. Knots are BLACK: they mark a position on the
 # traced path (a sharp continuous bend), and black is the one hue that reads as
 # "a mark on the geometry" against the cyan path, the gold arcs and the sphere.
@@ -2502,6 +2532,20 @@ def run_sphere_viewer(
         renderer, VERTEX_AMBIG_RGB, opacity=VERTEX_AMBIG_OPACITY
     )
 
+    # 10c. Basin CONNECTION LOOPS (Basin Locator Step 3)
+    # The closed ring of connections around one extremum, chained from the
+    # vertex-target table by connection_loops. Two actors, one per enclosed
+    # polarity, and each draws every ring its toggle asks for: "all" draws the
+    # whole tiling, "selected" draws the one ring around the CP on screen. Filled
+    # by _emit_connection_loops, which is overlay-only -- the table a rebuild
+    # already computed is the only input, so drawing a ring must not rebuild.
+    loop_max_poly, loop_max_actor = _make_seed_actor(
+        renderer, LOOP_MAX_RGB, opacity=LOOP_OPACITY
+    )
+    loop_min_poly, loop_min_actor = _make_seed_actor(
+        renderer, LOOP_MIN_RGB, opacity=LOOP_OPACITY
+    )
+
     # The ridge probe overlay: black circles at the sharp continuous bends of a
     # traced connector, white circles at the ridge the field puts beside it. Filled
     # by _emit_max_arcs, so it is scoped to the SELECTION like the arcs and costs
@@ -2672,6 +2716,19 @@ def run_sphere_viewer(
     # computed on every rebuild and this switch only shows or hides it, so it
     # belongs to BASIN_ONLY_TOGGLES and must be declared here like the others.
     state.show_basin_vertices = False
+    # Basin Locator Step 3 (was Step 4): the CONNECTION loops. Four pure overlays
+    # on the vertex-target table -- the rings are chained from rows the last
+    # rebuild already computed -- so all four belong to BASIN_ONLY_TOGGLES and
+    # must be declared here like the vertex switch. "All" draws every ring of the
+    # tiling; "selected" draws the one ring around the CP on screen.
+    state.show_all_max_connection_loops = False
+    state.show_all_min_connection_loops = False
+    state.show_connection_loops_for_selected_maximum = False
+    state.show_connection_loops_for_selected_minimum = False
+    # The loop findings, JSON-safe, for the card's counts and the export. None
+    # means "never computed"; a dict with crossings means the matrix is not planar
+    # and no ring was searched for.
+    state.connection_loop_stats = {"descent": None, "ascent": None}
     state.selected_minimum_id = None
     # The selected maximum, named so the selection-driven basin toggles can find
     # the basin of the CP on screen. The center itself is state.selected_basin_center.
@@ -2724,6 +2781,14 @@ def run_sphere_viewer(
     # Basin Step 4: the vertex-target table, kept as objects (not the flattened UI
     # dicts) because _emit_vertex_arcs needs the arc polylines.
     runtime_vertex_targets: list[VertexTarget] = []
+    # The Step 3 connection-loop findings, computed LAZILY and cached. The ring
+    # chaining itself is microseconds, but the crossing check that gates it is
+    # O(arcs^2) -- ~2 s on the Pd snapshot's 88 branches -- and a ring is an
+    # overlay the operator asks for, not a fact the pipeline needs. So the pair of
+    # reports is built the first time a loop toggle is on and reused until the
+    # vertex table changes, which `runtime_vertex_targets` being rebuilt is the
+    # signal of, and the cache is cleared at that site.
+    runtime_connection_loops: dict[str, ConnectionReport] = {}
 
     # Re-entrancy latch for bulk state writes (see reset_defaults). Trame fires a
     # @state.change callback per changed key, so a 19-key batched reset would
@@ -3600,6 +3665,12 @@ def run_sphere_viewer(
         state.basin_vertex_list = [
             vertex_target_to_state_dict(v) for v in runtime_vertex_targets
         ]
+        # The vertex table is the loop finder's ONLY input, so a fresh table
+        # invalidates the cached rings. The stats are cleared rather than
+        # recomputed: the rings are an overlay, and a rebuild that has not been
+        # asked to show them must not pay for the crossing check.
+        runtime_connection_loops.clear()
+        state.connection_loop_stats = {"descent": None, "ascent": None}
         # Step 3, arc GRADIFICATION: the ray's answer about an endpoint, drawn as a
         # great circle, is not a gradient path -- a true one crosses the contours
         # perpendicular to them. This bends each straight connector onto the crest
@@ -4379,6 +4450,92 @@ def run_sphere_viewer(
         # state.basin_vertex_list for the card's counts and the export.
         state.basin_vertex_arcs_list = rows
 
+    def _connection_loop_report(kind: str) -> ConnectionReport | None:
+        """The loop findings for one kind, computed on demand and cached.
+
+        The ring chaining is microseconds; the crossing check that gates it is
+        quadratic in the branch count (~2 s on the Pd snapshot's 88 branches). A
+        ring is an overlay the operator asks for, so the cost is paid only when a
+        loop toggle is on, and only once per vertex table -- the cache is cleared
+        where the table is rebuilt.
+
+        Args:
+            kind: ``"descent"`` (rings maxima) or ``"ascent"`` (rings minima).
+
+        Returns:
+            The report, or None when there is no vertex table to chain.
+        """
+        if not runtime_vertex_targets:
+            return None
+        cached = runtime_connection_loops.get(kind)
+        if cached is not None:
+            return cached
+        enclosed = "maximum" if kind == "descent" else "minimum"
+        cp_ids = sorted(
+            {
+                str(c["id"])
+                for c in state.basin_centers_list
+                if c.get("polarity") == enclosed
+            }
+        )
+        report = check_connections(runtime_vertex_targets, kind, cp_ids=cp_ids)
+        runtime_connection_loops[kind] = report
+        state.connection_loop_stats[kind] = summarize_connection_loops_report(
+            report, n_cps=len(cp_ids)
+        )
+        return report
+
+    def _emit_connection_loops() -> None:
+        """Draw the Step 3 connection loops of one enclosed polarity.
+
+        Four switches, two actors. "Show all" draws every ring of the tiling;
+        "selected" draws the single ring around the CP on screen. A ring is drawn
+        in the hue of the CP it ENCLOSES, so a maximum's ring -- which is built
+        from the DESCENT arcs, drawn violet -- is gold, and the two are told apart
+        at a glance.
+
+        A crossed matrix draws nothing and says why: the report carries the
+        crossings and no loops, and a ring chained on top of a non-planar matrix
+        would be the boundary of a field that cannot exist. The warning lands in
+        ``state.connection_loop_stats``, which the card renders.
+
+        Selection-scoped rings are drawn only when a CP is selected; with nothing
+        on screen the selected switches draw nothing rather than everything.
+        """
+        for kind, poly, actor, all_key, sel_key, sel_id in (
+            (
+                "descent",
+                loop_max_poly,
+                loop_max_actor,
+                "show_all_max_connection_loops",
+                "show_connection_loops_for_selected_maximum",
+                state.selected_maximum_id,
+            ),
+            (
+                "ascent",
+                loop_min_poly,
+                loop_min_actor,
+                "show_all_min_connection_loops",
+                "show_connection_loops_for_selected_minimum",
+                state.selected_minimum_id,
+            ),
+        ):
+            pts, cells = vtkPoints(), vtkCellArray()
+            show_all = bool(getattr(state, all_key))
+            show_sel = bool(getattr(state, sel_key))
+            if show_all or show_sel:
+                report = _connection_loop_report(kind)
+                if report is not None and report.loops is not None:
+                    for loop in report.loops.loops:
+                        if not show_all and loop.enclosed_id != sel_id:
+                            continue
+                        _append_lifted_arc(pts, cells, loop.points, session.center)
+            actor.SetVisibility(cells.GetNumberOfCells() > 0)
+            if cells.GetNumberOfCells() > 0:
+                poly.SetPoints(pts)
+                poly.SetLines(cells)
+                poly.Modified()
+
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
         # The two selections are one overlay with two ends: naming a maximum shows
@@ -4432,6 +4589,9 @@ def run_sphere_viewer(
             and not state.show_basin_for_selected_maximum
         ):
             _apply_basin_groups()
+        # basin Step 3: the selected-CP ring switches follow the selection, so a
+        # new CP must re-draw the rings even when the "all" switches are off.
+        _emit_connection_loops()
         render_window.Render()
         request_view_update()
 
@@ -4606,6 +4766,10 @@ def run_sphere_viewer(
         # rebuild that leaves the previous parameter set's vertices on screen is
         # the failure v10 spent a release eliminating.
         _emit_vertex_arcs(state.selected_saddle_id)
+        # basin Step 3: the connection loops are the fourth basin overlay, and
+        # they read the vertex table plus the SELECTION (the selected-CP switches),
+        # so neither compute function above can refresh them.
+        _emit_connection_loops()
 
     @state.change(
         "selected_field",
@@ -4657,6 +4821,13 @@ def run_sphere_viewer(
         # in BASIN_ONLY_TOGGLES, so an unwatched key means the switch draws
         # nothing at all.
         "show_basin_vertices",
+        # basin Step 3: the four loop switches, watched for the same reason --
+        # they are in BASIN_ONLY_TOGGLES, so an unwatched key means the switch
+        # draws nothing at all.
+        "show_all_max_connection_loops",
+        "show_all_min_connection_loops",
+        "show_connection_loops_for_selected_maximum",
+        "show_connection_loops_for_selected_minimum",
     )
     def on_param_change(**kwargs: Any) -> None:
         if suppress_param_change:
@@ -4717,6 +4888,8 @@ def run_sphere_viewer(
         vertex_max_actor.SetVisibility(False)
         vertex_min_actor.SetVisibility(False)
         vertex_ambig_actor.SetVisibility(False)
+        loop_max_actor.SetVisibility(False)
+        loop_min_actor.SetVisibility(False)
         state.max_arcs_list = []
         state.basin_vertex_arcs_list = []
         state.selected_saddle_id = None
@@ -6695,7 +6868,344 @@ def run_sphere_viewer(
                                     "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. k=2 simple, k=3 monkey, k=4 octupolar."
                                 )
 
-                # Basin Locator Step 3: Maximum Connections Card
+                # Basin Locator Step 3: Basin Vertex Targets & Connection Loops Card
+                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            with html.Div(classes="d-flex align-center"):
+                                v3.VIcon(
+                                    "mdi-pentagon-outline",
+                                    classes="mr-2",
+                                    color="lime",
+                                )
+                                html.Span("Basins: Step 3 Vertex Targets")
+                            v3.VChip(
+                                "{{ basin_vertex_stats.n_targeted }}/{{ basin_vertex_stats.n_branches }} vertices",
+                                size="x-small",
+                                color="lime-darken-2",
+                            )
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        v3.VSwitch(
+                            label="Show Basin Vertex Targets (Lime=Max, Violet=Min)",
+                            v_model=("show_basin_vertices",),
+                            density="compact",
+                            color="lime",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+
+                        v3.VDivider(classes="my-2")
+                        with html.Div(
+                            classes="text-caption text-medium-emphasis mb-1 font-italic",
+                        ):
+                            html.Div(
+                                "Connection loops: the closed ring of connections around one extremum, chained from the vertex targets above. A maximum's ring is its saddle's DESCENT branches, a minimum's its ASCENT branches, and the enclosed CP is not a node of its own ring -- it is named by the branches of the OPPOSITE kind. The count is a theorem, not a heuristic: a ring per extremum, so a short count names the extrema whose ring failed to close."
+                            )
+                        v3.VSwitch(
+                            label="Show All Maximum Connection Loops (Gold)",
+                            v_model=("show_all_max_connection_loops",),
+                            density="compact",
+                            color="amber",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Show All Minimum Connection Loops (Cyan)",
+                            v_model=("show_all_min_connection_loops",),
+                            density="compact",
+                            color="cyan",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Show Maximum Connection Loop for Selected",
+                            v_model=("show_connection_loops_for_selected_maximum",),
+                            density="compact",
+                            color="amber",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Show Minimum Connection Loop for Selected",
+                            v_model=("show_connection_loops_for_selected_minimum",),
+                            density="compact",
+                            color="cyan",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+
+                        # The loop verdict, per kind. A crossed matrix draws
+                        # nothing and says so: the crossing check gates the ring
+                        # search, because a ring chained on a non-planar matrix is
+                        # the boundary of a field that cannot exist.
+                        with html.Div(
+                            v_if="show_all_max_connection_loops"
+                            " || show_all_min_connection_loops"
+                            " || show_connection_loops_for_selected_maximum"
+                            " || show_connection_loops_for_selected_minimum",
+                            classes="mt-1",
+                        ):
+                            with html.Div(classes="mt-1 pa-2 rounded surface"):
+                                with v3.VRow(
+                                    dense=True, classes="text-caption text-center"
+                                ):
+                                    with v3.VCol(cols=3):
+                                        html.Div(
+                                            "Max rings",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ connection_loop_stats.descent?.n_loops ?? '-' }}"
+                                            " / {{ connection_loop_stats.descent?.n_cps ?? '-' }}",
+                                            classes="text-subtitle-2 font-weight-bold text-amber",
+                                        )
+                                    with v3.VCol(cols=3):
+                                        html.Div(
+                                            "Min rings",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ connection_loop_stats.ascent?.n_loops ?? '-' }}"
+                                            " / {{ connection_loop_stats.ascent?.n_cps ?? '-' }}",
+                                            classes="text-subtitle-2 font-weight-bold text-cyan",
+                                        )
+                                    with v3.VCol(cols=3):
+                                        html.Div(
+                                            "Open walks",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ (connection_loop_stats.descent?.n_open_walks ?? 0) + (connection_loop_stats.ascent?.n_open_walks ?? 0) }}",
+                                            classes="text-subtitle-2 font-weight-bold",
+                                        )
+                                    with v3.VCol(cols=3):
+                                        html.Div(
+                                            "Crossings",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ (connection_loop_stats.descent?.n_crossings ?? 0) + (connection_loop_stats.ascent?.n_crossings ?? 0) }}",
+                                            classes="text-subtitle-2 font-weight-bold text-warning",
+                                        )
+                            # Every warning, both kinds, in the order the module
+                            # wrote them: crossings first (they stopped the
+                            # search), then the open walks and the extrema with
+                            # no ring, each NAMED.
+                            for _kind, _color in (
+                                ("descent", "amber"),
+                                ("ascent", "cyan"),
+                            ):
+                                with html.Div(
+                                    v_for=f"(w, i) in (connection_loop_stats['{_kind}']?.warnings ?? [])",
+                                    classes="text-warning text-caption font-mono",
+                                ):
+                                    html.Span("{{ w }}")
+
+                        with html.Div(v_if="show_basin_vertices"):
+                            with html.Div(classes="mt-2 pa-2 rounded surface"):
+                                with v3.VRow(
+                                    dense=True, classes="text-caption text-center"
+                                ):
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "To maxima", classes="text-medium-emphasis"
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_ascent }}",
+                                            classes="text-subtitle-2 font-weight-bold text-lime",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "To minima", classes="text-medium-emphasis"
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_descent }}",
+                                            classes="text-subtitle-2 font-weight-bold text-purple",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Saddles", classes="text-medium-emphasis"
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_saddles }}",
+                                            classes="text-subtitle-2 font-weight-bold",
+                                        )
+                                with v3.VRow(
+                                    dense=True, classes="text-caption text-center"
+                                ):
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "By distance",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_by_distance }}",
+                                            classes="text-subtitle-2 font-weight-bold text-success",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "By separation",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_by_separation }}",
+                                            classes="text-subtitle-2 font-weight-bold text-warning",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "No target",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ basin_vertex_stats.n_no_target }}",
+                                            classes="text-subtitle-2 font-weight-bold text-grey",
+                                        )
+                                html.Div(
+                                    "Mean distance {{ basin_vertex_stats.mean_distance_deg.toFixed(1) }}° (max {{ basin_vertex_stats.max_distance_deg.toFixed(1) }}°) · mean aim offset {{ basin_vertex_stats.mean_separation_deg.toFixed(1) }}° · smallest gap between the two nearest {{ basin_vertex_stats.min_tie_margin_deg.toFixed(2) }}°",
+                                    classes="text-caption text-medium-emphasis text-center mt-1",
+                                )
+
+                            # Every branch the rule could NOT resolve, named. An
+                            # AMBIGUOUS vertex is its admission that it guessed --
+                            # tied on distance AND indistinguishable in aim -- and a
+                            # NO_TARGET branch is a launch direction with no
+                            # same-polarity extremum in front of it. Both are drawn
+                            # here rather than counted and buried, because a field
+                            # the rule cannot resolve is a finding.
+                            #
+                            # One list, status per row: v-if is evaluated BEFORE
+                            # v-for in Vue 3, so a v_if on the looped element cannot
+                            # read the loop variable -- filtering here would be a
+                            # template that throws.
+                            with html.Div(
+                                v_if="basin_vertex_stats.unresolved.length > 0",
+                                classes="mt-2 pa-2 rounded surface",
+                            ):
+                                html.Div(
+                                    "Unresolved vertices: {{ basin_vertex_stats.n_ambiguous }} tied, {{ basin_vertex_stats.n_no_target }} with no target in front",
+                                    classes="text-caption font-weight-bold text-deep-orange",
+                                )
+                                with v3.VList(
+                                    density="compact", classes="pa-0 bg-transparent"
+                                ):
+                                    with v3.VListItem(
+                                        v_for="u in basin_vertex_stats.unresolved",
+                                        key="u.id + '-' + u.kind",
+                                        classes="px-1 py-0",
+                                    ):
+                                        v3.VChip(
+                                            "{{ u.status }}",
+                                            size="x-small",
+                                            color="deep-orange",
+                                            classes="mr-1",
+                                        )
+                                        html.Span(
+                                            "{{ u.id }}",
+                                            classes="text-caption font-mono font-weight-bold text-deep-orange",
+                                        )
+                                        html.Span(
+                                            " {{ u.kind }} · {{ u.distance_deg != null ? u.distance_deg.toFixed(1) : '-' }}°"
+                                            + "{{ u.runner_up_id ? ' vs ' + u.runner_up_id : '' }}"
+                                            + " · aim {{ u.cross_track_deg != null ? u.cross_track_deg.toFixed(1) : '-' }}°",
+                                            classes="text-caption font-mono text-medium-emphasis ml-1",
+                                        )
+
+                            with html.Div(
+                                v_if="!selected_saddle_id",
+                                classes="text-caption text-medium-emphasis mt-2 font-italic",
+                            ):
+                                html.Div(
+                                    "Select a saddle to draw the extremum each of its launch branches is a vertex of.",
+                                )
+
+                            with html.Div(v_if="selected_saddle_id"):
+                                html.Div(
+                                    "Basin vertices of {{ selected_saddle_id }}: one arc per launch branch, to the nearest maximum (ascent) or minimum (descent) in the direction the seed points.",
+                                    classes="text-caption text-lime mt-1 font-italic",
+                                )
+                                with v3.VTable(classes="text-caption"):
+                                    with html.Thead():
+                                        with html.Tr():
+                                            html.Th("Branch")
+                                            html.Th("Target")
+                                            html.Th("Dist", classes="text-center")
+                                            html.Th("Aim", classes="text-center")
+                                            html.Th("Gap", classes="text-center")
+                                    with html.Tbody():
+                                        with html.Tr(
+                                            v_for="v in basin_vertex_arcs_list",
+                                            key="v.saddle_id + '-' + v.kind + '-' + v.branch_index",
+                                        ):
+                                            with html.Td(
+                                                classes="font-mono font-weight-bold"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.kind === 'ascent' ? '↑' : '↓' }}{{ v.branch_index }}"
+                                                )
+                                                v3.VChip(
+                                                    "amb",
+                                                    size="x-small",
+                                                    color="grey",
+                                                    classes="ml-1",
+                                                    v_if="v.status === 'ambiguous'",
+                                                )
+                                                v3.VChip(
+                                                    "tie",
+                                                    size="x-small",
+                                                    color="orange",
+                                                    classes="ml-1",
+                                                    v_if="v.status === 'tie_broken'",
+                                                )
+                                                v3.VChip(
+                                                    "prov",
+                                                    size="x-small",
+                                                    color="warning",
+                                                    classes="ml-1",
+                                                    v_if="!v.verified",
+                                                )
+                                            with html.Td(
+                                                classes="font-mono",
+                                            ):
+                                                html.Span(
+                                                    "{{ v.target_id || '—' }}",
+                                                    classes="font-weight-bold",
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.distance_deg != null ? v.distance_deg.toFixed(1) : '-' }}"
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.cross_track_deg != null ? v.cross_track_deg.toFixed(1) : '-' }}"
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
+                                                    "{{ v.tie_margin_deg != null ? v.tie_margin_deg.toFixed(1) : '-' }}",
+                                                    classes="text-medium-emphasis",
+                                                )
+                                                html.Span(
+                                                    " · pool {{ v.n_candidates }}",
+                                                    classes="text-caption text-medium-emphasis",
+                                                )
+
+                            with html.Div(
+                                classes="text-caption text-medium-emphasis mt-1 font-italic",
+                            ):
+                                html.Div(
+                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Gap = how far the runner-up was. Pool size, tie margin and cone are fixed constants, not controls."
+                                )
+
+                # Basin Locator Step 4: Boundary Refinement (Additional Tools) Card
                 with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
                     with v3.VCardItem():
                         with v3.VCardTitle(
@@ -6705,7 +7215,7 @@ def run_sphere_viewer(
                                 v3.VIcon(
                                     "mdi-connection", classes="mr-2", color="amber"
                                 )
-                                html.Span("Basins: Step 3 Boundaries")
+                                html.Span("Basins: Step 4 Additional Tools")
                             v3.VChip(
                                 "{{ connection_stats.n_connected }}/{{ connection_stats.n_branches }} connect",
                                 size="x-small",
@@ -7228,236 +7738,6 @@ def run_sphere_viewer(
                             ):
                                 html.Div(
                                     "Each ascent branch launches from its port on the saddle's excision boundary and walks outward, connecting to the FIRST maximum in its forward sector; a minimum or saddle whose excision disc the ray enters occludes it. The connector drawn is the single great circle from saddle centre to maximum centre. Along = arc-length to the basin boundary (the ranking key), Cross = perpendicular deviation, Sep = centre-to-centre angle."
-                                )
-
-                # Basin Locator Step 4: Basin Vertex Targets Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
-                    with v3.VCardItem():
-                        with v3.VCardTitle(
-                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
-                        ):
-                            with html.Div(classes="d-flex align-center"):
-                                v3.VIcon(
-                                    "mdi-pentagon-outline",
-                                    classes="mr-2",
-                                    color="lime",
-                                )
-                                html.Span("Basins: Step 4 Vertex Targets")
-                            v3.VChip(
-                                "{{ basin_vertex_stats.n_targeted }}/{{ basin_vertex_stats.n_branches }} vertices",
-                                size="x-small",
-                                color="lime-darken-2",
-                            )
-
-                    v3.VDivider()
-                    with v3.VCardText(classes="pt-2 pb-2"):
-                        v3.VSwitch(
-                            label="Show Basin Vertex Targets (Lime=Max, Violet=Min)",
-                            v_model=("show_basin_vertices",),
-                            density="compact",
-                            color="lime",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-
-                        with html.Div(v_if="show_basin_vertices"):
-                            with html.Div(classes="mt-2 pa-2 rounded surface"):
-                                with v3.VRow(
-                                    dense=True, classes="text-caption text-center"
-                                ):
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "To maxima", classes="text-medium-emphasis"
-                                        )
-                                        html.Div(
-                                            "{{ basin_vertex_stats.n_ascent }}",
-                                            classes="text-subtitle-2 font-weight-bold text-lime",
-                                        )
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "To minima", classes="text-medium-emphasis"
-                                        )
-                                        html.Div(
-                                            "{{ basin_vertex_stats.n_descent }}",
-                                            classes="text-subtitle-2 font-weight-bold text-purple",
-                                        )
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "Saddles", classes="text-medium-emphasis"
-                                        )
-                                        html.Div(
-                                            "{{ basin_vertex_stats.n_saddles }}",
-                                            classes="text-subtitle-2 font-weight-bold",
-                                        )
-                                with v3.VRow(
-                                    dense=True, classes="text-caption text-center"
-                                ):
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "By distance",
-                                            classes="text-medium-emphasis",
-                                        )
-                                        html.Div(
-                                            "{{ basin_vertex_stats.n_by_distance }}",
-                                            classes="text-subtitle-2 font-weight-bold text-success",
-                                        )
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "By separation",
-                                            classes="text-medium-emphasis",
-                                        )
-                                        html.Div(
-                                            "{{ basin_vertex_stats.n_by_separation }}",
-                                            classes="text-subtitle-2 font-weight-bold text-warning",
-                                        )
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "No target",
-                                            classes="text-medium-emphasis",
-                                        )
-                                        html.Div(
-                                            "{{ basin_vertex_stats.n_no_target }}",
-                                            classes="text-subtitle-2 font-weight-bold text-grey",
-                                        )
-                                html.Div(
-                                    "Mean distance {{ basin_vertex_stats.mean_distance_deg.toFixed(1) }}° (max {{ basin_vertex_stats.max_distance_deg.toFixed(1) }}°) · mean aim offset {{ basin_vertex_stats.mean_separation_deg.toFixed(1) }}° · smallest gap between the two nearest {{ basin_vertex_stats.min_tie_margin_deg.toFixed(2) }}°",
-                                    classes="text-caption text-medium-emphasis text-center mt-1",
-                                )
-
-                            # Every branch the rule could NOT resolve, named. An
-                            # AMBIGUOUS vertex is its admission that it guessed --
-                            # tied on distance AND indistinguishable in aim -- and a
-                            # NO_TARGET branch is a launch direction with no
-                            # same-polarity extremum in front of it. Both are drawn
-                            # here rather than counted and buried, because a field
-                            # the rule cannot resolve is a finding.
-                            #
-                            # One list, status per row: v-if is evaluated BEFORE
-                            # v-for in Vue 3, so a v_if on the looped element cannot
-                            # read the loop variable -- filtering here would be a
-                            # template that throws.
-                            with html.Div(
-                                v_if="basin_vertex_stats.unresolved.length > 0",
-                                classes="mt-2 pa-2 rounded surface",
-                            ):
-                                html.Div(
-                                    "Unresolved vertices: {{ basin_vertex_stats.n_ambiguous }} tied, {{ basin_vertex_stats.n_no_target }} with no target in front",
-                                    classes="text-caption font-weight-bold text-deep-orange",
-                                )
-                                with v3.VList(
-                                    density="compact", classes="pa-0 bg-transparent"
-                                ):
-                                    with v3.VListItem(
-                                        v_for="u in basin_vertex_stats.unresolved",
-                                        key="u.id + '-' + u.kind",
-                                        classes="px-1 py-0",
-                                    ):
-                                        v3.VChip(
-                                            "{{ u.status }}",
-                                            size="x-small",
-                                            color="deep-orange",
-                                            classes="mr-1",
-                                        )
-                                        html.Span(
-                                            "{{ u.id }}",
-                                            classes="text-caption font-mono font-weight-bold text-deep-orange",
-                                        )
-                                        html.Span(
-                                            " {{ u.kind }} · {{ u.distance_deg != null ? u.distance_deg.toFixed(1) : '-' }}°"
-                                            + "{{ u.runner_up_id ? ' vs ' + u.runner_up_id : '' }}"
-                                            + " · aim {{ u.cross_track_deg != null ? u.cross_track_deg.toFixed(1) : '-' }}°",
-                                            classes="text-caption font-mono text-medium-emphasis ml-1",
-                                        )
-
-                            with html.Div(
-                                v_if="!selected_saddle_id",
-                                classes="text-caption text-medium-emphasis mt-2 font-italic",
-                            ):
-                                html.Div(
-                                    "Select a saddle to draw the extremum each of its launch branches is a vertex of.",
-                                )
-
-                            with html.Div(v_if="selected_saddle_id"):
-                                html.Div(
-                                    "Basin vertices of {{ selected_saddle_id }}: one arc per launch branch, to the nearest maximum (ascent) or minimum (descent) in the direction the seed points.",
-                                    classes="text-caption text-lime mt-1 font-italic",
-                                )
-                                with v3.VTable(classes="text-caption"):
-                                    with html.Thead():
-                                        with html.Tr():
-                                            html.Th("Branch")
-                                            html.Th("Target")
-                                            html.Th("Dist", classes="text-center")
-                                            html.Th("Aim", classes="text-center")
-                                            html.Th("Gap", classes="text-center")
-                                    with html.Tbody():
-                                        with html.Tr(
-                                            v_for="v in basin_vertex_arcs_list",
-                                            key="v.saddle_id + '-' + v.kind + '-' + v.branch_index",
-                                        ):
-                                            with html.Td(
-                                                classes="font-mono font-weight-bold"
-                                            ):
-                                                html.Span(
-                                                    "{{ v.kind === 'ascent' ? '↑' : '↓' }}{{ v.branch_index }}"
-                                                )
-                                                v3.VChip(
-                                                    "amb",
-                                                    size="x-small",
-                                                    color="grey",
-                                                    classes="ml-1",
-                                                    v_if="v.status === 'ambiguous'",
-                                                )
-                                                v3.VChip(
-                                                    "tie",
-                                                    size="x-small",
-                                                    color="orange",
-                                                    classes="ml-1",
-                                                    v_if="v.status === 'tie_broken'",
-                                                )
-                                                v3.VChip(
-                                                    "prov",
-                                                    size="x-small",
-                                                    color="warning",
-                                                    classes="ml-1",
-                                                    v_if="!v.verified",
-                                                )
-                                            with html.Td(
-                                                classes="font-mono",
-                                            ):
-                                                html.Span(
-                                                    "{{ v.target_id || '—' }}",
-                                                    classes="font-weight-bold",
-                                                )
-                                            with html.Td(
-                                                classes="text-center font-mono"
-                                            ):
-                                                html.Span(
-                                                    "{{ v.distance_deg != null ? v.distance_deg.toFixed(1) : '-' }}"
-                                                )
-                                            with html.Td(
-                                                classes="text-center font-mono"
-                                            ):
-                                                html.Span(
-                                                    "{{ v.cross_track_deg != null ? v.cross_track_deg.toFixed(1) : '-' }}"
-                                                )
-                                            with html.Td(
-                                                classes="text-center font-mono"
-                                            ):
-                                                html.Span(
-                                                    "{{ v.tie_margin_deg != null ? v.tie_margin_deg.toFixed(1) : '-' }}",
-                                                    classes="text-medium-emphasis",
-                                                )
-                                                html.Span(
-                                                    " · pool {{ v.n_candidates }}",
-                                                    classes="text-caption text-medium-emphasis",
-                                                )
-
-                            with html.Div(
-                                classes="text-caption text-medium-emphasis mt-1 font-italic",
-                            ):
-                                html.Div(
-                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Gap = how far the runner-up was. Pool size, tie margin and cone are fixed constants, not controls."
                                 )
 
                 # Inspector Card: Selected Catastrophe

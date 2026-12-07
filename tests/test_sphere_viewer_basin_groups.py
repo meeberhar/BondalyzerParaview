@@ -53,6 +53,18 @@ MAX_ALL_KEY = "show_all_maximum_basins"
 # basin Step 4: the vertex arcs are the fifth pure overlay -- the table is
 # computed on every rebuild, the switch only shows or hides what is already drawn.
 VERTEX_KEY = "show_basin_vertices"
+# basin Step 3 (was Step 4): the four CONNECTION LOOP switches. The rings are
+# chained from the vertex-target table the last rebuild already computed, so
+# showing a ring is a view change; rebuilding for it would clear the selection the
+# operator is inspecting, which is the v10 incident all over again.
+LOOP_KEYS = frozenset(
+    {
+        "show_all_max_connection_loops",
+        "show_all_min_connection_loops",
+        "show_connection_loops_for_selected_maximum",
+        "show_connection_loops_for_selected_minimum",
+    }
+)
 
 
 def _ring(
@@ -480,13 +492,17 @@ class TestToggleRouting:
     def test_all_basin_switches_skip_the_pipeline_rebuild(self) -> None:
         """A basin switch is a pure overlay: a rebuild clears the caches and
         re-emits the selection arcs over the ring (v10's incident)."""
-        assert set(BASIN_ONLY_TOGGLES) == {
-            MIN_KEY,
-            MIN_ALL_KEY,
-            MAX_KEY,
-            MAX_ALL_KEY,
-            VERTEX_KEY,
-        }
+        assert (
+            set(BASIN_ONLY_TOGGLES)
+            == {
+                MIN_KEY,
+                MIN_ALL_KEY,
+                MAX_KEY,
+                MAX_ALL_KEY,
+                VERTEX_KEY,
+            }
+            | LOOP_KEYS
+        )
         for key in BASIN_ONLY_TOGGLES:
             assert is_basin_only_change({key}), key
 
@@ -658,6 +674,132 @@ class TestToggleRouting:
         """
         assert "_emit_vertex_arcs" in _calls_in("select_basin_center")
         assert "_emit_vertex_arcs" in _calls_in("select_saddle")
+
+
+class TestConnectionLoopWiring:
+    """The Step 3 loop switches must be wired end to end.
+
+    The coarse_ridge_curves lesson, restated: a switch whose schema key, card,
+    and consumer all exist but which is missing from the state subscription is
+    inert -- it toggles a value nothing reads. Four switches and two actors make
+    that easy to repeat, so the whole chain is asserted here.
+    """
+
+    @pytest.mark.parametrize("key", sorted(LOOP_KEYS))
+    def test_each_loop_switch_is_a_control(self, key: str) -> None:
+        from gba_topology2.src.params_schema import (
+            DEFAULT_UI_STATE,
+            PARAM_BOOL_KEYS,
+            PARAM_CONTROL_KEYS,
+        )
+
+        assert key in PARAM_CONTROL_KEYS
+        assert key in PARAM_BOOL_KEYS
+        assert DEFAULT_UI_STATE[key] is False
+
+    def test_every_loop_switch_is_subscribed(self) -> None:
+        """In a ``@state.change`` list, or the handler never sees the toggle."""
+        watched: set[str] = set()
+        for node in ast.walk(ast.parse(SOURCE.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "change"
+                ):
+                    watched |= {
+                        a.value
+                        for a in dec.args
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                    }
+        missing = sorted(LOOP_KEYS - watched)
+        assert not missing, f"not subscribed: {missing}"
+
+    def test_the_funnel_refreshes_the_loops(self) -> None:
+        """Basin-only batches reach the funnel and stop; it must draw the rings."""
+        calls = _calls_in("_refresh_basin_overlays")
+        assert "_emit_connection_loops" in calls, sorted(calls)
+
+    def test_selecting_a_cp_redraws_the_rings(self) -> None:
+        """The selected-CP switches follow the selection, so it must re-draw."""
+        assert "_emit_connection_loops" in _calls_in("select_basin_center")
+
+    def test_the_loops_are_an_overlay_on_the_vertex_table_only(self) -> None:
+        """The ring finder reads the vertex targets and nothing else.
+
+        The operator asked for a new identifier rather than the Step 3 boundary
+        routines, which are not reliable. Importing a boundary builder here would
+        put the old, untrusted path back under the new switches.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        body = src[
+            src.index("def _connection_loop_report") : src.index(
+                "def select_basin_center"
+            )
+        ]
+        assert "runtime_vertex_targets" in body
+        for forbidden in (
+            "min_connections_list",
+            "max_connections_list",
+            "find_minimum_basins",
+        ):
+            assert forbidden not in body, forbidden
+
+    def test_the_crossing_check_gates_the_rings(self) -> None:
+        """A crossed matrix draws no ring: the report carries crossings, no loops.
+
+        The gate lives in connection_loops.check_connections, not in the viewer,
+        so the viewer's job is to trust it -- drawing `report.loops.loops` only
+        when `report.loops` is not None.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        body = src[
+            src.index("def _emit_connection_loops") : src.index(
+                "def select_basin_center"
+            )
+        ]
+        assert "report.loops is not None" in body
+        assert "report.loops.loops" in body
+
+    def test_the_loop_stats_metric_is_exported(self) -> None:
+        from gba_topology2.src.params_schema import PARAM_METRIC_KEYS
+
+        assert "connection_loop_stats" in PARAM_METRIC_KEYS
+
+    def test_the_cards_are_in_the_workflows_order(self) -> None:
+        """Vertex targets and their loops are Step 3; the refinement tools are Step 4.
+
+        The operator's workflow is: tune the topology, show the launch seeds, then
+        read the CONNECTIONS the seeds imply. Only after that are the boundaries
+        refined, which is what the old Step 3's tools do. Reordering the cards
+        back puts the refinement before the thing it refines.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        order = [
+            src.index('html.Span("Basins: Step 2 Launch Seeds")'),
+            src.index('html.Span("Basins: Step 3 Vertex Targets")'),
+            src.index('html.Span("Basins: Step 4 Additional Tools")'),
+        ]
+        assert order == sorted(order)
+        # The loop switches live in the Step 3 card, not the Step 4 one.
+        step3 = src[order[1] : order[2]]
+        for key in LOOP_KEYS:
+            assert f'v_model=("{key}",)' in step3, key
+        assert "show_basin_vertices" in step3
+
+    def test_the_cache_is_invalidated_when_the_vertex_table_is_rebuilt(self) -> None:
+        """A cached ring set from the previous parameter set is a lie.
+
+        The vertex table is the loop finder's only input, so the site that
+        rebuilds it must clear the cache; otherwise tuning a pitch and re-showing
+        the rings draws the old topology's rings.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        site = src.index("runtime_vertex_targets = designate_basin_vertices")
+        window = src[site : site + 2500]
+        assert "runtime_connection_loops.clear()" in window
 
 
 # ---------------------------------------------------------------------------

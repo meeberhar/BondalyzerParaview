@@ -203,6 +203,21 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     # basin's vertices is a property of the field, and a topology that moves when
     # a slider moves cannot be diagnosed from a saved snapshot.
     "show_basin_vertices": False,
+    # Basin Locator Step 3 (was Step 4): the CONNECTION loops. The vertex-target
+    # table is the operator's settled statement of which extremum each saddle
+    # feeds, and its separatrices tile the sphere, so the descent branches close
+    # into one ring per maximum and the ascent branches into one ring per
+    # minimum. These four switches draw those rings; the enclosed CP is a theorem
+    # away, not a heuristic, so a ring count that disagrees with the CP count is
+    # a real finding and is reported. They are overlays on the vertex table, not
+    # basin BOUNDARIES: the boundary refinement tools (sawtooth smoothing, ridge
+    # probes, gradient connectors, gradification) are Step 4's, and a ring here
+    # is the connection the operator verified, not a curve that was traced.
+    # Defaults are False on all four -- a ring is drawn only when asked.
+    "show_all_max_connection_loops": False,
+    "show_all_min_connection_loops": False,
+    "show_connection_loops_for_selected_maximum": False,
+    "show_connection_loops_for_selected_minimum": False,
 }
 
 # Schema version of the JSON file written by the "Save Parameters" button.
@@ -319,14 +334,25 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # False, and a v13 file replays exactly the arcs it recorded. The two metrics are
 # absent from those files because the measurement was never made, which
 # diagnose_params reports as "no comparable metric", not as a zero.
-PARAMS_SCHEMA_VERSION = 14
+# Version 15 moves the VERTEX TARGET overlay from Step 4 to Step 3, right after
+# the launch seeds, and adds the four CONNECTION LOOP switches that draw the rings
+# the vertex-target table implies. The rename is the point: at this stage of the
+# workflow the arcs are CONNECTIONS -- the association the targeting rule
+# designates and the operator verifies by eye -- and only in Step 4 do they become
+# BOUNDARIES, after smoothing, ridge probing, gradient tracing and gradification
+# have refined them. v14 is admitted as legacy: the four switches did not exist,
+# so they fill to False, and a v14 file replays exactly the vertex arcs it
+# recorded. The loop metrics (derived_metrics.connection_loop_stats) are absent
+# from those files because the decomposition was never run, which diagnose_params
+# reports as "no comparable metric", not as a zero.
+PARAMS_SCHEMA_VERSION = 15
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.
@@ -428,6 +454,14 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     "basin_vertex_list",
     "basin_vertex_arcs_list",
     "basin_vertex_stats",
+    # basin Step 3: the CONNECTION LOOP findings, per kind. The rings themselves
+    # are geometry the operator can re-chain from basin_vertex_list, so what is
+    # worth saving is the VERDICT: the crossing count that gated discovery, the
+    # ring count against the CP count, and the names of the CPs whose ring failed
+    # to close. A short count is a finding about the field, and a screenshot of a
+    # warning chip is not a record of it. None for a kind means the loops were
+    # never asked for, which is not the same as "asked and found none".
+    "connection_loop_stats",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so
