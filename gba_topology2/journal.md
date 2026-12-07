@@ -5796,3 +5796,127 @@ the next conversation.
 
 **Validation.** `ruff format`/`check` clean; `mypy` Success / 86 files;
 `uv run pytest -q` **1399 passed, 7 skipped**.
+
+---
+
+## 2026-12-07 — Refinement level 1: the gate is `cross_track_deg`, and the success test is arrival, not aim
+
+**Objective.** Add *boundary refinement level 1*: for each vertex-target
+connection, keep the great arc when the launch seed already aims at its target,
+and follow the field when it does not. Trace from both ends, close any remaining
+gap with a great circle, and hand level 2 a path that is a better approximation
+to the real gradient path — explicitly *not* a smooth one.
+
+The operator's test dataset is
+`../Data/PLT/Pd_06_10k_rotated_system_atom1_20261207T220325Z_params.json`: 6
+maxima, 4 minima, 8 saddles, 32 branches, all `unique`, a complete tiling (6/6
+descent rings, 4/4 ascent rings, 0 crossings, 0 open walks). The stated ground
+truth: every descending path is highly curved and must be traced; every ascending
+connection is a great circle.
+
+**The gate metric already existed.** `cross_track_deg` is recorded per branch by
+Step 3 and is exactly "the angle between the launch seed and the connection". On
+this dataset it is bimodal with nothing in between:
+
+| kind | range of `cross_track_deg` | branches |
+|---|---|---|
+| ascent | 0.00 – 0.02 deg | 16 |
+| descent | 21.78 – 22.74 deg | 16 |
+
+A 5 deg gate splits them perfectly, which is the operator's description of the
+dataset confirmed as a number. `AIM_GATE_DEG = 5.0` is therefore *measured, not
+tuned* — any value in roughly the 2–15 deg band gives the same answer here, and 5
+deg is a little over two mesh pitches (2.329 deg), the natural scale.
+
+**Four things had to be discovered before a single leg traced correctly.** All
+four cost real time and all four are now written into the module.
+
+1. **A leg cannot start at a saddle's centre.** Inside a CP's excision boundary
+   the field is the degenerate core the reduction exists to remove. Measured at a
+   saddle centre on this dataset: `f(centre) = 0.004598` and `f(one pitch away) =
+   0.004598` — agreement to 1e-18. There is no gradient to follow, so the leg
+   wanders. The fix is to start at the **launch port**, the point Step 2 already
+   computes on the excision boundary, which is why `refine_connections` takes a
+   `ports` map keyed by `(saddle_id, kind, branch_index)`. The drawn path runs
+   centre → port → … so the connection stays attached to the CP the table names.
+2. **An absolute progress test is unusable on these fields.** They span ~1e-3 and
+   the interpolation noise is ~1e-18, so `gain > 0` reports progress forever and
+   a leg sitting in a degenerate core never stalls. The tracer already knew this:
+   progress is a fraction of the field's global span
+   (`_MIN_PROGRESS_FRACTION = 1e-9`). The refinement adopts the same rule.
+3. **The success test is ARRIVAL, not AIM.** This was the expensive one. The
+   first version stopped a leg when its heading aimed within 3 deg of the far
+   endpoint — the operator's "when this reaches some threshold we complete the
+   gradient with a great circle", read literally. On the real field it fires
+   almost immediately and almost nowhere: the descent branch `E-SAD_MC11 →
+   E-MIN_MC7` aims within 3 deg while still **36 deg away** from the minimum, and
+   the resulting closing leg was 27.8 deg — longer than the tracing saved, so the
+   "refined" path was worse than the great circle it replaced. Instrumenting the
+   same leg step by step showed it *does* reach the minimum: at step 28 it is
+   0.23 deg from the centre, and the field along the way falls monotonically from
+   0.004598 to 0.004524. The leg was being stopped, not failing. The fix is the
+   tracer's own convention: a leg succeeds when it **enters the target's excision
+   disc**, `stop_within_rad` taken from `eff_disc_geometry`. With that, all 16
+   descent branches arrive and the closing leg is at most 3.4 deg — inside the
+   3.55 deg disc, i.e. invisible.
+4. **A one-pitch step orbits on a discretised peak.** The sample lands past the
+   extremum, the gradient there points back over the top, and the path settles
+   into a two-point cycle that burns the whole budget. The tracer resolves this by
+   being *captured* onto the maximum's disc; a refinement leg has no disc to be
+   captured by, so the cycle is detected (a step landing within 1e-9 rad of a
+   point already visited) and the leg is called stalled.
+
+**`unit(x) or fallback` is a bug, not an idiom.** `or` evaluates the truth value
+of the array and raises `ValueError` on anything with more than one element. It
+appeared twice, survived `ruff` and `mypy`, and only showed up at runtime. Use
+`_unit_or(x, fallback)`.
+
+**The name `refine_connections` was already taken.** `max_connection.py` exports
+`refine_connections` — the *ridge smoothing* post-pass that the Additional Tools
+`refine_ridge_paths` / `coarse_ridge_curves` switches drive, imported at
+`sphere_viewer.py:145`. The new module keeps its own name inside
+`connection_refine.py` and must be **aliased** at the viewer's import site. This
+is the silent-shadowing trap recorded in the loops entry: same-name imports at
+that line are accepted by both linters and the later binding wins. It is also the
+operator's instruction, restated as a fact about the code: the Additional Tools
+are not to be repurposed, and this is a new tool.
+
+**The mutual-aim meeting test is implemented and is not what connects this
+dataset.** Both legs are stepped together and the tips' headings are compared
+against each other (`_aim_angle` on both sides, both within `MEETING_TOL_DEG =
+3.0`). On Pd_06_10k it never fires, because the saddle-side leg arrives on its
+own every time — the first attempt succeeds, so the rescue is never needed. It is
+covered by a synthetic test (a monotone slope, no discs, legs converging) so the
+machinery is exercised; it is untested on real data and should be expected to
+earn its keep on a noisier field.
+
+**Measured on the test dataset** (32 branches, 1.0 s total, offline via
+`diagnose_params.build_context` + `run_stages(stop_after="launch")`):
+
+| method | count | detail |
+|---|---|---|
+| `geodesic` | 16 | every ascent branch, gate passed, `gap = 0.00` |
+| `traced` | 16 | every descent branch, `status = arrived` |
+| `traced_from_target` / `met` / `unrefined` | 0 | — |
+
+Descent `gap_deg` 2.14 – 3.38 (all inside the 3.55 deg minimum disc),
+`curvature_ratio` 1.11 – 1.12, 26–27 integration steps per branch. The ratio is
+the number the operator judges by eye: the field's path is 12 % longer than the
+chord, which is the curvature visible on screen.
+
+**Saddle positions are not in `basin_centers_list`.** A snapshot's
+`basin_centers_list` carries the 10 extrema only; the 8 saddles have to come from
+the launch seeds (`ctx.seeds[].saddle_position`, centred frame) — which is the
+same object that carries the ports, so the viewer already has everything the
+refinement needs in one place.
+
+**Files.** `gba_topology2/src/connection_refine.py` (new),
+`tests/test_connection_refine.py` (new, 40 tests).
+
+**Deliberately not done.** No viewer wiring, no Step 4 card, no CLI flag — the
+compute is a module with a measured contract first, per the atomic-unit rule. No
+smoothing: level 1 output is piecewise and the `curvature_ratio` / `gap_deg`
+fields exist so level 2 can report what it cleaned up. No crossing repair.
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success;
+`uv run pytest -q` **1439 passed, 7 skipped**.

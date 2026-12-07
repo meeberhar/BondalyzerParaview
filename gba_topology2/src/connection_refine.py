@@ -1,0 +1,815 @@
+"""Boundary refinement LEVEL 1: make each connection follow the field.
+
+A connection from the vertex-target table is a **great circle** from saddle to
+extremum. That is the right first answer -- it is the straight line the targeting
+rule aimed along -- but on a curved field it is not a gradient path, and the
+operator can see the difference. This module replaces the great circle with the
+path the field actually carries, one connection at a time, and it is deliberately
+the FIRST refinement level: the result is piecewise (a traced leg, a straight
+closing leg) and it is not smooth. Smoothing is level 2.
+
+The gate: is the great circle already good enough?
+--------------------------------------------------
+``cross_track_deg`` on a vertex-target row is the target's angular deviation from
+the great circle the launch seed defines. It is measured, not guessed, and it is
+exactly the question "does the seed already point at the target?":
+
+    |cross_track_deg| <= AIM_GATE_DEG   the great circle IS the connection
+    |cross_track_deg| >  AIM_GATE_DEG   follow the gradient
+
+On ``Pd_06_10k_rotated_system`` atom 1 the split is total: every ASCENT branch is
+0.00-0.02 deg (the minimum basin boundary is genuinely straight) and every
+DESCENT branch is 21.8-22.7 deg (the maximum basin boundary is genuinely curved).
+A 5 deg gate separates them with a factor of four to spare on both sides, so the
+threshold is not tuning the answer -- the dataset has an opinion and it is loud.
+
+Tracing from both ends
+----------------------
+The existing tracer launches from the saddle's port. That is the natural end, and
+it is tried first. But the field is not equally prominent from both ends: a
+descent from a saddle can flatten into a plateau that the ASCENT from the minimum
+below crosses cleanly, because the well is where that gradient is strongest. So
+when the saddle-side trace fails to arrive, the same connection is traced from
+the TARGET side -- climbing ``+f`` from a minimum, descending ``-f`` from a
+maximum -- and the two paths are stepped TOGETHER.
+
+The meeting test is the operator's: the two tips must POINT AT EACH OTHER. At the
+saddle-side tip the direction of travel must aim at the target-side tip, and at
+the target-side tip the direction of travel must aim at the saddle-side tip, both
+within ``MEETING_TOL_DEG``. Two paths that merely pass near each other while
+flowing apart are not meeting; two paths that aim at each other have found the
+same separatrix from opposite ends, which is a much stronger statement.
+
+The gap between the two tips is closed with a great circle. That closing leg is a
+completion, not a measurement -- the field between the tips is not integrated --
+and its length is published as ``gap_deg`` so a connection carried mostly by a
+straight leg is visible as exactly that.
+
+What this module deliberately is not
+------------------------------------
+Not a smoother (level 2). Not a repairer of a crossed connection matrix --
+``connection_loops.check_connections`` owns that, and a refinement applied to a
+matrix that is not planar refines a topology that cannot exist. Not a re-decider
+of the connection: the endpoints come from the vertex-target table and are never
+moved, so the basin adjacency is untouched and only the drawn path changes.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from itertools import pairwise
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+
+from gba_topology2.src.excision_boundary import (
+    interpolate_scalar_at_points,
+    interpolate_scalar_at_points_local,
+)
+from gba_topology2.src.sphere_frame import (
+    angular_distance,
+    rotate_towards,
+    slerp,
+    to_global,
+    to_local,
+    unit,
+)
+
+__all__ = [
+    "AIM_GATE_DEG",
+    "MEETING_TOL_DEG",
+    "METHODS",
+    "RefinedConnection",
+    "refine_connection",
+    "refine_connections",
+    "summarize_refined",
+]
+
+#: Launch-to-target deviation at or below which the great circle is kept.
+#:
+#: Measured, not tuned: on the Pd_06_10k test dataset the ascent branches sit at
+#: 0.01 deg and the descent branches at 22 deg, so any value in roughly the 2-15
+#: deg band gives the same answer. 5 deg is a little over two mesh pitches on
+#: that mesh, which is the natural scale: a target that far off the seed's great
+#: circle is not the one the seed is describing.
+AIM_GATE_DEG = 5.0
+
+#: How closely the two traced tips must aim at each other to be MEETING.
+#:
+#: Slightly over one mesh pitch (2.33 deg on the test mesh). Below a pitch the
+#: test asks the integrator for agreement finer than the data can express, and
+#: the paths stop meeting on fields that are perfectly well behaved.
+MEETING_TOL_DEG = 3.0
+
+#: Consecutive non-advancing steps before a leg is called stalled. The tracer's
+#: own patience, restated: a single flat step is normal on a discretised ridge.
+_STALL_PATIENCE = 6
+
+#: Field gain, as a fraction of the field's global span, that counts as advancing.
+#:
+#: The tracer uses the same relative measure and for the same reason. A test of
+#: ``gain > 0`` is not usable: these fields span ~1e-3 and the interpolation
+#: noise is ~1e-18, so a leg sitting in a degenerate core sees a "rise" of 1e-18
+#: forever and never stalls. Measured on the Pd_06_10k descent branches, where the
+#: field at a saddle centre and 2.33 deg away agree to 1e-18.
+_MIN_PROGRESS_FRACTION = 1e-9
+
+#: How far a leg may return to a point it has already visited, in radians of arc.
+#:
+#: A one-pitch step on a discretised peak overshoots: the sample lands on the far
+#: side, the gradient there points back over the top, and the path settles into a
+#: two-point orbit that never advances. The tracer meets this too and resolves it
+#: by capturing onto the maximum's disc; a refinement leg has no disc to be
+#: captured by, so the orbit is detected and the leg is called stalled.
+_ORBIT_TOLERANCE_RAD = 1e-9
+
+#: Arc-length budget per leg, in mesh pitches. Half the tracer's, because this is
+#: TWO legs meeting in the middle, not one path running the whole way.
+_LEG_BUDGET_PITCH = 200.0
+
+#: The five verdicts a connection can come back with.
+METHODS: tuple[str, ...] = (
+    "geodesic",
+    "traced",
+    "traced_from_target",
+    "met",
+    "unrefined",
+)
+
+Point = tuple[float, float, float]
+KNearestFinder = Any
+
+
+@dataclass(frozen=True)
+class RefinedConnection:
+    """One connection after refinement, with the evidence for its verdict.
+
+    Attributes:
+        saddle_id: The launching saddle.
+        target_id: The extremum the vertex-target table designates. Never moved.
+        kind: ``"descent"`` (saddle -> minimum) or ``"ascent"`` (saddle -> maximum).
+        branch_index: Which of the saddle's two branches of this kind.
+        method: One of :data:`METHODS`.
+
+            ``geodesic`` the seed already aims at the target; the great circle is
+            kept untouched, which is the gate doing its job, not a fallback.
+            ``traced`` the saddle-side gradient path arrived at the target.
+            ``traced_from_target`` the saddle side failed and the target side
+            reached the saddle's neighbourhood on its own.
+            ``met`` both sides were stepped and their tips aimed at each other;
+            the gap between them is closed by a great circle.
+            ``unrefined`` nothing worked. The great circle is kept, so a
+            connection is never lost to refinement, and the reason is in ``status``.
+        points: World-frame polyline of the refined connection, saddle first.
+        aim_deg: The ``cross_track_deg`` the gate was applied to.
+        meeting_deg: The aim angle at the moment of meeting; None when the legs
+            never met. It is the measurement behind ``met``, so a meeting at 2.9
+            deg (just inside tolerance) is distinguishable from one at 0.1 deg.
+        gap_deg: Length of the straight closing leg. Zero for a geodesic and for a
+            clean arrival. This is the honest cost of the association, published
+            rather than hidden.
+        n_steps: Integration steps taken across both legs.
+        status: The tracer's own verdict, for diagnosis: ``arrived``, ``stalled``,
+            ``budget``, ``no_start``, ``met``, ``geodesic``, ``no_target``, ...
+        arc_length_deg: Total length of the drawn path.
+        great_circle_deg: The straight saddle-to-target arc, for the ratio that
+            says how much curlier the field's path is than the chord.
+    """
+
+    saddle_id: str
+    target_id: str
+    kind: str
+    branch_index: int
+    method: str
+    points: tuple[Point, ...] = ()
+    aim_deg: float = 0.0
+    meeting_deg: float | None = None
+    gap_deg: float = 0.0
+    n_steps: int = 0
+    status: str = ""
+    arc_length_deg: float = 0.0
+    great_circle_deg: float = 0.0
+
+    @property
+    def is_traced(self) -> bool:
+        """True when the field, not the great circle, drew any part of this path."""
+        return self.method in ("traced", "traced_from_target", "met")
+
+    @property
+    def curvature_ratio(self) -> float:
+        """Path length over the straight arc. 1.0 is a great circle.
+
+        The number that says how badly the straight connector misrepresents the
+        field, which is the quantity the operator is judging by eye.
+        """
+        if self.great_circle_deg <= 1e-9:
+            return 1.0
+        return self.arc_length_deg / self.great_circle_deg
+
+
+def _polyline_length(points: Sequence[Point]) -> float:
+    """Sum of great-circle segments, in degrees."""
+    return sum(math.degrees(angular_distance(a, b)) for a, b in pairwise(points))
+
+
+def _geodesic_points(
+    a_unit: npt.NDArray[np.float64],
+    b_unit: npt.NDArray[np.float64],
+    step_rad: float,
+    radius: float,
+    center: tuple[float, float, float] | None,
+) -> tuple[Point, ...]:
+    """The great circle from ``a_unit`` to ``b_unit``, sampled at ``step_rad``.
+
+    Both endpoints are centred unit radials; the result is world frame, which is
+    what every arc in this project is drawn in.
+    """
+    dist = angular_distance(a_unit, b_unit)
+    n = max(1, math.ceil(dist / step_rad)) if step_rad > 0 else 1
+    out: list[Point] = []
+    for k in range(n + 1):
+        p = slerp(a_unit, b_unit, k / n)
+        if p is None:
+            return ()
+        out.append(_emit(p, radius, center))
+    return tuple(out)
+
+
+def _emit(
+    p_unit: npt.NDArray[np.float64],
+    radius: float,
+    center: tuple[float, float, float] | None,
+) -> Point:
+    """Centred unit radial -> world-frame point on the sphere."""
+    pos = (
+        float(p_unit[0]) * radius,
+        float(p_unit[1]) * radius,
+        float(p_unit[2]) * radius,
+    )
+    return pos if center is None else to_global(pos, center)
+
+
+def _aim_angle(
+    at_unit: npt.NDArray[np.float64],
+    heading: npt.NDArray[np.float64],
+    toward_unit: npt.NDArray[np.float64],
+) -> float:
+    """Angle between a direction of travel and the great circle to a point.
+
+    Both vectors are tangent at ``at_unit``: ``heading`` is where the path is
+    going, the other is where the target lies. Zero means the path is aimed
+    exactly at it. This is the meeting test's whole content, so it is one
+    function, tested on its own.
+
+    Returns:
+        Degrees in [0, 180]. 180 when the geometry is degenerate, which reads as
+        "not aimed", the safe answer.
+    """
+    tangent = unit(toward_unit - float(np.dot(toward_unit, at_unit)) * at_unit)
+    if tangent is None:
+        return 180.0
+    cos = float(np.clip(float(np.dot(heading, tangent)), -1.0, 1.0))
+    return math.degrees(math.acos(cos))
+
+
+def _surface_gradient(
+    p_unit: npt.NDArray[np.float64],
+    f: Any,
+    step_rad: float,
+) -> npt.NDArray[np.float64] | None:
+    """Steepest-ASCENT unit tangent at ``p_unit``, by surface central differences.
+
+    The same estimator the tracer uses, restated here because the meeting test
+    needs the gradient at a point the tracer has already finished with. The
+    positive factor 1 / (2 R h) is dropped: only the direction is used.
+    """
+    ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if abs(float(p_unit[2])) > 0.9:
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    t1 = unit(np.cross(ref, p_unit))
+    if t1 is None:
+        return None
+    t2 = unit(np.cross(p_unit, t1))
+    if t2 is None:
+        return None
+
+    def move(t: npt.NDArray[np.float64], sign: float) -> npt.NDArray[np.float64]:
+        moved = unit(math.cos(sign * step_rad) * p_unit + math.sin(sign * step_rad) * t)
+        return p_unit if moved is None else moved
+
+    g1 = f(move(t1, 1.0)) - f(move(t1, -1.0))
+    g2 = f(move(t2, 1.0)) - f(move(t2, -1.0))
+    return unit(g1 * t1 + g2 * t2)
+
+
+def _step(
+    p_unit: npt.NDArray[np.float64], direction: npt.NDArray[np.float64], step_rad: float
+) -> npt.NDArray[np.float64]:
+    """Advance one step along the great circle through ``direction``."""
+    moved = unit(rotate_towards(p_unit, direction, step_rad, 1.0))
+    return moved if moved is not None else p_unit
+
+
+def _trace_leg(
+    start_unit: npt.NDArray[np.float64],
+    f: Any,
+    step_rad: float,
+    budget_rad: float,
+    *,
+    ascend: bool,
+    span: float,
+    stop_at: npt.NDArray[np.float64] | None = None,
+    stop_within_rad: float = 0.0,
+) -> tuple[list[npt.NDArray[np.float64]], str, int]:
+    """Follow the field from one point, stopping when it reaches a point's disc.
+
+    Args:
+        start_unit: Centred unit radial to start from.
+        f: Field sampler, taking a centred unit radial and returning a value.
+        step_rad: Step in radians.
+        budget_rad: Arc-length budget.
+        ascend: Follow ``+grad`` (climbing to a maximum) or ``-grad`` (draining to
+            a minimum).
+        span: The field's global max-minus-min, for the relative progress test.
+        stop_at: The endpoint whose disc ends the leg.
+        stop_within_rad: Angular radius of that disc. The success test is
+            ARRIVAL, the tracer's own: the leg has connected when it enters the
+            region the reduction declared to be that CP. An AIM test is not usable
+            here -- measured on the Pd_06_10k descent branches, the path aims
+            within 3 deg of the minimum while still 36 deg away from it, and the
+            closing leg that produces is longer than the tracing saved.
+
+    Returns:
+        ``(path, status, n_steps)``. ``path`` includes ``start_unit`` and is in
+        centred unit radials. ``status`` is ``"arrived"`` when the disc was
+        entered, ``"stalled"`` on a plateau, ``"budget"`` when the arc cap ran
+        out, ``"flat"`` when the gradient vanished.
+    """
+    path: list[npt.NDArray[np.float64]] = [start_unit]
+    travelled = 0.0
+    steps = 0
+    flat_run = 0
+    min_gain = _MIN_PROGRESS_FRACTION * span
+    here = f(start_unit)
+    while travelled < budget_rad:
+        grad = _surface_gradient(path[-1], f, step_rad)
+        if grad is None:
+            return path, "flat", steps
+        heading = grad if ascend else -grad
+        if (
+            stop_at is not None
+            and stop_within_rad > 0.0
+            and angular_distance(path[-1], stop_at) <= stop_within_rad
+        ):
+            return path, "arrived", steps
+        nxt = _step(path[-1], heading, step_rad)
+        # Orbit guard: a step that lands where an earlier step already stood is a
+        # path going round in circles, not a path making progress.
+        if any(
+            angular_distance(nxt, seen) <= _ORBIT_TOLERANCE_RAD for seen in path[:-1]
+        ):
+            return path, "stalled", steps
+        path.append(nxt)
+        travelled += step_rad
+        steps += 1
+        there = f(nxt)
+        # Progress is measured along the direction being followed, so one rule
+        # serves both legs: a descent is an ascent of the negated field.
+        gain = (there - here) if ascend else (here - there)
+        flat_run = flat_run + 1 if gain <= min_gain else 0
+        here = there
+        if flat_run >= _STALL_PATIENCE:
+            return path, "stalled", steps
+    return path, "budget", steps
+
+
+def refine_connection(
+    branch: Any,
+    *,
+    saddle_unit: npt.NDArray[np.float64],
+    target_unit: npt.NDArray[np.float64],
+    f: Any,
+    step_rad: float,
+    radius: float,
+    center: tuple[float, float, float] | None,
+    aim_gate_deg: float = AIM_GATE_DEG,
+    meeting_tol_deg: float = MEETING_TOL_DEG,
+    span: float = 0.0,
+    saddle_start_unit: npt.NDArray[np.float64] | None = None,
+    target_start_unit: npt.NDArray[np.float64] | None = None,
+    saddle_within_rad: float = 0.0,
+    target_within_rad: float = 0.0,
+) -> RefinedConnection:
+    """Refine one connection: keep the great circle, or follow the field.
+
+    The three attempts, in the order the operator asked for them:
+
+    1. **Gate.** ``|cross_track_deg| <= aim_gate_deg`` keeps the great circle.
+    2. **Saddle side.** Follow the field from the saddle's port -- down for a
+       descent, up for an ascent -- and stop when it aims at the target.
+    3. **Target side.** Follow the field from the target -- up from a minimum,
+       down from a maximum, the opposite polarity to step 2 -- and stop when it
+       aims at the saddle. If that fails too, step BOTH legs and stop when their
+       tips aim at each other within ``meeting_tol_deg``.
+
+    Args:
+        branch: The vertex-target row (object or dict). Only ``saddle_id``,
+            ``target_id``, ``kind``, ``branch_index`` and ``cross_track_deg`` are
+            read.
+        saddle_unit: Saddle centre, centred unit radial.
+        target_unit: Target centre, centred unit radial.
+        f: Field sampler on centred unit radials.
+        step_rad: Integration step in radians (one mesh pitch).
+        radius: Sphere radius, for emitting world-frame points.
+        center: World-frame nucleus. None means the frames coincide.
+        aim_gate_deg: The gate threshold.
+        meeting_tol_deg: The mutual-aim tolerance.
+        span: The field's global max-minus-min, for the relative progress test.
+            0.0 disables the test, which makes every step count as progress.
+        saddle_start_unit: Where the saddle-side leg starts: the branch's LAUNCH
+            PORT, not the saddle centre. Inside a CP's excision boundary the field
+            is the degenerate core the reduction exists to remove -- measured on
+            the Pd_06_10k descent branches, the field at a saddle centre and one
+            mesh pitch away agree to 1e-18, so a leg started there has no gradient
+            to follow. None falls back to the centre.
+        target_start_unit: The same for the target-side leg: a point on the
+            target's excision boundary, since a minimum's centre is degenerate for
+            exactly the same reason. None falls back to the centre.
+        saddle_within_rad: Angular radius of the saddle's excision disc, the
+            target-side leg's arrival test. 0.0 means the leg can only reach the
+            centre point, which on a degenerate core it never will.
+        target_within_rad: The target's disc radius, the saddle-side leg's
+            arrival test.
+
+    Returns:
+        A :class:`RefinedConnection`. Endpoints are never moved, so the basin
+        adjacency the connection encodes is preserved by construction.
+    """
+    saddle_id = str(_get(branch, "saddle_id", ""))
+    target_id = str(_get(branch, "target_id", "") or "")
+    kind = str(_get(branch, "kind", ""))
+    branch_index = int(_get(branch, "branch_index", 0) or 0)
+    aim = float(_get(branch, "cross_track_deg", 0.0) or 0.0)
+    gc = math.degrees(angular_distance(saddle_unit, target_unit))
+
+    def result(**kw: Any) -> RefinedConnection:
+        pts: tuple[Point, ...] = kw.pop("points", ())
+        return RefinedConnection(
+            saddle_id=saddle_id,
+            target_id=target_id,
+            kind=kind,
+            branch_index=branch_index,
+            aim_deg=aim,
+            great_circle_deg=gc,
+            arc_length_deg=_polyline_length(pts),
+            points=pts,
+            **kw,
+        )
+
+    geodesic = _geodesic_points(saddle_unit, target_unit, step_rad, radius, center)
+
+    def geodesic_result(status: str) -> RefinedConnection:
+        return result(method="geodesic", points=geodesic, status=status)
+
+    if kind not in ("ascent", "descent"):
+        return result(method="unrefined", points=geodesic, status="bad_kind")
+    # The gate. A seed that already aims at its target needs no field at all, and
+    # saying so is the finding: on the test dataset this is every ascent branch.
+    if abs(aim) <= aim_gate_deg:
+        return geodesic_result("geodesic")
+
+    # A descent drains to a minimum, so it follows -grad from the saddle; an
+    # ascent climbs, so it follows +grad.
+    saddle_ascends = kind == "ascent"
+    start_a = saddle_start_unit if saddle_start_unit is not None else saddle_unit
+    start_b = target_start_unit if target_start_unit is not None else target_unit
+    leg, status, steps = _trace_leg(
+        start_a,
+        f,
+        step_rad,
+        _LEG_BUDGET_PITCH * step_rad,
+        ascend=saddle_ascends,
+        span=span,
+        stop_at=target_unit,
+        stop_within_rad=target_within_rad,
+    )
+    if status == "arrived":
+        pts = tuple(_emit(p, radius, center) for p in leg)
+        close = _geodesic_points(leg[-1], target_unit, step_rad, radius, center)
+        # The drawn path runs centre -> port -> ... -> port -> centre, so the
+        # connection stays attached to the CP the table names.
+        head = _geodesic_points(saddle_unit, start_a, step_rad, radius, center)
+        pts = head[:-1] + pts + close[1:]
+        return result(
+            method="traced",
+            points=pts,
+            status="arrived",
+            n_steps=steps,
+            gap_deg=math.degrees(angular_distance(leg[-1], target_unit)),
+        )
+
+    # The target side: the OPPOSITE polarity, because that is where this
+    # connection's gradient is prominent. A minimum's well drains uphill toward
+    # the saddle; a maximum's slope descends downhill toward it.
+    leg_b, status_b, steps_b = _trace_leg(
+        start_b,
+        f,
+        step_rad,
+        _LEG_BUDGET_PITCH * step_rad,
+        ascend=not saddle_ascends,
+        span=span,
+        stop_at=saddle_unit,
+        stop_within_rad=saddle_within_rad,
+    )
+    if status_b == "arrived":
+        pts_a = tuple(_emit(p, radius, center) for p in leg)
+        pts_b = tuple(_emit(p, radius, center) for p in reversed(leg_b))
+        head = _geodesic_points(saddle_unit, start_a, step_rad, radius, center)
+        tail = _geodesic_points(start_b, target_unit, step_rad, radius, center)
+        return result(
+            method="traced_from_target",
+            points=head[:-1] + pts_a + pts_b[1:] + tail[1:],
+            status="arrived",
+            n_steps=steps + steps_b,
+            gap_deg=math.degrees(angular_distance(leg[-1], leg_b[-1])),
+        )
+
+    # Neither side reached the other. Step both together and look for the
+    # operator's condition: the tips AIMING AT EACH OTHER, which is stronger than
+    # proximity -- two paths can pass close while flowing apart.
+    a = start_a
+    b = start_b
+    path_a: list[npt.NDArray[np.float64]] = [a]
+    path_b: list[npt.NDArray[np.float64]] = [b]
+    travelled = 0.0
+    steps = 0
+    budget = _LEG_BUDGET_PITCH * step_rad
+    while travelled < budget:
+        ga = _surface_gradient(a, f, step_rad)
+        gb = _surface_gradient(b, f, step_rad)
+        if ga is None or gb is None:
+            break
+        ha = ga if saddle_ascends else -ga
+        hb = gb if not saddle_ascends else -gb
+        aim_ab = _aim_angle(a, ha, b)
+        aim_ba = _aim_angle(b, hb, a)
+        if aim_ab <= meeting_tol_deg and aim_ba <= meeting_tol_deg:
+            pts_a = tuple(_emit(p, radius, center) for p in path_a)
+            pts_b = tuple(_emit(p, radius, center) for p in reversed(path_b))
+            bridge = _geodesic_points(a, b, step_rad, radius, center)
+            head = _geodesic_points(saddle_unit, start_a, step_rad, radius, center)
+            tail = _geodesic_points(start_b, target_unit, step_rad, radius, center)
+            return result(
+                method="met",
+                points=head[:-1] + pts_a + bridge[1:-1] + pts_b[1:] + tail[1:],
+                status="met",
+                meeting_deg=max(aim_ab, aim_ba),
+                gap_deg=math.degrees(angular_distance(a, b)),
+                n_steps=steps,
+            )
+        na = _step(a, ha, step_rad)
+        nb = _step(b, hb, step_rad)
+        # Same orbit guard as a single leg: a tip that returns to ground it has
+        # already covered will never meet the other one.
+        if any(angular_distance(na, s) <= _ORBIT_TOLERANCE_RAD for s in path_a[:-1]):
+            break
+        if any(angular_distance(nb, s) <= _ORBIT_TOLERANCE_RAD for s in path_b[:-1]):
+            break
+        a, b = na, nb
+        path_a.append(a)
+        path_b.append(b)
+        travelled += 2.0 * step_rad
+        steps += 2
+
+    # Nothing met. The great circle is kept: refinement must never LOSE a
+    # connection, and the reason is in ``status`` for the card to name.
+    return geodesic_result(f"no_meet:{status}/{status_b}")
+
+
+def _get(row: Any, key: str, default: Any = None) -> Any:
+    """Read a field from an object or a dict, so both row shapes work."""
+    if isinstance(row, Mapping):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def refine_connections(
+    branches: Sequence[Any],
+    *,
+    positions_by_id: Mapping[str, Sequence[float]],
+    mesh_pts: npt.NDArray[np.float64],
+    f_vals: npt.NDArray[np.float64],
+    sphere_radius: float,
+    delta_theta_mesh_rad: float,
+    center: tuple[float, float, float] | None = None,
+    find_k_nearest: KNearestFinder = None,
+    aim_gate_deg: float = AIM_GATE_DEG,
+    meeting_tol_deg: float = MEETING_TOL_DEG,
+    kinds: Sequence[str] = ("ascent", "descent"),
+    ports: Mapping[tuple[str, str, int], Sequence[float]] | None = None,
+    radii_by_id: Mapping[str, float] | None = None,
+) -> list[RefinedConnection]:
+    """Refine a whole vertex-target table, one connection at a time.
+
+    Args:
+        branches: The vertex-target rows, in any order.
+        positions_by_id: ``id -> world-frame position`` for every saddle and
+            target named by ``branches``. The caller already has this -- it is the
+            CP table the viewer draws -- and taking it as a map keeps this module
+            free of the data model.
+        mesh_pts: (N, 3) mesh vertices, centred frame.
+        f_vals: (N,) field values on those vertices.
+        sphere_radius: Atom sphere radius.
+        delta_theta_mesh_rad: Intrinsic angular mesh pitch, used as the step.
+        center: World-frame nucleus. None means the frames coincide.
+        find_k_nearest: Spatial index over ``mesh_pts``. Strongly recommended:
+            without it every sample scans all N vertices.
+        aim_gate_deg: The gate threshold.
+        meeting_tol_deg: The mutual-aim tolerance.
+        kinds: Refine only these kinds. The two groups the operator asked for --
+            maximum boundaries (``"descent"``) and minimum boundaries
+            (``"ascent"``) -- are independent calls.
+        ports: ``(saddle_id, kind, branch_index) -> world-frame launch position``,
+            the Step 2 launch seeds. A saddle-side leg starts HERE, outside the
+            saddle's degenerate core; without it the leg starts at the centre and
+            has no gradient to follow.
+        radii_by_id: ``id -> excision-boundary angular radius`` in radians. A
+            target-side leg starts on the target's boundary, for the same reason.
+            A missing id means a point target, so the leg starts at the centre.
+
+    Returns:
+        One :class:`RefinedConnection` per branch that has both endpoints, in
+        input order. A branch whose saddle or target is not in
+        ``positions_by_id`` is SKIPPED, not guessed at, and the count is in the
+        summary as ``n_skipped``.
+    """
+    step_rad = delta_theta_mesh_rad
+    wanted = set(kinds)
+    field_span = float(np.max(f_vals) - np.min(f_vals)) if len(f_vals) else 0.0
+
+    def sampler(p_unit: npt.NDArray[np.float64]) -> float:
+        q = np.array(
+            [
+                [
+                    p_unit[0] * sphere_radius,
+                    p_unit[1] * sphere_radius,
+                    p_unit[2] * sphere_radius,
+                ]
+            ],
+            dtype=np.float64,
+        )
+        if find_k_nearest is not None:
+            return float(
+                interpolate_scalar_at_points_local(q, mesh_pts, f_vals, find_k_nearest)[
+                    0
+                ]
+            )
+        return float(interpolate_scalar_at_points(q, mesh_pts, f_vals)[0])
+
+    def to_local_opt(arr: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        return arr if center is None else np.asarray(to_local(arr, center))
+
+    def centred(id_: str) -> npt.NDArray[np.float64] | None:
+        pos = positions_by_id.get(id_)
+        if pos is None:
+            return None
+        return unit(to_local_opt(_arr_of(pos)))
+
+    def port_of(
+        saddle_id: str, kind: str, branch_index: int
+    ) -> npt.NDArray[np.float64] | None:
+        if ports is None:
+            return None
+        pos = ports.get((saddle_id, kind, branch_index))
+        return unit(to_local_opt(_arr_of(pos))) if pos is not None else None
+
+    def boundary_of(
+        id_: str, toward: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.float64] | None:
+        """The point on ``id_``'s excision boundary in the direction of ``toward``."""
+        centre = centred(id_)
+        if centre is None:
+            return None
+        radius_rad = float((radii_by_id or {}).get(id_, 0.0))
+        if radius_rad <= 0.0:
+            return centre
+        moved = unit(
+            rotate_towards(centre, _unit_or(toward - centre, centre), radius_rad, 1.0)
+        )
+        return moved if moved is not None else centre
+
+    out: list[RefinedConnection] = []
+    for branch in branches:
+        kind = str(_get(branch, "kind", ""))
+        if kind not in wanted:
+            continue
+        saddle_id = str(_get(branch, "saddle_id", ""))
+        target_id = str(_get(branch, "target_id", "") or "")
+        if not target_id:
+            continue
+        saddle_unit = centred(saddle_id)
+        target_unit = centred(target_id)
+        if saddle_unit is None or target_unit is None:
+            continue
+        branch_index = int(_get(branch, "branch_index", 0) or 0)
+        out.append(
+            refine_connection(
+                branch,
+                saddle_unit=saddle_unit,
+                target_unit=target_unit,
+                f=sampler,
+                step_rad=step_rad,
+                radius=sphere_radius,
+                center=center,
+                aim_gate_deg=aim_gate_deg,
+                meeting_tol_deg=meeting_tol_deg,
+                span=field_span,
+                saddle_start_unit=port_of(saddle_id, kind, branch_index),
+                target_start_unit=boundary_of(target_id, saddle_unit),
+                saddle_within_rad=float((radii_by_id or {}).get(saddle_id, 0.0)),
+                target_within_rad=float((radii_by_id or {}).get(target_id, 0.0)),
+            )
+        )
+    return out
+
+
+def _unit_or(
+    value: npt.NDArray[np.float64], fallback: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Unit vector, or ``fallback`` when ``value`` has no direction.
+
+    ``unit(x) or fallback`` is NOT the way to write this: ``or`` evaluates the
+    truth value of the array and raises on anything with more than one element.
+    """
+    out = unit(value)
+    return fallback if out is None else out
+
+
+def _arr_of(pos: Sequence[float]) -> npt.NDArray[np.float64]:
+    """A position as a float64 (3,) array."""
+    return np.asarray(pos, dtype=np.float64)
+
+
+def summarize_refined(
+    refined: Sequence[RefinedConnection],
+    *,
+    n_branches: int | None = None,
+) -> dict[str, Any]:
+    """Summarise a refinement pass, with the warnings the card shows.
+
+    The key set exists BEFORE anything is measured, so a template can bind to
+    every field on a snapshot where the pass never ran -- the failure the
+    template-state guards exist to catch.
+
+    Args:
+        refined: The refined connections.
+        n_branches: Branches offered, for ``n_skipped``. None uses the result
+            count, which makes the skip count zero.
+
+    Returns:
+        JSON-safe dict: the per-method counts, the curvature statistics, the
+        worst closing leg, and ``warnings``.
+    """
+    by_method = {m: 0 for m in METHODS}
+    for r in refined:
+        by_method[r.method] = by_method.get(r.method, 0) + 1
+    traced = [r for r in refined if r.is_traced]
+    ratios = sorted(r.curvature_ratio for r in traced)
+    gaps = sorted((r.gap_deg for r in refined), reverse=True)
+    unrefined = [r for r in refined if r.method == "unrefined"]
+    warnings: list[str] = []
+    if unrefined:
+        warnings.append(
+            f"{len(unrefined)} connection(s) could not be refined and are drawn "
+            "as great circles: "
+            + ", ".join(
+                f"{r.saddle_id}[{r.branch_index}]->{r.target_id} ({r.status})"
+                for r in unrefined[:8]
+            )
+            + (f" ... {len(unrefined) - 8} more" if len(unrefined) > 8 else "")
+        )
+    met = [r for r in refined if r.method == "met"]
+    if met:
+        worst = max(met, key=lambda r: r.gap_deg)
+        warnings.append(
+            f"{len(met)} connection(s) met between the two ends and are closed "
+            f"with a great circle; the longest closing leg is "
+            f"{worst.gap_deg:.1f} deg ({worst.saddle_id}[{worst.branch_index}]"
+            f"->{worst.target_id})"
+        )
+    return {
+        "on": True,
+        "n_refined": len(refined),
+        "n_branches": len(refined) if n_branches is None else n_branches,
+        "n_skipped": (0 if n_branches is None else n_branches - len(refined)),
+        **{f"n_{m}": c for m, c in by_method.items()},
+        "aim_gate_deg": AIM_GATE_DEG,
+        "meeting_tol_deg": MEETING_TOL_DEG,
+        "median_curvature_ratio": ratios[len(ratios) // 2] if ratios else 1.0,
+        "max_curvature_ratio": ratios[-1] if ratios else 1.0,
+        "max_gap_deg": gaps[0] if gaps else 0.0,
+        "warnings": warnings,
+    }

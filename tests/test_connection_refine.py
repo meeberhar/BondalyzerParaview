@@ -1,0 +1,646 @@
+"""Tests for boundary refinement level 1.
+
+The module answers one question per connection: does the field, or the great
+circle, describe this path? The tests use an analytic field on the unit sphere
+whose gradient paths are known in closed form, so "the path is right" is a fact
+being checked and not a number being recorded.
+
+The field is a dipole, ``f(p) = c . p``, whose climb runs to ``c`` and whose
+descent runs to ``-c``. It is deliberately simple: the point of these tests is the
+module's DECISIONS, and a field with a degenerate set would make traces stall for
+reasons that have nothing to do with the code under test.
+
+Three behaviours matter most:
+
+* the **gate** -- a seed that already aims at its target must keep the great
+  circle, and one degree past the threshold must not;
+* **arrival** -- a traced leg is only allowed to stop on a target's excision
+  disc, because an aim test stops 36 deg short on a real field;
+* **no connection is ever lost** -- every failure path returns the great circle
+  with the reason in ``status``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+import pytest
+
+from gba_topology2.src.connection_refine import (
+    AIM_GATE_DEG,
+    MEETING_TOL_DEG,
+    METHODS,
+    RefinedConnection,
+    _aim_angle,
+    _polyline_length,
+    _surface_gradient,
+    _trace_leg,
+    refine_connection,
+    refine_connections,
+    summarize_refined,
+)
+
+RADIUS = 1.0
+PITCH = math.radians(5.0)
+
+MAX_DISC = math.radians(6.0)
+MIN_DISC = math.radians(6.0)
+SADDLE_DISC = math.radians(10.0)
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    arr = np.asarray(v, dtype=np.float64)
+    n = float(np.linalg.norm(arr))
+    return arr / n if n > 1e-15 else arr
+
+
+def _latlon(lat_deg: float, lon_deg: float) -> np.ndarray:
+    lat, lon = math.radians(lat_deg), math.radians(lon_deg)
+    return _unit(
+        np.array(
+            [
+                math.cos(lat) * math.cos(lon),
+                math.cos(lat) * math.sin(lon),
+                math.sin(lat),
+            ]
+        )
+    )
+
+
+def _field(pts: np.ndarray, toward: np.ndarray) -> np.ndarray:
+    """Dipole values on a (N, 3) array of unit radials."""
+    return np.asarray(pts, dtype=np.float64) @ np.asarray(toward, dtype=np.float64)
+
+
+def _sampler(toward: np.ndarray) -> Callable[[np.ndarray], float]:
+    """The dipole as a point sampler on centred unit radials."""
+    c = _unit(toward)
+
+    def f(p_unit: np.ndarray) -> float:
+        return float(np.dot(c, np.asarray(p_unit, dtype=np.float64)))
+
+    return f
+
+
+def _mesh(n_lat: int = 60, n_lon: int = 120) -> np.ndarray:
+    pts: list[np.ndarray] = []
+    for i in range(n_lat):
+        lat = -90.0 + 180.0 * i / (n_lat - 1)
+        for j in range(n_lon):
+            lon = -180.0 + 360.0 * j / n_lon
+            pts.append(_latlon(lat, lon))
+    return np.array(pts)
+
+
+# A meridian layout, so every geodesic below is a meridian arc and its length
+# reads off the latitudes.
+MAX_A = _latlon(60.0, 20.0)
+MIN_B = _latlon(-60.0, 20.0)
+# A descent follows -grad, so the dipole c . p drains to -c. This is the field
+# whose DESCENT runs into MIN_B (and whose climb runs into MAX_A).
+TO_MIN = _unit(-MIN_B)
+# Midpoint of the MAX_A -> MIN_B meridian. A climb out of MIN_B passes through it.
+SADDLE = _latlon(0.0, 20.0)
+# Just south of the saddle: the descent from here runs on to MIN_B.
+SADDLE_SOUTH = _latlon(-4.0, 20.0)
+# Just north of it: the descent climbs over MAX_A and runs away from MIN_B.
+SADDLE_NORTH = _latlon(4.0, 20.0)
+MESH = _mesh()
+
+
+def _branch(
+    kind: str = "descent",
+    aim: float = 20.0,
+    saddle_id: str = "SAD_1",
+    target_id: str = "MIN_1",
+    branch_index: int = 0,
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "saddle_id": saddle_id,
+        "target_id": target_id,
+        "branch_index": branch_index,
+        "cross_track_deg": aim,
+    }
+
+
+# --------------------------------------------------------------------------
+# _aim_angle: the meeting test's whole content, on its own.
+# --------------------------------------------------------------------------
+
+
+class TestAimAngle:
+    def test_aimed_at_target_is_zero(self) -> None:
+        at = _latlon(0.0, 0.0)
+        heading = _latlon(0.0, 90.0)  # east, tangent at (0, 0)
+        target = _latlon(0.0, 60.0)  # due east along the equator
+        assert _aim_angle(at, heading, target) == pytest.approx(0.0, abs=1e-9)
+
+    def test_aimed_away_is_180(self) -> None:
+        at = _latlon(0.0, 0.0)
+        heading = _latlon(0.0, -90.0)
+        target = _latlon(0.0, 60.0)
+        assert _aim_angle(at, heading, target) == pytest.approx(180.0, abs=1e-6)
+
+    def test_quarter_turn_is_90(self) -> None:
+        at = _latlon(0.0, 0.0)
+        heading = _latlon(90.0, 0.0)  # north
+        target = _latlon(0.0, 60.0)  # east
+        assert _aim_angle(at, heading, target) == pytest.approx(90.0, abs=1e-6)
+
+    def test_target_at_the_current_point_is_degenerate_not_nan(self) -> None:
+        at = _latlon(0.0, 0.0)
+        assert _aim_angle(at, at, at) == 180.0
+
+    def test_off_sphere_target_is_the_same_direction(self) -> None:
+        at = _latlon(0.0, 0.0)
+        heading = _latlon(0.0, 90.0)
+        target = _latlon(0.0, 60.0)
+        assert _aim_angle(at, heading, 0.3 * target) == pytest.approx(
+            _aim_angle(at, heading, 9.0 * target), abs=1e-9
+        )
+
+
+# --------------------------------------------------------------------------
+# The gate.
+# --------------------------------------------------------------------------
+
+
+class TestGate:
+    def _run(self, aim: float, kind: str = "descent") -> RefinedConnection:
+        return refine_connection(
+            _branch(kind=kind, aim=aim),
+            saddle_unit=SADDLE,
+            target_unit=MIN_B,
+            f=_sampler(TO_MIN),
+            step_rad=PITCH,
+            radius=RADIUS,
+            center=None,
+            span=2.0,
+            saddle_start_unit=SADDLE_SOUTH,
+            target_within_rad=MIN_DISC,
+            saddle_within_rad=SADDLE_DISC,
+        )
+
+    def test_below_gate_keeps_the_great_circle(self) -> None:
+        out = self._run(AIM_GATE_DEG - 0.001)
+        assert out.method == "geodesic"
+        assert out.status == "geodesic"
+
+    def test_exactly_at_gate_keeps_the_great_circle(self) -> None:
+        assert self._run(AIM_GATE_DEG).method == "geodesic"
+
+    def test_one_degree_past_the_gate_traces(self) -> None:
+        # A gate that was PASSED is visible even when the trace then falls back:
+        # the fallback status names the tracing verdicts, a gated row never does.
+        assert self._run(AIM_GATE_DEG + 1.0).status != "geodesic"
+
+    def test_gate_uses_the_magnitude_of_the_aim(self) -> None:
+        assert self._run(-AIM_GATE_DEG).status == "geodesic"
+        assert self._run(-AIM_GATE_DEG - 1.0).status != "geodesic"
+
+    def test_geodesic_path_is_the_straight_arc(self) -> None:
+        out = self._run(0.0)
+        assert out.curvature_ratio == pytest.approx(1.0, abs=1e-9)
+        assert out.points[0] == pytest.approx(tuple(SADDLE * RADIUS), abs=1e-9)
+        assert out.points[-1] == pytest.approx(tuple(MIN_B * RADIUS), abs=1e-9)
+
+    def test_unknown_kind_is_unrefined_not_dropped(self) -> None:
+        out = refine_connection(
+            _branch(kind="sideways", aim=99.0),
+            saddle_unit=SADDLE,
+            target_unit=MIN_B,
+            f=_sampler(TO_MIN),
+            step_rad=PITCH,
+            radius=RADIUS,
+            center=None,
+        )
+        assert out.method == "unrefined"
+        assert out.status == "bad_kind"
+        assert out.points
+
+
+# --------------------------------------------------------------------------
+# The gradient estimator.
+# --------------------------------------------------------------------------
+
+
+class TestSurfaceGradient:
+    def test_points_uphill_towards_the_field_centre(self) -> None:
+        f = _sampler(MAX_A)
+        p = _latlon(0.0, 20.0)
+        grad = _surface_gradient(p, f, PITCH)
+        assert grad is not None
+        tangent = _unit(MAX_A - float(np.dot(MAX_A, p)) * p)
+        assert float(np.dot(grad, tangent)) > 0.999
+
+    def test_vanishes_at_the_antipode_of_the_centre(self) -> None:
+        f = _sampler(MAX_A)
+        # The dipole's minimum: no direction rises, so there is no direction.
+        assert _surface_gradient(_unit(-MAX_A), f, PITCH) is None
+
+    def test_degenerate_pole_reference_still_returns_a_unit_vector(self) -> None:
+        f = _sampler(MAX_A)
+        for p in (_latlon(89.0, 0.0), _latlon(0.0, 0.0)):
+            grad = _surface_gradient(p, f, PITCH)
+            assert grad is not None
+            assert float(np.linalg.norm(grad)) == pytest.approx(1.0, abs=1e-9)
+
+
+# --------------------------------------------------------------------------
+# _trace_leg: arrival, stall, budget.
+# --------------------------------------------------------------------------
+
+
+class TestTraceLeg:
+    def test_arrives_on_the_target_disc(self) -> None:
+        f = _sampler(MAX_A)
+        start = _latlon(0.0, 20.0)
+        path, status, steps = _trace_leg(
+            start,
+            f,
+            PITCH,
+            200.0 * PITCH,
+            ascend=True,
+            span=2.0,
+            stop_at=MAX_A,
+            stop_within_rad=MAX_DISC,
+        )
+        assert status == "arrived"
+        assert steps > 0
+        assert path[0] == pytest.approx(start)
+
+    def test_no_disc_radius_can_never_arrive(self) -> None:
+        f = _sampler(MAX_A)
+        _, status, _ = _trace_leg(
+            _latlon(0.0, 20.0),
+            f,
+            PITCH,
+            20.0 * PITCH,
+            ascend=True,
+            span=2.0,
+            stop_at=MAX_A,
+            stop_within_rad=0.0,
+        )
+        assert status != "arrived"
+
+    def test_budget_is_respected(self) -> None:
+        f = _sampler(MAX_A)
+        path, status, steps = _trace_leg(
+            _latlon(0.0, 20.0),
+            f,
+            PITCH,
+            3.0 * PITCH,
+            ascend=True,
+            span=2.0,
+        )
+        assert status == "budget"
+        assert steps == 3
+        assert len(path) == 4
+
+    def test_stalls_on_a_flat_field(self) -> None:
+        def flat(_p: np.ndarray) -> float:
+            return 0.5
+
+        _path, status, steps = _trace_leg(
+            _latlon(0.0, 0.0),
+            flat,
+            PITCH,
+            500.0 * PITCH,
+            ascend=True,
+            span=1.0,
+        )
+        assert status in ("stalled", "flat")
+        assert steps < 20
+
+    def test_relative_progress_ignores_interpolation_noise(self) -> None:
+        # A field with a real direction and a per-step gain of 1e-13 against a
+        # span of 1.0 is flat. A gain > 0 test would call this progress forever,
+        # which is exactly what the degenerate core of a real dataset produces:
+        # measured on Pd_06_10k, the field at a saddle centre and one mesh pitch
+        # away agrees to 1e-18.
+        seen = {"n": 0}
+
+        def noisy(p: np.ndarray) -> float:
+            seen["n"] += 1
+            return float(1e-12 * float(p[2]))
+
+        _, status, steps = _trace_leg(
+            _latlon(0.0, 0.0),
+            noisy,
+            PITCH,
+            500.0 * PITCH,
+            ascend=True,
+            span=1.0,
+        )
+        assert status == "stalled"
+        assert steps < 20
+        assert seen["n"] > 0
+
+    def test_descending_a_field_equals_ascending_its_negation(self) -> None:
+        f = _sampler(MAX_A)
+        start = _latlon(0.0, 20.0)
+
+        def neg(p: np.ndarray) -> float:
+            return -f(p)
+
+        _, up, _ = _trace_leg(start, f, PITCH, 5.0 * PITCH, ascend=True, span=2.0)
+        _, down, _ = _trace_leg(start, neg, PITCH, 5.0 * PITCH, ascend=True, span=2.0)
+        assert up == down
+
+
+# --------------------------------------------------------------------------
+# refine_connection: the three attempts and every fallback.
+# --------------------------------------------------------------------------
+
+
+class TestRefineConnection:
+    def _kwargs(self, **over: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "saddle_unit": SADDLE,
+            "target_unit": MIN_B,
+            "f": _sampler(TO_MIN),
+            "step_rad": PITCH,
+            "radius": RADIUS,
+            "center": None,
+            "span": 2.0,
+            "saddle_start_unit": SADDLE_SOUTH,
+            "target_within_rad": MIN_DISC,
+            "saddle_within_rad": SADDLE_DISC,
+        }
+        base.update(over)
+        return base
+
+    def test_saddle_side_arrival_is_reported_as_traced(self) -> None:
+        out = refine_connection(_branch(kind="descent", aim=20.0), **self._kwargs())
+        assert out.method == "traced"
+        assert out.status == "arrived"
+        assert out.gap_deg <= math.degrees(MIN_DISC) + 1e-6
+
+    def test_endpoints_are_never_moved(self) -> None:
+        out = refine_connection(_branch(kind="descent", aim=20.0), **self._kwargs())
+        assert np.allclose(out.points[0], SADDLE * RADIUS)
+        assert np.allclose(out.points[-1], MIN_B * RADIUS)
+
+    def test_traced_path_is_at_least_the_straight_arc(self) -> None:
+        out = refine_connection(_branch(kind="descent", aim=20.0), **self._kwargs())
+        assert out.curvature_ratio >= 1.0 - 1e-9
+        assert out.arc_length_deg == pytest.approx(_polyline_length(out.points))
+
+    def test_unreachable_target_falls_back_to_the_great_circle(self) -> None:
+        # f = z, the saddle at the SOUTH end and the target at the north one, with
+        # no disc on either end. The descent runs further south and the climb
+        # further north: the legs flow APART, so no leg arrives and the tips never
+        # aim at each other. The connection must survive as a geodesic with the
+        # reason named.
+        out = refine_connection(
+            _branch(kind="descent", aim=20.0),
+            **self._kwargs(
+                f=_sampler(_latlon(90.0, 0.0)),
+                saddle_unit=_latlon(-80.0, 0.0),
+                target_unit=_latlon(80.0, 0.0),
+                saddle_start_unit=_latlon(-80.0, 0.0),
+                target_start_unit=_latlon(80.0, 0.0),
+                target_within_rad=0.0,
+                saddle_within_rad=0.0,
+            ),
+        )
+        assert out.method == "geodesic"
+        assert out.status.startswith("no_meet")
+        assert out.points
+
+    def test_target_side_rescue_is_used_when_saddle_side_fails(self) -> None:
+        # The field climbs to MIN_B, so the descent from SADDLE_NORTH runs NORTH
+        # over MAX_A and away from MIN_B -- the saddle side cannot connect. The
+        # climb started at lat 50 runs SOUTH through the saddle and arrives on its
+        # disc, which is the target-side rescue.
+        out = refine_connection(
+            _branch(kind="descent", aim=20.0),
+            **self._kwargs(
+                f=_sampler(MIN_B),
+                saddle_start_unit=SADDLE_NORTH,
+                target_start_unit=_latlon(50.0, 20.0),
+            ),
+        )
+        assert out.method == "traced_from_target"
+        assert np.allclose(out.points[0], SADDLE * RADIUS)
+        assert np.allclose(out.points[-1], MIN_B * RADIUS)
+
+    def test_launch_port_is_where_the_saddle_leg_starts(self) -> None:
+        port = _latlon(-4.0, 20.0)
+        out = refine_connection(
+            _branch(kind="descent", aim=20.0),
+            **self._kwargs(saddle_start_unit=port),
+        )
+        # The drawn path runs centre -> port -> ..., so the second point is the
+        # port: the connection stays attached to the saddle the table names, and
+        # the integration starts outside its degenerate core.
+        assert np.allclose(out.points[1], port * RADIUS, atol=1e-9)
+
+    def test_meeting_closes_the_gap_with_a_great_circle(self) -> None:
+        # A monotone slope: f rises with latitude, so from a northern saddle the
+        # descent runs SOUTH and the climb out of a southern minimum runs NORTH.
+        # The tips aim at each other, which is the operator's meeting test, and
+        # neither has a disc to arrive on.
+        def slope(p: np.ndarray) -> float:
+            return math.asin(float(np.clip(p[2], -1.0, 1.0)))
+
+        out = refine_connection(
+            _branch(kind="descent", aim=20.0),
+            **self._kwargs(
+                saddle_unit=_latlon(50.0, 0.0),
+                target_unit=_latlon(-50.0, 0.0),
+                saddle_start_unit=_latlon(46.0, 0.0),
+                target_start_unit=_latlon(-46.0, 0.0),
+                f=slope,
+                target_within_rad=0.0,
+                saddle_within_rad=0.0,
+            ),
+        )
+        assert out.method == "met"
+        assert out.meeting_deg is not None
+        assert out.meeting_deg <= MEETING_TOL_DEG
+        assert out.gap_deg > 0.0
+        assert np.allclose(out.points[0], _latlon(50.0, 0.0) * RADIUS)
+        assert np.allclose(out.points[-1], _latlon(-50.0, 0.0) * RADIUS)
+
+    def test_published_constants_are_positive(self) -> None:
+        assert MEETING_TOL_DEG > 0.0
+        assert AIM_GATE_DEG > 0.0
+
+
+# --------------------------------------------------------------------------
+# refine_connections: the table.
+# --------------------------------------------------------------------------
+
+
+class TestRefineConnections:
+    def _table(self) -> list[dict[str, Any]]:
+        return [
+            _branch("ascent", 0.01, "SAD_1", "MAX_1", 0),
+            _branch("descent", 22.0, "SAD_1", "MIN_1", 0),
+            _branch("ascent", 0.02, "SAD_2", "MAX_1", 0),
+        ]
+
+    def _positions(self) -> dict[str, tuple[float, float, float]]:
+        return {
+            "SAD_1": tuple(SADDLE),
+            "SAD_2": tuple(_latlon(0.0, 200.0)),
+            "MAX_1": tuple(MAX_A),
+            "MIN_1": tuple(MIN_B),
+        }
+
+    def _base_kwargs(self) -> dict[str, Any]:
+        return {
+            "positions_by_id": self._positions(),
+            "mesh_pts": MESH,
+            "f_vals": _field(MESH, TO_MIN),
+            "sphere_radius": RADIUS,
+            "delta_theta_mesh_rad": PITCH,
+            "center": None,
+        }
+
+    def _run(self, **over: Any) -> list[RefinedConnection]:
+        kwargs = self._base_kwargs()
+        kwargs.update(over)
+        return refine_connections(self._table(), **kwargs)
+
+    def _run_with(self, table: list[dict[str, Any]]) -> list[RefinedConnection]:
+        return refine_connections(table, **self._base_kwargs())
+
+    def test_every_branch_with_both_endpoints_is_returned(self) -> None:
+        assert len(self._run()) == 3
+
+    def test_kinds_selects_a_group(self) -> None:
+        assert [r.kind for r in self._run(kinds=("descent",))] == ["descent"]
+        assert len(self._run(kinds=("ascent",))) == 2
+
+    def test_branch_without_a_target_is_skipped(self) -> None:
+        table = self._table()
+        table[0]["target_id"] = ""
+        assert len(self._run_with(table)) == 2
+
+    def test_unknown_endpoint_is_skipped_not_guessed(self) -> None:
+        pos = self._positions()
+        pos.pop("MIN_1")
+        out = self._run(positions_by_id=pos)
+        assert [r.saddle_id for r in out] == ["SAD_1", "SAD_2"]
+
+    def test_ports_are_matched_on_saddle_kind_and_index(self) -> None:
+        port = tuple(SADDLE_SOUTH * RADIUS)
+        out = self._run(
+            ports={("SAD_1", "descent", 0): port},
+            radii_by_id={"MIN_1": MIN_DISC},
+        )
+        descent = next(r for r in out if r.kind == "descent")
+        assert descent.method == "traced"
+        assert np.allclose(descent.points[1], port, atol=1e-9)
+
+    def test_radii_are_used_as_the_arrival_disc(self) -> None:
+        tight = next(
+            r for r in self._run(radii_by_id={"MIN_1": 0.0}) if r.kind == "descent"
+        )
+        wide = next(
+            r
+            for r in self._run(radii_by_id={"MIN_1": math.radians(30.0)})
+            if r.kind == "descent"
+        )
+        assert tight.method == "geodesic"
+        assert wide.method == "traced"
+        assert wide.n_steps > 0
+
+    def test_world_frame_center_round_trips(self) -> None:
+        center = (1.2618, -0.4, 0.7)
+        raw = self._positions()
+        pos = {
+            k: tuple(np.asarray(v) * RADIUS + np.array(center)) for k, v in raw.items()
+        }
+        out = self._run(positions_by_id=pos, center=center)
+        descent = next(r for r in out if r.kind == "descent")
+        assert np.allclose(descent.points[0], pos["SAD_1"], atol=1e-9)
+        assert np.allclose(descent.points[-1], pos["MIN_1"], atol=1e-9)
+
+
+# --------------------------------------------------------------------------
+# summarize_refined
+# --------------------------------------------------------------------------
+
+
+class TestSummarize:
+    def test_key_set_exists_before_anything_is_measured(self) -> None:
+        s = summarize_refined([], n_branches=0)
+        for key in (
+            "on",
+            "n_refined",
+            "n_branches",
+            "n_skipped",
+            "n_geodesic",
+            "n_traced",
+            "n_traced_from_target",
+            "n_met",
+            "n_unrefined",
+            "aim_gate_deg",
+            "meeting_tol_deg",
+            "median_curvature_ratio",
+            "max_curvature_ratio",
+            "max_gap_deg",
+            "warnings",
+        ):
+            assert key in s, key
+
+    def test_counts_add_up(self) -> None:
+        refined = [
+            RefinedConnection("S", "T", "descent", 0, "geodesic", status="geodesic"),
+            RefinedConnection("S", "T", "descent", 1, "traced", status="arrived"),
+            RefinedConnection("S", "T", "ascent", 0, "met", status="met"),
+        ]
+        s = summarize_refined(refined, n_branches=3)
+        assert s["n_refined"] == 3
+        assert (
+            s["n_geodesic"]
+            + s["n_traced"]
+            + s["n_traced_from_target"]
+            + s["n_met"]
+            + s["n_unrefined"]
+            == 3
+        )
+
+    def test_methods_constant_covers_every_verdict(self) -> None:
+        for m in ("geodesic", "traced", "traced_from_target", "met", "unrefined"):
+            assert m in METHODS
+
+    def test_gap_and_ratio_are_the_worst_case(self) -> None:
+        refined = [
+            RefinedConnection(
+                "S",
+                "T",
+                "descent",
+                0,
+                "met",
+                gap_deg=4.0,
+                arc_length_deg=80.0,
+                great_circle_deg=40.0,
+            ),
+            RefinedConnection(
+                "S",
+                "T",
+                "descent",
+                1,
+                "traced",
+                gap_deg=1.0,
+                arc_length_deg=44.0,
+                great_circle_deg=40.0,
+            ),
+        ]
+        s = summarize_refined(refined)
+        assert s["max_gap_deg"] == pytest.approx(4.0)
+        assert s["max_curvature_ratio"] == pytest.approx(2.0)
+
+    def test_zero_great_circle_does_not_divide_by_zero(self) -> None:
+        r = RefinedConnection(
+            "S", "T", "descent", 0, "traced", arc_length_deg=5.0, great_circle_deg=0.0
+        )
+        assert r.curvature_ratio == 1.0
