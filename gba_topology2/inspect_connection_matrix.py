@@ -13,11 +13,17 @@ whether the matrix is even self-consistent before the geometry is examined:
     chi   = #minima - #saddles + #maxima            (must be 2 on a sphere)
     graph = V - E + F with E the separatrices       (must be 2 as well)
 
+With ``--loops`` the script switches from the connector tables to the VERTEX
+TARGETS and reports the connection loops of Basin Step 3: the crossing check
+first, and the rings of maxima (descent) or minima (ascent) only if the matrix
+is planar. That is the same code path the viewer's Step 3 card runs.
+
 Run with:
     uv run python gba_topology2/inspect_connection_matrix.py <params.json>
     uv run python gba_topology2/inspect_connection_matrix.py <params.json> --polarity ascent
     uv run python gba_topology2/inspect_connection_matrix.py <params.json> --min-angle-deg 8
     uv run python gba_topology2/inspect_connection_matrix.py <params.json> --dump crossings.json
+    uv run python gba_topology2/inspect_connection_matrix.py <params.json> --loops --polarity both
 """
 
 import argparse
@@ -32,6 +38,8 @@ if workspace_root not in sys.path:
     sys.path.insert(0, workspace_root)
 
 from gba_topology2.src.arc_crossings import (
+    DEFAULT_ENDPOINT_TOL_DEG,
+    DEFAULT_MIN_ANGLE_DEG,
     Arc,
     Crossing,
     arcs_from_connections,
@@ -169,6 +177,88 @@ def _crossing_lines(crossings: list[Crossing], limit: int = 40) -> list[str]:
     return out
 
 
+def _report_loops(args: argparse.Namespace, derived: dict[str, Any]) -> None:
+    """Print the vertex-target connection loops for the requested polarities."""
+    from gba_topology2.src.connection_loops import (
+        check_connections,
+        summarize_connections,
+    )
+
+    rows = derived.get("basin_vertex_list") or []
+    print(os.path.basename(args.params_file))
+    print(f"vertex targets: {len(rows)} rows")
+    if not rows:
+        print(
+            "\nno vertex-target table in this file. Open the dataset in the "
+            "viewer,\nrun Basin Step 2 (launch seeds) and Vertex Targets, and "
+            "save a params file."
+        )
+        return
+
+    def targets_of(kind: str) -> list[str]:
+        key = "target_id"
+        return sorted(
+            {str(r.get(key)) for r in rows if r.get("kind") == kind and r.get(key)}
+        )
+
+    # The enclosed CP of a descent ring is a maximum, named by the ASCENT rows.
+    cps = {"descent": targets_of("ascent"), "ascent": targets_of("descent")}
+    polarities = ("descent", "ascent") if args.polarity == "both" else (args.polarity,)
+    for pol in polarities:
+        report = check_connections(
+            rows,
+            pol,
+            cp_ids=cps[pol],
+            endpoint_tol_deg=(
+                DEFAULT_ENDPOINT_TOL_DEG
+                if args.endpoint_tol_deg is None
+                else args.endpoint_tol_deg
+            ),
+            min_angle_deg=(
+                DEFAULT_MIN_ANGLE_DEG
+                if args.min_angle_deg is None
+                else args.min_angle_deg
+            ),
+        )
+        summary = summarize_connections(report, n_cps=len(cps[pol]))
+        enclosed = summary["enclosed_polarity"]
+        plural = "maxima" if enclosed == "maximum" else "minima"
+        print()
+        print(f"{pol}: rings around {plural}")
+        print("-" * 72)
+        print(f"crossings: {summary['n_crossings']}")
+        if summary["blocked"]:
+            print("  matrix is NOT PLANAR -> loop discovery stopped")
+        else:
+            print(
+                f"loops: {summary['n_loops']}   open walks: "
+                f"{summary['n_open_walks']}   odd nodes: {summary['n_odd']}   "
+                f"unassigned: {summary['n_unassigned']}"
+            )
+            print(
+                f"{plural} with a loop: {summary['n_loops']}/{len(cps[pol])}"
+                + ("  <-- TILING" if summary["count_matches"] else "")
+            )
+            if summary["cp_ids_without_loop"]:
+                missing = summary["cp_ids_without_loop"]
+                shown = ", ".join(missing[: args.limit])
+                extra = (
+                    f" ... {len(missing) - args.limit} more"
+                    if len(missing) > args.limit
+                    else ""
+                )
+                print(f"  no loop for: {shown}{extra}")
+            sizes = sorted(
+                (l["n_edges"] for l in summary.get("loops", [])), reverse=True
+            )
+            if sizes:
+                print(f"  ring sizes (connections): {sizes}")
+        for w in summary["warnings"][: args.limit]:
+            print(f"  ! {w}")
+        if len(summary["warnings"]) > args.limit:
+            print(f"  ... {len(summary['warnings']) - args.limit} more warnings")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="inspect_connection_matrix.py")
     parser.add_argument("params_file", help="Saved params JSON")
@@ -198,9 +288,19 @@ def main() -> None:
     parser.add_argument(
         "--dump", type=str, default=None, help="Write every crossing as JSON."
     )
+    parser.add_argument(
+        "--loops",
+        action="store_true",
+        help="Report the vertex-target connection loops (Basin Step 3) instead "
+        "of the connector-table crossings.",
+    )
     args = parser.parse_args()
 
     derived = _load(args.params_file)
+
+    if args.loops:
+        _report_loops(args, derived)
+        return
 
     from gba_topology2.src.arc_crossings import (
         DEFAULT_ENDPOINT_TOL_DEG,

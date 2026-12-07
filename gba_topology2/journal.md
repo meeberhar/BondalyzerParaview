@@ -5583,3 +5583,109 @@ zero crossings, and the same six vertices with a crossed pairing give one at 90 
 
 **Validation.** `ruff format`/`check` clean; `mypy` Success / 84 files;
 `uv run pytest -q` **1339 passed, 7 skipped**.
+
+## 2026-12-07 — Connection loops come from the vertex targets, not from the connectors
+
+**Where this came from.** The restructure the operator asked for: Vertex Targets
+becomes Basin Step 3, sitting right after launch seeds, and its five toggles
+(show targets, all maximum rings, all minimum rings, selected maximum, selected
+minimum) are the whole of that card. Everything the old Step 3 does — Smooth
+Sawtooth, Coarse Structural, Probe Ridge Points, Gradient Path Connectors,
+Gradify Arcs, the four basin-boundary toggles — moves to a new Step 4 "additional
+tools". And the naming matters: at this stage they are **connections** and
+**connection loops**, not boundaries. Boundaries are what Step 4 refines.
+
+The operator was explicit that the loop finder must be written fresh:
+
+> I would prefer if you drafted a new loop identifier from this information
+> rather than try to use the old routines, which are not working reliably
+
+So `connection_loops.py` reads **only** the vertex-target table
+(`basin_vertex_list` / `runtime_vertex_targets`). It touches
+`min_connections_list`, `max_connections_list`, and the Step 3 connector machinery
+not at all.
+
+**The theorem that makes the count check exact.** A gradient field's separatrices
+tile the sphere. Every saddle contributes BOTH of its descent branches, so in the
+descent graph every node has even degree — saddles 2, minima 4 — and an even graph
+decomposes into closed circuits. Each circuit is one maximum's basin ring, and
+
+    number of rings == number of maxima
+
+is a theorem, not a heuristic. A short count therefore means the graph is not a
+tiling, which is exactly the diagnostic wanted. The ascent graph is the same
+statement from the other end: saddle -> maximum arcs tile the *minimum* basins.
+
+**The enclosed CP lives in the other kind's rows.** The ring around a maximum is
+made of minima and saddles — the maximum is not a node of its own ring. So the
+enclosed CP is read from the OPPOSITE kind: a saddle on the ring around `M` has
+both descent branches on that ring and its ASCENT branches pointing at `M`. This
+is why `find_connection_loops` takes the WHOLE table and not one polarity. Passing
+one kind alone yields no rings at all, and the module reports those branches as
+unassigned rather than inventing rings for them.
+
+**The bug the first version had, and what it taught.** The first implementation
+decomposed the whole graph: pair the odd nodes with virtual bridges, run
+Hierholzer, cut at the bridges, peel the cycles. On the two-maxima-sharing-a-valley
+fixture it returned one 6-edge figure-eight circuit with a *split* enclosed vote
+instead of two clean rings. That is not a coding slip — **the cycle decomposition
+of an even graph is not unique**, and peeling is free to weld two basins through
+their shared valley node into a circuit that belongs to neither. The vertex-target
+table is precisely the information that removes the freedom:
+
+> Group the edges by the CP their saddle feeds, and walk each group on its own.
+
+That is the decomposition the field itself defines, and it is unique. The
+whole-graph Eulerian pass is gone.
+
+**A saddle belongs to TWO rings.** The first `feeds` map required a saddle's
+opposite-kind branches to *agree* on one CP, and reported a disagreement as
+unassigned. On real data that produced **zero loops of 176 rows**. The reason is
+the geometry: a saddle lies on the boundary between TWO extrema, and its two
+ascent branches name both of them. Its descent separatrices ARE the boundary those
+two maxima share, so its edges belong under EACH owner and the per-CP edge sets
+**overlap by design**. Every one of the 44 saddles in the Pd snapshot votes for
+exactly 2 maxima and 2 minima. The invariant is therefore per CP — each CP's own
+connections are used exactly once — not global, and `LoopReport.n_edges` says so.
+
+**Crossings gate the loops.** `check_connections` runs the crossing check first
+and, if any crossing involves a RESOLVED arc, returns the crossings with
+`loops=None`. A crossed matrix is a claim that two separatrices share a point that
+is not a critical point; no gradient field can do that, so reporting rings on top
+of it would be reporting the topology of a field that cannot exist. Crossings among
+unresolved stubs alone are counted separately and do not block — they are artifacts
+of drawing an edge the pipeline refused to commit to. Repair stays out of scope, as
+instructed.
+
+**Validation on `Pd_06_10k_rotated_system_atom1_20261206T043118Z_params.json`**
+(176 vertex-target rows, 44 saddles, 30 maxima, 16 minima):
+
+| kind | crossings | rings | CPs ringed | open walks |
+|---|---|---|---|---|
+| ascent | 0 | **16** | **16/16 — TILING** | 16 |
+| descent | 0 | 24 | 24/30 | 22 |
+
+Zero crossings on the vertex-target arcs, which agrees with the 2026-12-06 result
+that the RESOLVED connector matrix is planar. The ascent count matching exactly is
+the theorem confirming itself on a real field. The descent short count is the
+diagnostic working: all 22 open walks involve an `E-` **excision-boundary** node,
+and the 6 maxima with no ring (`MAX_9276/9278/9279/9288/9289/9290`) are maxima
+whose rings run through the excised region, where the field has been cut and the
+separatrix genuinely does not close. That is a real finding about the dataset, not
+a failure of the module — and it is the first tool in this project that names it.
+
+**Files.** `gba_topology2/src/connection_loops.py`: `connection_edges`,
+`find_connection_loops`, `check_connections`, `vertex_arcs`,
+`summarize_connection_loops`, `summarize_connections`, and the
+`ConnectionEdge` / `OpenWalk` / `ConnectionLoops` / `LoopReport` /
+`ConnectionReport` records. `inspect_connection_matrix.py --loops` runs the same
+code path the Step 3 card will. 47 tests in `tests/test_connection_loops.py`.
+
+**Deliberately not done.** No crossing repair. No wiring into the viewer yet (the
+Step 3 card, the five toggles, the loop actors, and the schema v15 bump are the
+next units). `arc_points` is subsampled to 120 points for the crossing test — the
+test is projective and needs only enough points to locate each great-circle
+segment, and the vertex targets carry full mesh-following paths.
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success / 86 files;
+`uv run pytest -q` **1386 passed, 7 skipped**.
