@@ -907,3 +907,25 @@ now take `/path/to/Arwen.t41`.
 + 1 Arwen TAPE41 sidecar), unchanged from before the move — the tests that were skipping
 on the missing deck still skip, now with an actionable message. Full-repo suite: 0 failed,
 1275 passed, 7 skipped.
+
+---
+
+## 2026-12-08 — The BoxViewer/T41 branch line is merged into `main`
+
+`main` had not moved since 2026-11-02 while work ran three branches deep. The chain
+`main` -> `vertex-finder` -> `feat/boxviewer-freeze-box-t41-map` ->
+`feat/basin-vertex-targets` was a single linear sequence (verified with
+`git rev-list --count --ancestry-path` and `git cherry`), so it folded back in as one
+fast-forward. Full lineage and the verification commands are in
+`gba_topology2/journal.md`, entry "Branch lineage consolidated into `main`".
+
+The leg that concerns this directory is `vertex-finder..feat/boxviewer-freeze-box-t41-map`
+(15 commits, 2026-11-28 -> 2026-12-02, 19 files, +3126/-132). Its shape is a
+build-then-delete cycle worth remembering: freeze-box and position-based `.run`/`.t41`
+atom mapping landed, were then dropped in favour of building geometry, mesh box and
+bonds directly from a T41 read through an AMS subprocess. The camera fixes -- the
+orientation widget hijacking the camera, toolbar framing and zoom, the client reset
+racing the scene delta -- are the part that stuck.
+
+Nothing in this directory changes as a result of the merge; the note is here so the
+BoxViewer history has a landing date.

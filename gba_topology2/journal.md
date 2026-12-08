@@ -6556,3 +6556,104 @@ a guard, because it is the part no numerical test can observe.
 **Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success
 (90 files); `uv run pytest -q` **1515 passed, 7 skipped**; plus a live check in the
 viewer on the reported snapshot, toggling both level-2 switches.
+
+---
+
+## 2026-12-08 — Branch lineage consolidated into `main`: three branches, 147 commits, one fast-forward
+
+### Why this entry exists
+
+Development has been running on a stack of feature branches, each branched from the
+previous one, and none of them ever returned to `main`. `main` sat at `15631ff`
+(2026-11-02) for 36 days while work advanced three branches deep. The habit is
+self-reinforcing: the developer tests the tip of the newest branch, likes it, proposes
+a new direction, and the agent branches from *that* branch -- so the next line of work
+inherits an unmerged, unreviewed stack and `main` rots further.
+
+This entry records the lineage being folded back in, so the history that lands on
+`main` has a description attached to it.
+
+### The shape of the stack
+
+The fear was that the commits were interspersed -- interleaved work, cherry-picks,
+partial applications, a real merge. They are not. The stack is a **single linear
+chain**, and the plumbing that answers this question definitively is worth recording:
+
+| Command | Question | Result |
+|---|---|---|
+| `git merge-base --is-ancestor A B` | Is A contained in B? | yes for all three links |
+| `git rev-list --count main..HEAD` | commits unique to the tip | 147 |
+| `git rev-list --count --ancestry-path main..HEAD` | commits on a *direct* path | 147 -- **equal, so no side-branches** |
+| `git cherry -v main HEAD` | commits already in `main` as an equivalent *patch* | zero `-` lines -- **nothing cherry-picked** |
+| `git branch --merged main` | branches fully absorbed | only `feat/excision-launch-seeds` |
+
+The two counts being equal is the load-bearing fact: if any branch had hung off the
+side of the chain, `--ancestry-path` would be strictly smaller than the total. The
+absence of `-` lines in `git cherry` is the second: it rules out a commit that was
+already cherry-picked onto `main` and would be applied twice.
+
+Together they mean the consolidation is a **fast-forward**, which cannot conflict.
+
+```
+main   15631ff  Nov 02   "fix(expansion): add pair_max_deg_floor..."
+  |     +107 commits (Nov 02 -> Nov 28), 78 files, +35737/-469
+  v
+vertex-finder  4ce4e8d  Nov 28   "feat: add T41 geometry reader"
+  |     +15 commits (Nov 28 -> Dec 02), 19 files, +3126/-132
+  v
+feat/boxviewer-freeze-box-t41-map  1a837ee  Dec 02   "docs(densf): add README..."
+  |     +25 commits (Dec 04 -> Dec 08), 53 files, +14737/-159
+  v
+feat/basin-vertex-targets  f32e787  Dec 08   "fix(viewer): level 2 drew its curve
+                                              on a radius-1 sphere..."
+```
+
+### Leg 1 -- `main..vertex-finder` (107 commits, Nov 02 -> Nov 28)
+
+The basin-locator arc, by far the largest leg. Basin rules v10, v11 and v12: descent
+adjacency replacing proximity, the maximum basin rule, boundaries derived as the closed
+separatrix cycle rather than a raycast. The ridge refiner: the ridge PROBE (mark the
+ridge beside the path, move nothing), the vectorised deviation metric (172 s -> 4.95 s
+on the connect stage), the coarse structural curve as a second mode. Basin Locator
+Step 3 maximum connections, gradient-traced connectors, arc gradification onto the
+crest. Params schema v3 through v10 with tolerant legacy load. The BoxViewer trame app
+and its first camera work. `pyrightconfig.json` and all 66 pyright findings cleared.
+Includes the only two merge commits in the range (`7c5ab7b`, PR #9, and its conflict
+fix `95aca4f`), both long since resolved.
+
+### Leg 2 -- `vertex-finder..feat/boxviewer-freeze-box-t41-map` (15 commits, Nov 28 -> Dec 02)
+
+BoxViewer's `.run`/`.t41` story, including a full build-then-delete cycle: freeze-box
+and position-based atom mapping landed (`bc391c7`, `fd21ad4`), were then dropped
+(`d6a7080`) in favour of building geometry, mesh box and bonds directly from a T41 via
+an AMS subprocess reader. The camera fixes are the durable part -- the orientation
+widget hijacking the camera, toolbar framing and zoom, and the client reset racing the
+scene delta. Documented in `steps_ADF_to_bondalyzer/journal.md`.
+
+### Leg 3 -- `feat/boxviewer-freeze-box-t41-map..feat/basin-vertex-targets` (25 commits, Dec 04 -> Dec 08)
+
+Basin vertex targets from saddle launch seeds, promoted to Basin Step 3 with connection
+loops; boundary refinement levels 1 and 2; and the repository-hygiene unit -- the data
+move to `../Data`, the committed fixture slice, and the "everything derived from a
+`.plt` lands beside that `.plt`" rule, all now codified in `AGENTS.md` section 0.
+
+### The consolidation
+
+`git merge --ff-only` from `main` onto `f32e787`. No merge commit, no rebase, no
+rewritten history -- `main` simply advances to the tip and the chain becomes `main`'s
+history verbatim. Tagged first at `consolidation/pre-ff-2026-12-08` as the rollback
+point, so the deleted branches are recoverable with
+`git branch <name> consolidation/pre-ff-2026-12-08`.
+
+**Validation.** Preflight on `f32e787` before merging: clean working tree,
+`uv run pytest -q` **1515 passed, 7 skipped**, `ruff check` clean,
+`ruff format --check` 93 files already formatted, `mypy gba_topology2 tests tools`
+Success (90 files). Re-run on `main` after the fast-forward, same result.
+
+### The rule that came out of this
+
+`AGENTS.md` section 7, "Branch Lifecycle and Merging into `main`": never branch from a
+feature branch; offer to merge back on a gear shift (before creating the new branch)
+and at milestones; run the branch-hygiene preflight above and report it before
+proposing any merge; tag, journal, merge, test, push, and only then delete -- with
+`-d`, never `-D`, because git's own refusal is the last safety net.
