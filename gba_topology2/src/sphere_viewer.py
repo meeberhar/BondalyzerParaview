@@ -135,6 +135,19 @@ from gba_topology2.src.connection_refine import (
 from gba_topology2.src.connection_refine import (
     summarize_refined as summarize_boundary_refinement,
 )
+
+# Level 2, aliased for the same reason as level 1 above: `smooth_connections`
+# would sit beside `refine_connections` in a module that already has two
+# same-named imports, and the shadowing is silent.
+from gba_topology2.src.connection_smooth import (
+    SmoothedConnection,
+)
+from gba_topology2.src.connection_smooth import (
+    smooth_connections as smooth_boundary_connections,
+)
+from gba_topology2.src.connection_smooth import (
+    summarize_smoothed as summarize_boundary_smoothing,
+)
 from gba_topology2.src.excision_boundary import (
     KNearestFinder,
     profile_boundary_loop,
@@ -488,6 +501,10 @@ BASIN_ONLY_TOGGLES: frozenset[str] = frozenset(
         # cache lives on the runtime and not on the actor.
         "refine_max_boundary",
         "refine_min_boundary",
+        # Level 2 is the same argument one level up: it smooths the cached level-1
+        # paths, so toggling it re-draws and must not rebuild the pipeline.
+        "refine_max_boundary_l2",
+        "refine_min_boundary_l2",
         "show_refined_for_selected_maximum",
         "show_refined_for_selected_minimum",
         "show_refined_geodesic_fallbacks",
@@ -2793,6 +2810,12 @@ def run_sphere_viewer(
     # whole group, so the switch is a view, not a computation.
     state.refine_max_boundary = False
     state.refine_min_boundary = False
+    # REFINEMENT LEVEL 2: smooth the level-1 boundary. Gated on level 1 -- level 2
+    # has nothing to smooth until level 1 has produced a polyline -- and "show
+    # refine" draws the HIGHEST enabled level, so the level-2 curve replaces the
+    # level-1 line rather than being drawn beside it.
+    state.refine_max_boundary_l2 = False
+    state.refine_min_boundary_l2 = False
     state.show_refined_for_selected_maximum = False
     state.show_refined_for_selected_minimum = False
     state.show_refined_geodesic_fallbacks = False
@@ -2800,6 +2823,10 @@ def run_sphere_viewer(
     # a dict is the counts, the worst gap and the curvature ratio, plus the
     # warnings the card shows.
     state.connection_refine_stats = {"descent": None, "ascent": None}
+    # The level-2 verdict, same shape and same rules: node counts, turning removed,
+    # and the worst deviation of the smoothed curve from the level-1 path it
+    # replaces.
+    state.connection_smooth_stats = {"descent": None, "ascent": None}
     state.selected_minimum_id = None
     # The selected maximum, named so the selection-driven basin toggles can find
     # the basin of the CP on screen. The center itself is state.selected_basin_center.
@@ -2866,6 +2893,11 @@ def run_sphere_viewer(
     # time a refine toggle is on and reused until the vertex table changes -- the
     # same lazy pattern as the loops, and cleared at the same site.
     runtime_connection_refined: dict[str, list[RefinedConnection]] = {}
+    # Refinement LEVEL 2, cached per kind beside level 1's cache and cleared at the
+    # same site. Smoothing is pure geometry -- no field sampling -- so it is cheap
+    # (a windowed average and a SQUAD per connection), but it is keyed by the same
+    # vertex table and must be dropped with it.
+    runtime_connection_smoothed: dict[str, list[SmoothedConnection]] = {}
     # What the refinement needs that the loops do not: the CP positions, the Step 2
     # launch ports, and the excision radii. They are locals of the topology pass,
     # so the lazy compute cannot close over them; the rebuild writes the bundle
@@ -3791,7 +3823,9 @@ def run_sphere_viewer(
             "radii": {t.cp_id: float(t.angular_radius_rad) for t in connection_pool},
         }
         runtime_connection_refined.clear()
+        runtime_connection_smoothed.clear()
         state.connection_refine_stats = {"descent": None, "ascent": None}
+        state.connection_smooth_stats = {"descent": None, "ascent": None}
         # Step 3, arc GRADIFICATION: the ray's answer about an endpoint, drawn as a
         # great circle, is not a gradient path -- a true one crosses the contours
         # perpendicular to them. This bends each straight connector onto the crest
@@ -4752,6 +4786,54 @@ def run_sphere_viewer(
         }
         return refined
 
+    def _smoothed_connections(
+        kind: str, refined: list[RefinedConnection]
+    ) -> list[SmoothedConnection]:
+        """Refinement level 2: the smooth curve through each level-1 path's nodes.
+
+        Level 1 answers "where does the gradient go?" and its polyline carries
+        everything the integrator carried -- the sawtooth of a wide flat ridge, the
+        kink where a leg hands over to its closing arc. Level 2 answers "what is the
+        shape of this connection?": it takes the nodes that say where the connection
+        GOES (evenly spaced along the arc, at the CENTRE of every excision region it
+        transits with brackets a pitch or two outside, and bracketing every kink)
+        and replaces everything between them with one smooth spherical curve.
+
+        It consumes level 1's output, so a level-2 switch with its level-1 switch
+        off has nothing to smooth and draws nothing. Smoothing is pure geometry --
+        no field sampling -- so unlike level 1 it is cheap, and it is cached only so
+        the card's numbers survive a redraw.
+
+        Args:
+            kind: ``"descent"`` (a maximum's boundary) or ``"ascent"`` (a minimum's).
+            refined: The group's level-1 paths, in the order to return in.
+
+        Returns:
+            One smoothed curve per input path, on centred unit radials.
+        """
+        inputs = runtime_refine_inputs
+        cached = runtime_connection_smoothed.get(kind)
+        if cached is not None and len(cached) == len(refined):
+            state.connection_smooth_stats = {
+                **state.connection_smooth_stats,
+                kind: summarize_boundary_smoothing(cached),
+            }
+            return cached
+        smoothed = smooth_boundary_connections(
+            [list(c.points) for c in refined],
+            inputs.get("positions", {}),
+            inputs.get("radii", {}),
+            session.delta_theta_rad,
+            endpoint_ids=[(c.saddle_id, c.target_id) for c in refined],
+            center=session.center,
+        )
+        runtime_connection_smoothed[kind] = smoothed
+        state.connection_smooth_stats = {
+            **state.connection_smooth_stats,
+            kind: summarize_boundary_smoothing(smoothed),
+        }
+        return smoothed
+
     def _boundary_edge_ids(kind: str, enclosed_id: Any) -> set[str]:
         """The connections that make up the ring around one CP.
 
@@ -4807,8 +4889,15 @@ def run_sphere_viewer(
         Pd_5k_rotated_system, where the loops are correct and every ascent
         connection is a gate-passed arc. The boundary is then invisible even though
         the refinement ran and reported it.
+
+        The highest ENABLED level is what gets drawn, and it REPLACES the lower one.
+        Two lines through the same boundary would be two boundaries on screen, and
+        the operator's question is "what is this boundary", not "show me every
+        approximation of it". So turning on level 2 over a level-1 boundary swaps
+        the line in place, and the level-1 switch stays the gate that produces the
+        polyline level 2 smooths.
         """
-        for kind, poly, actor, all_key, sel_key, sel_id in (
+        for kind, poly, actor, all_key, sel_key, sel_id, l2_key in (
             (
                 "descent",
                 refine_max_poly,
@@ -4816,6 +4905,7 @@ def run_sphere_viewer(
                 "refine_max_boundary",
                 "show_refined_for_selected_maximum",
                 state.selected_maximum_id,
+                "refine_max_boundary_l2",
             ),
             (
                 "ascent",
@@ -4824,6 +4914,7 @@ def run_sphere_viewer(
                 "refine_min_boundary",
                 "show_refined_for_selected_minimum",
                 state.selected_minimum_id,
+                "refine_min_boundary_l2",
             ),
         ):
             pts, cells = vtkPoints(), vtkCellArray()
@@ -4831,14 +4922,32 @@ def run_sphere_viewer(
             show_sel = bool(getattr(state, sel_key))
             if show_all or show_sel:
                 wanted = None if show_all else _boundary_edge_ids(kind, sel_id)
-                for conn in _refined_connections(kind):
+                refined = _refined_connections(kind)
+                # Level 2 needs level 1: it smooths the traced polyline, and a
+                # gate-passed great circle is already smooth. It applies to the
+                # whole group, so "show for selected" narrows the DRAWING exactly
+                # as it does at level 1.
+                #
+                # Zipped by position, not keyed by label: a SmoothedConnection is
+                # one per input path in the input order, and it carries no identity
+                # of its own -- the smoothing is geometry and knows nothing about
+                # saddles.
+                if bool(getattr(state, l2_key)):
+                    smoothed = _smoothed_connections(kind, refined)
+                    curves: Sequence[Sequence[Sequence[float]]] = [
+                        to_global_array(s.path_unit, session.center).tolist()
+                        for s in smoothed
+                    ]
+                else:
+                    curves = [c.points for c in refined]
+                for conn, points in zip(refined, curves):
                     if wanted is not None and conn.label not in wanted:
                         continue
                     if conn.is_geodesic_fallback and not bool(
                         state.show_refined_geodesic_fallbacks
                     ):
                         continue
-                    _append_lifted_arc(pts, cells, conn.points, session.center)
+                    _append_lifted_arc(pts, cells, points, session.center)
             actor.SetVisibility(cells.GetNumberOfCells() > 0)
             if cells.GetNumberOfCells() > 0:
                 poly.SetPoints(pts)
@@ -5146,6 +5255,10 @@ def run_sphere_viewer(
         # basin Step 4: the five refinement switches, watched for the same reason.
         "refine_max_boundary",
         "refine_min_boundary",
+        # Level 2: watched for the same reason -- in BASIN_ONLY_TOGGLES, so an
+        # unwatched key means the switch draws nothing at all.
+        "refine_max_boundary_l2",
+        "refine_min_boundary_l2",
         "show_refined_for_selected_maximum",
         "show_refined_for_selected_minimum",
         "show_refined_geodesic_fallbacks",
@@ -7577,6 +7690,26 @@ def run_sphere_viewer(
                             hide_details=True,
                             classes="mb-1",
                         )
+                        # REFINEMENT LEVEL 2. Indented under its level-1 switch,
+                        # because it IS one: level 2 smooths the polyline level 1
+                        # traced, so with level 1 off there is nothing to smooth.
+                        with html.Div(classes="pl-6"):
+                            v3.VSwitch(
+                                label="Refine Maximum Boundaries Level 2 (Smooth)",
+                                v_model=("refine_max_boundary_l2",),
+                                density="compact",
+                                color="pink",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            v3.VSwitch(
+                                label="Refine Minimum Boundaries Level 2 (Smooth)",
+                                v_model=("refine_min_boundary_l2",),
+                                density="compact",
+                                color="green",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
                         v3.VSwitch(
                             label="Show Refined for Selected Maximum",
                             v_model=("show_refined_for_selected_maximum",),
@@ -7670,6 +7803,67 @@ def run_sphere_viewer(
                                         classes="text-warning text-caption font-mono",
                                     ):
                                         html.Span("{{ w }}")
+
+                        # The level-2 verdict, per group. Nodes says how much shape
+                        # the curve was given; the two turnings say what the
+                        # smoothing did -- total turning is the CHATTER it removed
+                        # (chatter's turning is spurious and cancels over a window),
+                        # peak turning is the KINK it rounded (rounding a corner
+                        # REDISTRIBUTES its angle, so the sum barely moves); and the
+                        # deviation is the honesty check -- a curve that is smooth
+                        # because it ignored the connection has a large value here.
+                        with html.Div(
+                            v_if="refine_max_boundary_l2 || refine_min_boundary_l2",
+                            classes="mt-2",
+                        ):
+                            for _kind, _color, _name in (
+                                ("descent", "pink", "Maximum boundaries (level 2)"),
+                                ("ascent", "green", "Minimum boundaries (level 2)"),
+                            ):
+                                with html.Div(classes="mt-1 pa-2 rounded surface"):
+                                    html.Div(
+                                        _name,
+                                        classes=f"text-caption font-weight-bold text-{_color}",
+                                    )
+                                    with v3.VRow(
+                                        dense=True, classes="text-caption text-center"
+                                    ):
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Nodes",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_smooth_stats['{_kind}']?.n_nodes ?? '-' }}}}",
+                                                classes=f"text-subtitle-2 font-weight-bold text-{_color}",
+                                            )
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Kinks",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_smooth_stats['{_kind}']?.n_kinks ?? '-' }}}}",
+                                                classes="text-subtitle-2 font-weight-bold",
+                                            )
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Turn cut",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_smooth_stats['{_kind}'] ? connection_smooth_stats['{_kind}'].median_turn_reduction.toFixed(0) + '%' : '-' }}}}",
+                                                classes="text-subtitle-2 font-weight-bold",
+                                            )
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Max dev",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_smooth_stats['{_kind}'] ? connection_smooth_stats['{_kind}'].max_deviation_deg.toFixed(2) + '°' : '-' }}}}",
+                                                classes="text-subtitle-2 font-weight-bold",
+                                            )
 
                         with html.Div(
                             classes="text-caption text-medium-emphasis mt-1 font-italic",

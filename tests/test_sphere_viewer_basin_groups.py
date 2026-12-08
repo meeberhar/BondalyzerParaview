@@ -74,6 +74,11 @@ REFINE_KEYS = frozenset(
     {
         "refine_max_boundary",
         "refine_min_boundary",
+        # Level 2 smooths the level-1 polyline, so it is the same overlay argument
+        # one level up -- and it is gated on its level-1 switch, which is why it
+        # draws nothing with level 1 off.
+        "refine_max_boundary_l2",
+        "refine_min_boundary_l2",
         "show_refined_for_selected_maximum",
         "show_refined_for_selected_minimum",
         "show_refined_geodesic_fallbacks",
@@ -984,6 +989,84 @@ class TestRefinementWiring:
         ]
         for key in REFINE_KEYS:
             assert f'v_model=("{key}",)' in card, key
+
+
+class TestRefinementLevel2:
+    """Level 2 smooths the level-1 boundary, and REPLACES it on screen.
+
+    The contract has three parts the level-1 guards do not cover: the smoothing
+    consumes level 1's output (so it must be called with it, and must not be the
+    Additional-Tools smoother), the highest enabled level is what gets drawn (not
+    both, which would be two boundaries), and the smoothed cache belongs to the
+    vertex table like the traced one does.
+    """
+
+    L2_KEYS = ("refine_max_boundary_l2", "refine_min_boundary_l2")
+
+    def test_level2_is_not_the_additional_tools_smoother(self) -> None:
+        """The operator was explicit: the boundary routines in Additional Tools
+        are not reliable and stay in their own section. Level 2 is
+        ``connection_smooth``, not the ridge smoother."""
+        body = _body_src("_smoothed_connections")
+        assert "smooth_boundary_connections" in body
+        for forbidden in (
+            "refine_ridge_paths",
+            "coarse_ridge_curves",
+            "refine_ridge_connections",
+            "coarse_ridge_connection",
+            "gradify_arc",
+        ):
+            assert forbidden not in body, forbidden
+
+    def test_the_smooth_connections_import_is_aliased(self) -> None:
+        src = SOURCE.read_text(encoding="utf-8")
+        assert "smooth_connections as smooth_boundary_connections" in src
+        assert "smooth_boundary_connections(" in _body_src("_smoothed_connections")
+
+    def test_the_emitter_draws_level2_over_level1(self) -> None:
+        """One line per boundary: the highest enabled level replaces the lower."""
+        body = _body_src("_emit_refined_connections")
+        assert "_smoothed_connections" in body
+        # The per-group level-2 switch is read from state, not hardcoded.
+        assert "l2_key" in body and "getattr(state, l2_key)" in body
+        # And the drawn points come from the smoothed curve when it is on.
+        assert "to_global_array" in body
+        assert "curves" in body
+
+    def test_level2_consumes_level1s_paths(self) -> None:
+        """Level 2 smooths the traced polyline, so it is fed level 1's output."""
+        body = _body_src("_smoothed_connections")
+        assert "refined" in body
+        calls = _calls_in("_emit_refined_connections")
+        assert "_refined_connections" in calls
+
+    def test_the_smoothed_cache_is_invalidated_with_the_vertex_table(self) -> None:
+        """A smoothed boundary from the previous parameter set is a lie."""
+        src = SOURCE.read_text(encoding="utf-8")
+        site = src.index("runtime_vertex_targets = designate_basin_vertices")
+        window = src[site : site + 4200]
+        assert "runtime_connection_smoothed.clear()" in window
+
+    def test_the_smoothing_stats_are_exported(self) -> None:
+        from gba_topology2.src.params_schema import PARAM_METRIC_KEYS
+
+        assert "connection_smooth_stats" in PARAM_METRIC_KEYS
+
+    def test_the_smoothing_stats_are_reassigned_not_mutated(self) -> None:
+        """Same trame rule as level 1: a nested mutation never reaches the card."""
+        assert "connection_smooth_stats" in _assigns_in("_smoothed_connections")
+        assert "state.connection_smooth_stats[" not in _body_src(
+            "_smoothed_connections"
+        )
+
+    def test_the_smoothing_stats_are_cleared_with_the_refinement(self) -> None:
+        """A warm card beside a cold cache shows numbers for paths not on screen."""
+        src = SOURCE.read_text(encoding="utf-8")
+        site = src.index("runtime_connection_smoothed.clear()")
+        assert (
+            'state.connection_smooth_stats = {"descent": None, "ascent": None}'
+            in (src[site : site + 400])
+        )
 
 
 # ---------------------------------------------------------------------------

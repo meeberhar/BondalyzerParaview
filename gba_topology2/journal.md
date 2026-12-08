@@ -6379,3 +6379,65 @@ excision regions, kinks, batch, summary); setting `MIN_INTERVAL_SEGMENTS = 1` ma
 the kink-rounding tests fail, so the floor is covered by a real regression.
 `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success (90 files);
 `uv run pytest -q` **1496 passed, 7 skipped**.
+
+## 2026-12-08 — Level 2 reaches the viewer: four refine switches, and show-refine draws the highest level
+
+The operator's four switches are now in the Step 4 card: **Refine Maximum
+Boundaries** and **Refine Minimum Boundaries** (level 1, unchanged), and
+**Refine Maximum/Minimum Boundaries Level 2 (Smooth)**, indented under their level-1
+parent because they ARE one -- level 2 smooths the polyline level 1 traced, so with
+level 1 off there is nothing to smooth and the switch draws nothing.
+
+**"Show refine" always refers to the highest enabled level.** `_emit_refined_connections`
+picks one polyline per connection: the smoothed curve when the group's level-2
+switch is on, the traced path when it is off. Two lines through the same boundary
+would be two boundaries on screen, and the operator's question is "what is this
+boundary", not "show me every approximation of it". The level-1 switch stays the
+gate that PRODUCES the polyline level 2 smooths, so the pairing is per polarity:
+`refine_max_boundary` + `refine_max_boundary_l2` for a maximum's (descent) boundary,
+`refine_min_boundary` + `refine_min_boundary_l2` for a minimum's (ascent) one.
+
+Merged, for basin boundaries, what the two Additional-Tools switches do for a
+connector. `Smooth Sawtooth Chatter` and `Coarse Structural Curves` stay in
+Additional Tools, untouched, as connector diagnostics -- the operator was explicit
+that those routines are not reliable for the boundary and must stay in their own
+section, and `TestRefinementLevel2.test_level2_is_not_the_additional_tools_smoother`
+now guards that `_smoothed_connections` imports neither.
+
+### Wiring, and the traps that are now guarded
+
+Five places per switch, and the `coarse_ridge_curves` lesson says a switch missing
+from ONE of them is inert: `DEFAULT_UI_STATE`, the card's `v_model`, the consumer,
+`BASIN_ONLY_TOGGLES`, and the `@state.change(...)` list. `REFINE_KEYS` in
+`tests/test_sphere_viewer_basin_groups.py` is the single list the guards iterate, so
+a new switch that is missing anywhere fails; `TestRefinementLevel2` adds the
+level-2-specific guards (aliased import, level-1 input, cache invalidation with the
+vertex table, stats reassigned not mutated, stats cleared with the cache).
+
+Two decisions worth recording:
+
+- **Level 2 applies to the whole group, and "show for selected" narrows only the
+  DRAWING.** Same rule as level 1: the smoothing depends only on a path and its
+  endpoints' excision regions, so smoothing a subset gives the same curves and a
+  stats table that does not describe the screen.
+- **The smoothed curves are zipped to the refined ones by POSITION, not keyed by
+  label.** `SmoothedConnection` carries no identity -- the smoothing is geometry and
+  knows nothing about saddles -- and `smooth_connections` returns one curve per
+  input path in input order. Keying by label looked defensive and was a silent
+  no-op waiting for a duplicate label.
+
+`connection_smooth_stats` (nodes, kinks, median turn reduction, max deviation, per
+kind) joins `PARAM_METRIC_KEYS`, so a snapshot records what the smoothing found, not
+just that it was asked for. The curves themselves are not saved: they are a
+deterministic function of the level-1 paths and the node constants, and the level-1
+paths are a function of the field, the ports and the gate, all of which are already
+in the file.
+
+**Schema v17.** Two new bool controls; `PARAMS_SCHEMA_VERSION` 16 -> 17 with 16
+admitted as legacy, so every snapshot written during the level-1 work still loads and
+replays exactly the level-1 boundaries it recorded. The level-1 key names are
+deliberately UNCHANGED -- what "refine a boundary" meant in v16 is level 1 in v17, so
+the change is additive and a v16 file needs no translation.
+
+**Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success
+(90 files); `uv run pytest -q` **1507 passed, 7 skipped**.

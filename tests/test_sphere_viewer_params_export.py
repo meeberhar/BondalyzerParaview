@@ -155,6 +155,8 @@ def _make_state(**overrides: Any) -> _FakeState:
     # until a refine toggle has asked for it, so tracing never ran -- which is not
     # the same as "traced, and every connection stayed a great circle".
     values["connection_refine_stats"] = {"descent": None, "ascent": None}
+    # basin Step 4: the refinement LEVEL 2 verdicts, per kind, same rule.
+    values["connection_smooth_stats"] = {"descent": None, "ascent": None}
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None
@@ -370,6 +372,30 @@ def test_a_version_15_snapshot_loads_the_refinement_as_off() -> None:
         assert params[key] is False, key
     # The loop stats the refinement builds on are a v15 metric and survive untouched.
     assert "connection_loop_stats" in payload["derived_metrics"]
+
+
+def test_a_version_16_snapshot_loads_level_2_as_off() -> None:
+    """The snapshots on disk from the level-1 work are version 16.
+
+    v17 adds the two REFINEMENT LEVEL 2 switches. A v16 file has no such key and
+    they did not exist, so nothing was smoothed -- filling them from the default
+    (off) is the faithful reading, exactly as the v15 -> v16 step did for the
+    level-1 switches. The name of the level-1 pair is deliberately unchanged, so
+    what a v16 file says was on screen means the same thing in v17.
+    """
+    payload = _export()
+    payload["schema_version"] = 16
+    for key in ("refine_max_boundary_l2", "refine_min_boundary_l2"):
+        del payload["params"]["bools"][key]
+    # v16 has no level-2 metric, and a metric the file never had stays absent.
+    payload["derived_metrics"].pop("connection_smooth_stats", None)
+
+    params = load_params_from_dict(payload)
+    for key in ("refine_max_boundary_l2", "refine_min_boundary_l2"):
+        assert params[key] is False, key
+    # The level-1 switches and their verdict are v16 metrics and survive untouched.
+    assert "refine_max_boundary" in payload["params"]["bools"]
+    assert "connection_refine_stats" in payload["derived_metrics"]
 
 
 def test_legacy_version_loads_with_defaults_for_new_controls() -> None:

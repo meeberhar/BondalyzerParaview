@@ -238,6 +238,27 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     # refinement itself always covers the whole group.
     "refine_max_boundary": False,
     "refine_min_boundary": False,
+    # REFINEMENT LEVEL 2: smooth the level-1 boundary. Level 1 answers "where does
+    # the gradient go?" and its polyline carries everything the integrator carried
+    # -- the sawtooth of a flat ridge, the kink where a leg hands over to its
+    # closing arc. Level 2 answers "what is the shape of this connection?": it
+    # takes nodes that say where the connection GOES (evenly spaced along the arc,
+    # at the CENTRE of every excision region it transits with brackets a pitch or
+    # two outside, and bracketing every kink) and replaces everything between them
+    # with one smooth spherical curve.
+    #
+    # Gated on level 1: level 2 smooths the level-1 polyline, so a level-2 switch
+    # with its level-1 switch off has nothing to smooth and does nothing. And
+    # "show refine" always draws the HIGHEST enabled level -- the level-2 curve
+    # REPLACES the level-1 line, it is not drawn alongside it, because two lines
+    # through the same boundary is two boundaries on screen.
+    #
+    # This is what the two Additional-Tools smoothing switches ("Smooth Sawtooth
+    # Chatter", "Coarse Structural Curves") do for a CONNECTOR, merged into one
+    # option for the basin boundary. Those switches stay in Additional Tools
+    # untouched as connector diagnostics.
+    "refine_max_boundary_l2": False,
+    "refine_min_boundary_l2": False,
     "show_refined_for_selected_maximum": False,
     "show_refined_for_selected_minimum": False,
     # Show the connections the gate kept as great circles. Off by default, so what
@@ -382,14 +403,21 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # has no way to state it. v15 is admitted as legacy: the five switches did not
 # exist, so they fill to False, and a v15 file replays exactly the arcs it
 # recorded.
-PARAMS_SCHEMA_VERSION = 16
+#
+# Version 17 adds refinement LEVEL 2: refine_max_boundary_l2 and
+# refine_min_boundary_l2, which smooth the level-1 boundary through nodes (see
+# ``connection_smooth``). The name of the existing pair is unchanged -- what
+# "refine a boundary" meant in v16 is level 1 in v17, and the level-2 switches are
+# additive. v16 is admitted as legacy: the two switches did not exist, so they fill
+# to False, and a v16 file replays exactly the level-1 boundaries it recorded.
+PARAMS_SCHEMA_VERSION = 17
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.
@@ -507,6 +535,16 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # but the verdict is the finding, and "the descent boundary is 12% longer than
     # the straight arcs" is not recoverable from anything else in the file.
     "connection_refine_stats",
+    # basin Step 4: the REFINEMENT LEVEL 2 verdict, per kind. How many nodes the
+    # curves were given, how many kinks were found and bracketed, the median share
+    # of total turning removed (the chatter), and the worst deviation of a smoothed
+    # curve from the level-1 path it replaces. The curves themselves are not saved
+    # -- they are a deterministic function of the level-1 paths and the node
+    # constants, and the level-1 paths are a function of the field, the ports and
+    # the gate, all of which are recorded. The verdict is the finding: "level 2
+    # removed 33% of the descent boundary's turning and stayed within 0.8 deg of
+    # the traced path" is not recoverable from anything else in the file.
+    "connection_smooth_stats",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so
