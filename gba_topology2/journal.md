@@ -6031,3 +6031,78 @@ field refuses it, it stays a great circle, and `status` says why.
 
 **Validation.** `ruff format`/`check` clean; `mypy` Success;
 `uv run pytest -q` **1456 passed, 7 skipped**.
+
+## 2026-12-08 — A gate-passed great arc is not a fallback: why the minimum boundaries were invisible
+
+**Reported by the operator.** On `../Data/PLT/Pd_5k_rotated_system.plt` the
+minimum connection loops identify correctly, but "Refine Minimum Boundaries"
+shows nothing. The operator's diagnosis was right: the refined and unrefined
+loops are identical.
+
+**The bug was the fallback filter.** `_emit_refined_connections` hid a
+connection when
+
+```python
+if conn.method == "geodesic" and not state.show_refined_geodesic_fallbacks
+```
+
+and `method == "geodesic"` covers **two different facts**:
+
+| case | `method` | `status` | a fallback? |
+|---|---|---|---|
+| the launch seed already aims at its target, so the gate kept the great circle | `geodesic` | `geodesic` | **no** |
+| the seed aimed off-target, the legs were traced, and they never met | `geodesic` | `no_meet:stalled/stalled` | **yes** |
+
+The first is the gate doing its job. The second is the path the field refused,
+which is what the switch exists to reveal. Filtering on the method hid them
+together, so on any dataset whose minimum boundary is *entirely* gate-passed —
+which is the normal case for a well-tuned topology, every ascent seed aiming at
+its minimum — the boundary is invisible while the refinement is running and
+reporting it correctly.
+
+**Measured on both datasets** (offline, mirroring the viewer's staging; the
+number that matters is "drawn with the fallback switch OFF"):
+
+| dataset | group | gate-passed arcs | true fallbacks | traced | drawn, old rule | drawn, new rule |
+|---|---|---|---|---|---|---|
+| Pd_06_10k | ascent | 16 | 0 | 0 | **0** | **16** |
+| Pd_06_10k | descent | 0 | 0 | 16 | 16 | 16 |
+| Pd_5k | ascent | 16 | 0 | 0 | **0** | **16** |
+| Pd_5k | descent | 0 | 16 | 0 | 0 | 0 |
+
+The ascent rows are the reported symptom reproduced as a number. The Pd_5k
+descent row is a *correct* suppression: 16 genuine `no_meet` fallbacks, hidden
+by design, and they appear when the switch is turned on.
+
+**The fix is a named property, not a string match in the viewer.**
+`RefinedConnection.is_geodesic_fallback` is `method == "geodesic" and status !=
+"geodesic"`. `status` already separated the two cases — the gate writes
+`"geodesic"` and every tracing failure writes its own verdict — so the
+information was present and the viewer was simply asking the wrong question.
+Naming it in the module keeps the rule in one place and out of the drawer.
+
+**Verified live on Pd_5k** at default parameters (90 extrema, 88 saddles, 352
+branches): "Refine Minimum Boundaries" now draws the minimum boundary, and the
+panel reports `Traced 0 / Great arc 152`. The same dataset's ascent matrix has
+214 crossings at those parameters, so loop discovery stops and the ring counters
+read `- / -` — the warning is the operator's next step, exactly as designed.
+
+**Guarded by an AST test, not a text search.** The first version asserted
+`'method == "geodesic"' not in body`, which tripped on the docstring that
+deliberately quotes the wrong test. The guard now walks the function's AST and
+rejects any `Compare` node testing the `method` attribute against the `"geodesic"`
+constant. Verified by mutation: reinstating the old filter fails the test.
+
+**Files.** `gba_topology2/src/connection_refine.py` (`is_geodesic_fallback`),
+`gba_topology2/src/sphere_viewer.py` (the filter + the docstring that records
+why), `tests/test_connection_refine.py` (`TestGeodesicFallbackClassification`,
+5 tests), `tests/test_sphere_viewer_basin_groups.py` (the AST guard).
+
+**Open, deliberately not touched.** The panel's "Great arc" cell counts
+`n_geodesic`, which is gate-passed arcs *plus* fallbacks. On Pd_5k's minimum
+boundary it reads 152 and is correct, but it does not tell the operator how many
+of those the field refused. Splitting it into "Great arc" and "Refused" is a
+small, separate change.
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success;
+`uv run pytest -q` **1462 passed, 7 skipped**.

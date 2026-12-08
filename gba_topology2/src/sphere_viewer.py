@@ -4794,9 +4794,19 @@ def run_sphere_viewer(
         give the same paths and a table that does not describe what is on screen.
 
         A refined path is drawn in the hue of the CP it bounds -- magenta for a
-        maximum, green for a minimum -- and the great-circle fallbacks can be
+        maximum, green for a minimum -- and the great-circle FALLBACKS can be
         switched off, which is how the operator sees exactly which connections the
         field refused to trace.
+
+        A fallback is ``is_geodesic_fallback``, NOT ``method == "geodesic"``. A
+        connection whose launch seed already aims at its target passes the gate and
+        is drawn as a great circle on purpose, and on a well-tuned topology that is
+        often the entire minimum boundary -- every ascent seed aims at its minimum.
+        Filtering on the method hid those gate-passed rows together with the real
+        failures, so "Refine Minimum Boundaries" drew nothing at all on
+        Pd_5k_rotated_system, where the loops are correct and every ascent
+        connection is a gate-passed arc. The boundary is then invisible even though
+        the refinement ran and reported it.
         """
         for kind, poly, actor, all_key, sel_key, sel_id in (
             (
@@ -4824,7 +4834,7 @@ def run_sphere_viewer(
                 for conn in _refined_connections(kind):
                     if wanted is not None and conn.label not in wanted:
                         continue
-                    if conn.method == "geodesic" and not bool(
+                    if conn.is_geodesic_fallback and not bool(
                         state.show_refined_geodesic_fallbacks
                     ):
                         continue

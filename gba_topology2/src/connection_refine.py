@@ -212,6 +212,30 @@ class RefinedConnection:
         return self.method in ("traced", "traced_from_target", "met")
 
     @property
+    def is_geodesic_fallback(self) -> bool:
+        """True when the great circle was drawn because the FIELD refused.
+
+        The distinction the "show fallbacks" switch needs, and it is not the same
+        as ``method == "geodesic"``. A connection whose launch seed already aims
+        at its target passes the gate and is drawn as a great circle on purpose:
+        that is the gate doing its job, and it is not a fallback. A connection
+        whose seed aimed off-target, was traced, and whose legs never met is also
+        drawn as a great circle -- and THAT is the fallback the operator wants to
+        be able to hide.
+
+        Both carry ``method == "geodesic"``, so filtering on the method hides the
+        gate-passed rows along with the failures. On a dataset whose minimum
+        boundaries are all gate-passed -- every ascent seed aims at its minimum,
+        which is the normal case for a well-tuned topology -- that bug makes the
+        whole boundary invisible.
+
+        ``status`` separates them: the gate writes ``"geodesic"`` and every
+        tracing failure writes its own verdict, so a fallback is a great circle
+        whose status is not the gate's.
+        """
+        return self.method == "geodesic" and self.status != "geodesic"
+
+    @property
     def curvature_ratio(self) -> float:
         """Path length over the straight arc. 1.0 is a great circle.
 

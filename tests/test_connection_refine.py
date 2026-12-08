@@ -224,6 +224,68 @@ class TestGate:
 
 
 # --------------------------------------------------------------------------
+# Which great circles are FALLBACKS. The viewer's "show fallbacks" switch
+# filters on this, and filtering on method == "geodesic" instead hides the
+# gate-passed rows along with the failures -- which makes an entire minimum
+# boundary invisible on any dataset whose ascent seeds aim at their minima.
+# --------------------------------------------------------------------------
+
+
+class TestGeodesicFallbackClassification:
+    def test_a_gate_passed_arc_is_not_a_fallback(self) -> None:
+        gate = RefinedConnection("S", "T", "ascent", 0, "geodesic", status="geodesic")
+        assert gate.method == "geodesic"
+        assert not gate.is_geodesic_fallback
+
+    def test_a_tracing_failure_is_a_fallback(self) -> None:
+        refused = RefinedConnection(
+            "S", "T", "ascent", 0, "geodesic", status="no_meet:budget/stalled"
+        )
+        assert refused.method == "geodesic"
+        assert refused.is_geodesic_fallback
+
+    def test_unrefined_is_not_a_fallback(self) -> None:
+        # A bad kind is its own verdict, reported by name in the warnings; the
+        # fallback switch is about paths the field declined to trace.
+        bad = RefinedConnection("S", "T", "sideways", 0, "unrefined", status="bad_kind")
+        assert not bad.is_geodesic_fallback
+
+    def test_traced_and_met_are_not_fallbacks(self) -> None:
+        assert not RefinedConnection(
+            "S", "T", "descent", 0, "traced", status="arrived"
+        ).is_geodesic_fallback
+        assert not RefinedConnection(
+            "S", "T", "descent", 0, "met", status="met"
+        ).is_geodesic_fallback
+
+    def test_the_gate_and_a_refusal_are_separable_on_real_results(self) -> None:
+        # End to end, not just the dataclass: the same sampler, gate passed vs
+        # gate missed, must land on opposite sides of the classification.
+        passed = refine_connection(
+            _branch(aim=0.0),
+            saddle_unit=SADDLE,
+            target_unit=MIN_B,
+            f=_sampler(TO_MIN),
+            step_rad=PITCH,
+            radius=RADIUS,
+            center=None,
+        )
+        refused = refine_connection(
+            _branch(aim=AIM_GATE_DEG + 1.0),
+            saddle_unit=SADDLE,
+            target_unit=MIN_B,
+            f=_sampler(TO_MIN),
+            step_rad=PITCH,
+            radius=RADIUS,
+            center=None,
+            target_within_rad=1e-9,
+            saddle_within_rad=1e-9,
+        )
+        assert passed.status == "geodesic" and not passed.is_geodesic_fallback
+        assert refused.method == "geodesic" and refused.is_geodesic_fallback
+
+
+# --------------------------------------------------------------------------
 # The gradient estimator.
 # --------------------------------------------------------------------------
 

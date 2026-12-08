@@ -949,6 +949,31 @@ class TestRefinementWiring:
         assert stats_key in _assigns_in(name)
         assert f"state.{stats_key}[" not in _body_src(name)
 
+    def test_the_fallback_switch_hides_only_the_field_refusals(self) -> None:
+        """Filter on ``is_geodesic_fallback``, never on ``method == "geodesic"``.
+
+        A gate-passed connection is drawn as a great circle ON PURPOSE, and on a
+        well-tuned topology that is often the entire minimum boundary -- every
+        ascent seed aims at its minimum. Matching the method hid those rows with
+        the real failures, so "Refine Minimum Boundaries" drew nothing on
+        Pd_5k_rotated_system while the loops drew correctly.
+        """
+        body = _body_src("_emit_refined_connections")
+        assert "is_geodesic_fallback" in body
+        # AST, not text: the docstring above deliberately quotes the wrong test.
+        for node in ast.walk(_node("_emit_refined_connections")):
+            if not isinstance(node, ast.Compare):
+                continue
+            attrs = {
+                n.attr
+                for n in node.comparators + [node.left]
+                if isinstance(n, ast.Attribute)
+            }
+            strs = {n.value for n in node.comparators if isinstance(n, ast.Constant)}
+            assert not ("method" in attrs and "geodesic" in strs), (
+                "the fallback switch must use is_geodesic_fallback"
+            )
+
     def test_the_refine_switches_bind_in_the_step4_card(self) -> None:
         """Every switch has a widget, in the card the operator reads it from."""
         src = SOURCE.read_text(encoding="utf-8")
