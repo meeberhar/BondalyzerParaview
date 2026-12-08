@@ -929,3 +929,82 @@ racing the scene delta -- are the part that stuck.
 
 Nothing in this directory changes as a result of the merge; the note is here so the
 BoxViewer history has a landing date.
+
+---
+
+## 2026-12-08 — Per-directory `AGENTS.md` files for this subproject
+
+**What changed.** Three new agent-context files, documentation only:
+
+- `AGENTS.md` — the subproject overview: the two-stage pipeline, the layout table,
+  the cross-cutting invariants, data-location rules, the quality gates, the journal
+  discipline, and the open items carried above.
+- `boxmaker/AGENTS.md` — the pure-geometry package: module map with the public
+  names, `.run`/`densfsetup` format facts, the eight design rules, its tests.
+- `boxviewer/AGENTS.md` — the viewer: module map, the thirteen architectural
+  invariants (headless `scene.py`, `VtkLocalView`, stage-2-reads-only-the-`.t41`,
+  the fixed mesh box, the subprocess bridge and sidecar, the numbered `densf.run`,
+  the three camera traps), its tests.
+
+No code, config, or README changed. The READMEs stay the authoritative usage docs;
+the new files are the gist plus pointers, matching the pattern of
+`BondalyzerParaView/AGENTS.md`, `gba_topology/AGENTS.md` and `gba_topology2/AGENTS.md`
+— this directory was the last subproject without one.
+
+**Why the files exist.** Every session in this directory started by re-reading a
+931-line journal and three long READMEs before it could safely touch anything. The
+facts that matter are short and sharp (numbering, units, `GRID` semantics), and the
+ones that are dangerous to lose are the *rationales* for things that look like
+defects: the removed `.run`<->`.t41` mapping, the refusal to convert bohr, the mesh
+that covers 4 of 33 atoms, the spacing that reads back as 0.0301111 for 0.03.
+
+**Facts established while writing them.**
+
+- **`README.md` is the legacy `DensfMaker` document.** `DensfMaker.py` and
+  `test_DensfMaker.py` were deleted in increment 1 (entry above), so the README's
+  `python3 DensfMaker.py ...` and `python3 -m unittest test_DensfMaker` commands are
+  dead, and its `flattol` near-zero-extent snapping is **not implemented in the live
+  code** (`grep -rn flattol --include=*.py` returns nothing). The live zero-span
+  behaviour needs no code: `min - pad` / `max + pad` gives `2*pad` centred on the
+  axis. The README is still the best reference for `densf` *format* facts, and the
+  new `AGENTS.md` says exactly which parts to trust.
+- **`Examp_Densf.run` is git-ignored and is a test dependency.** `.gitignore:32`
+  (`*.run`) excludes it, `git ls-files` confirms it is untracked, and
+  `boxviewer/densf_run.py` uses it as the template that `tests/test_densf_run.py`
+  reads through `DENSF_TEMPLATE_PATH` -- 8 tests, all passing here because the file
+  exists on this machine. On a fresh clone they fail. Documented as a trap in
+  `AGENTS.md` section 4 rather than fixed: adding the template to git means
+  un-ignoring one path, and generating it in a fixture means inventing a template
+  that is supposed to be the vendor's. Both are the developer's call.
+- **Mesh spacing is defined by the x axis**, not by all three: `app.mesh_spacing`
+  divides the x length by `x-points - 1` because the densf mesh is isotropic. The
+  boxviewer file now says so; "extent / (points - 1)" alone was ambiguous.
+- **Baseline for this directory, measured:** `uv run pytest
+  steps_ADF_to_bondalyzer/tests -q` -> 286 passed, 7 skipped. The skips are 6
+  `Arwen_TS.run` tests (`test_atoms`, `test_bonds`, `test_native`, `test_runfile`
+  x2, `test_scene`) plus 1 TAPE41 sidecar test (`test_t41_scene`), each with the
+  actionable "reserve it in tests/fixtures" message. `ruff format --check` clean
+  (46 files: 38 Python plus the 3 new `AGENTS.md` and 5 READMEs -- ruff 0.16.5 also
+  checks fenced Python blocks in Markdown, so a code block in these files has to be
+  well-formatted, which is why the count moved from 43); `mypy` clean on `boxmaker`
+  (9 files), `boxviewer` (10 files) and `tests`; `ruff check` reports one
+  pre-existing `I001` in `tests/test_bonds.py`.
+- **Pre-commit does not cover this directory** (`.pre-commit-config.yaml` scopes
+  ruff to `^(gba_topology2/|tests/|tools/)`, mypy to `gba_topology2 tests tools`),
+  so the four gate commands are written out verbatim in `AGENTS.md` section 5. This
+  was already noted as open item 1 of increment 1; it is now stated where an agent
+  will read it before committing, and it remains open.
+
+**Verification.** Every command, path, env var, flag, constant and test count in the
+three files was checked against the tree: the `BoxMaker`/`BoxViewer`/`read_t41`
+invocations against their `argparse` blocks, `AMSPYTHON` -> `AMSBIN` -> `AMS*.app`
+against `t41_bridge.resolve_amspython`, `VIEW_PUSH_DEBOUNCE_S = 0.12` and
+`ATOM_SCALE_DEFAULT = 0.5` against `app.py`, `NUMBER_FORMAT = "%.8f"` and
+`DEFAULT_BOX_SUFFIX = ".grid"` against `report.py`, the click semantics against
+`toggle_atom_selection` (full-molecule fallback) and `toggle_atom_membership` (no
+fallback), and the per-package `mypy` commands by running them. Suite re-run after
+the edits: 286 passed, 7 skipped, unchanged.
+
+**Open items.** Unchanged, and now recorded in `AGENTS.md` section 7: bohr input,
+reconciling the box file with real `densf` `GRID` semantics, pre-commit scope. The
+`Examp_Densf.run` test dependency is added to that list by section 4.
