@@ -7506,7 +7506,7 @@ def run_sphere_viewer(
                                             classes="text-subtitle-2 font-weight-bold text-grey",
                                         )
                                 html.Div(
-                                    "Mean distance {{ basin_vertex_stats.mean_distance_deg.toFixed(1) }}° (max {{ basin_vertex_stats.max_distance_deg.toFixed(1) }}°) · mean aim offset {{ basin_vertex_stats.mean_separation_deg.toFixed(1) }}° · smallest gap between the two nearest {{ basin_vertex_stats.min_tie_margin_deg.toFixed(2) }}°",
+                                    "Mean distance {{ basin_vertex_stats.mean_distance_deg.toFixed(1) }}° (max {{ basin_vertex_stats.max_distance_deg.toFixed(1) }}°) · mean aim offset {{ basin_vertex_stats.mean_separation_deg.toFixed(1) }}° · worst bearing {{ basin_vertex_stats.max_bearing_deg.toFixed(1) }}° of a 45° cone · smallest gap between the two nearest {{ basin_vertex_stats.min_tie_margin_deg.toFixed(2) }}°",
                                     classes="text-caption text-medium-emphasis text-center mt-1",
                                 )
 
@@ -7575,6 +7575,7 @@ def run_sphere_viewer(
                                             html.Th("Target")
                                             html.Th("Dist", classes="text-center")
                                             html.Th("Aim", classes="text-center")
+                                            html.Th("Bearing", classes="text-center")
                                             html.Th("Gap", classes="text-center")
                                     with html.Tbody():
                                         with html.Tr(
@@ -7631,6 +7632,12 @@ def run_sphere_viewer(
                                                 classes="text-center font-mono"
                                             ):
                                                 html.Span(
+                                                    "{{ v.bearing_deg != null ? v.bearing_deg.toFixed(1) : '-' }}"
+                                                )
+                                            with html.Td(
+                                                classes="text-center font-mono"
+                                            ):
+                                                html.Span(
                                                     "{{ v.tie_margin_deg != null ? v.tie_margin_deg.toFixed(1) : '-' }}",
                                                     classes="text-medium-emphasis",
                                                 )
@@ -7643,7 +7650,7 @@ def run_sphere_viewer(
                                 classes="text-caption text-medium-emphasis mt-1 font-italic",
                             ):
                                 html.Div(
-                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Gap = how far the runner-up was. Pool size, tie margin and cone are fixed constants, not controls."
+                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Bearing = the angle at the saddle between the branch and the target (this is what the cone tests), Gap = how far the runner-up was. Aim and Bearing disagree for a target that is far and abeam: at a 4-fold (index -3) saddle, whose ports are 90° apart, a neighbour 45° away on the next port's meridian has Aim 45° and Bearing 90°, and only the Bearing measures aim. Pool size, tie margin and cone are fixed constants, not controls."
                                 )
 
                 # Basin Locator Step 4: Refine Connections Card

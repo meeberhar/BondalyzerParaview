@@ -297,6 +297,204 @@ def test_cone_gate_is_configurable() -> None:
     assert _rank([wide], cone_deg=60.0).target_id == "MAX_WIDE"
 
 
+# --- the cone is a bearing, not a latitude ------------------------------------
+
+
+def abeam_cross_track(target: ConnectionTarget) -> float:
+    """The latitude (cross-track) of a fixture target from the az-0 meridian."""
+    pos = np.asarray(target.position, dtype=np.float64)
+    return math.degrees(math.asin(float(pos[1])))
+
+
+def test_the_cone_measures_bearing_not_latitude() -> None:
+    """A candidate abeam the branch is out, however small its cross-track is.
+
+    MAX_ABEAM is 45 deg from the pole on the meridian 90 deg round from the
+    az-0 branch, so its latitude out of the branch's great circle is exactly
+    45 deg -- inside a 45 deg LATITUDE gate -- while its bearing is 90 deg:
+    the branch points nowhere near it. The latitude version of the gate admits
+    it, which is the bug; the bearing version refuses it.
+    """
+    abeam = _max("MAX_ABEAM", 45.0, 90.0)
+    assert abs(abeam_cross_track(abeam)) == pytest.approx(45.0, abs=1e-9)
+
+    target = _rank([abeam])
+    assert target.status == "no_target"
+    assert target.n_candidates == 0
+
+
+def test_a_cross_saddle_designates_four_distinct_maxima() -> None:
+    """The index -3 regression: a k = 4 saddle feeds FOUR maxima, not two.
+
+    A monkey saddle that has merged with a regular saddle has four ascent ports
+    90 deg apart, and by symmetry the maximum ahead of each is the same distance
+    from the centre. A latitude cone admits the maxima ahead of the NEIGHBOURING
+    ports at 45 deg of latitude, every branch pools two maxima at the same
+    distance, the separation tie-break is a mirror-symmetric tie, and the id
+    order hands two branches the same maximum. The basin ring that needs all
+    four then has two separatrices missing and cannot close.
+
+    This is ``E-SAD_MS25`` in Pd_06_10k_-3saddle: the maxima sit at 45 deg and
+    47 deg, and the abeam ones are the CLOSER pair.
+    """
+    seed = _seed("SAD_X", n_ascent=4, n_descent=4)
+    prepared = prepare_vertex_pool(
+        [
+            _max("MAX_0", 45.0, 0.0),
+            _max("MAX_1", 45.0, 90.0),
+            _max("MAX_2", 45.0, 180.0),
+            _max("MAX_3", 45.0, 270.0),
+        ],
+        None,
+    )
+    targets = [
+        rank_branch_targets(
+            seed=seed,
+            branch=seed.ascent_branches[i],
+            branch_index=i,
+            prepared=prepared,
+            sphere_radius=R,
+        )
+        for i in range(4)
+    ]
+
+    assert [t.target_id for t in targets] == [
+        "MAX_0",
+        "MAX_1",
+        "MAX_2",
+        "MAX_3",
+    ]
+    assert all(t.status == "unique" for t in targets)
+    assert all(t.cross_track_deg == pytest.approx(0.0, abs=1e-9) for t in targets)
+    # The evidence the gate used: each chosen maximum is dead on its own branch.
+    assert all(t.bearing_deg == pytest.approx(0.0, abs=1e-9) for t in targets)
+    assert all(t.n_candidates == 1 for t in targets)
+
+
+def test_a_cross_saddle_designates_four_distinct_minima() -> None:
+    """The descent half of the same geometry: four minima, four branches."""
+    seed = _seed("SAD_X", n_ascent=4, n_descent=4)
+    prepared = prepare_vertex_pool(
+        [
+            _min("MIN_0", 16.0, 45.0),
+            _min("MIN_1", 16.0, 135.0),
+            _min("MIN_2", 16.0, 225.0),
+            _min("MIN_3", 16.0, 315.0),
+        ],
+        None,
+    )
+    targets = [
+        rank_branch_targets(
+            seed=seed,
+            branch=seed.descent_branches[i],
+            branch_index=i,
+            prepared=prepared,
+            sphere_radius=R,
+        )
+        for i in range(4)
+    ]
+
+    # Descent ports interleave the ascent ports, at 45, 135, 225, 315.
+    assert [t.target_id for t in targets] == ["MIN_0", "MIN_1", "MIN_2", "MIN_3"]
+    assert all(t.status == "unique" for t in targets)
+
+
+def test_a_three_fold_saddle_designates_three_distinct_maxima() -> None:
+    """The monkey saddle on its own: k = 3, ports 120 deg apart.
+
+    The latitude floor for a k-fold saddle is 180/k deg, so a 45 deg cone is
+    wide enough for k = 4 and k = 3 and blind for k >= 5. The three-fold case is
+    the one the dissociated snapshot shows (``E-SAD_MC27``), where the abeam
+    maxima are more than twice as far as the aimed one, so distance alone hides
+    the defect -- the assertion is that the cone never pools them at all.
+    """
+    seed = _seed("SAD_X", n_ascent=3, n_descent=3)
+    prepared = prepare_vertex_pool(
+        [
+            _max("MAX_0", 21.0, 0.0),
+            _max("MAX_1", 21.0, 120.0),
+            _max("MAX_2", 21.0, 240.0),
+        ],
+        None,
+    )
+    targets = [
+        rank_branch_targets(
+            seed=seed,
+            branch=seed.ascent_branches[i],
+            branch_index=i,
+            prepared=prepared,
+            sphere_radius=R,
+        )
+        for i in range(3)
+    ]
+
+    assert [t.target_id for t in targets] == ["MAX_0", "MAX_1", "MAX_2"]
+    # Each branch pools ONLY its own maximum: the neighbours are 120 deg of
+    # bearing away, so the cone refuses them and the pool has no runner-up.
+    assert all(t.n_candidates == 1 for t in targets)
+
+
+def test_port_azimuth_is_the_cyclic_order_of_the_ports() -> None:
+    """The recorded azimuth sorts a saddle's branches into the order they leave it.
+
+    The loop finder needs adjacency, and ``branch_index`` is an enumeration, not
+    a geometry. The azimuth is measured from the centre in a frame built from
+    the centre's own normal, so it is independent of the branch's kind and the
+    ascent and descent azimuths interleave.
+    """
+    seed = _seed("SAD_X", n_ascent=4, n_descent=4)
+    rows = [
+        rank_branch_targets(
+            seed=seed,
+            branch=branch,
+            branch_index=i,
+            prepared=prepare_vertex_pool([_max("MAX_0", 20.0, 0.0)], None),
+            sphere_radius=R,
+        )
+        for i, branch in enumerate(seed.ascent_branches)
+    ]
+    azimuths = [r.port_azimuth_deg for r in rows]
+
+    assert azimuths == [
+        pytest.approx(0.0, abs=1e-6),
+        pytest.approx(90.0, abs=1e-6),
+        pytest.approx(180.0, abs=1e-6),
+        pytest.approx(270.0, abs=1e-6),
+    ]
+    descent = [
+        rank_branch_targets(
+            seed=seed,
+            branch=branch,
+            branch_index=i,
+            prepared=prepare_vertex_pool([_min("MIN_0", 20.0, 45.0)], None),
+            sphere_radius=R,
+        )
+        for i, branch in enumerate(seed.descent_branches)
+    ]
+    assert [r.port_azimuth_deg for r in descent] == [
+        pytest.approx(45.0, abs=1e-6),
+        pytest.approx(135.0, abs=1e-6),
+        pytest.approx(225.0, abs=1e-6),
+        pytest.approx(315.0, abs=1e-6),
+    ]
+
+
+def test_port_azimuth_is_none_for_a_degenerate_saddle() -> None:
+    """A saddle with no centre has no tangent plane, so it has no azimuth."""
+    row = _rank([_max("MAX_1", 20.0)], kind="ascent")
+    assert row.port_azimuth_deg == pytest.approx(0.0, abs=1e-6)
+
+    seed = _seed(position=(0.0, 0.0, 0.0))
+    degenerate = rank_branch_targets(
+        seed=seed,
+        branch=seed.ascent_branches[0],
+        branch_index=0,
+        prepared=prepare_vertex_pool([_max("MAX_1", 20.0)], None),
+        sphere_radius=R,
+    )
+    assert degenerate.port_azimuth_deg is None
+
+
 # --- the corridor case: a ring bigger than the nearest neighbour ---------------
 
 
@@ -357,7 +555,24 @@ def test_corridor_neighbour_inside_the_ring_radius_is_still_the_target() -> None
     assert target.decider == "distance"
     assert target.distance_deg == pytest.approx(16.48, abs=1e-6)
     assert target.cross_track_deg == pytest.approx(0.0, abs=1e-9)
-    assert target.runner_up_id == "MIN_WIDE"
+    # MC35's bearing is 45.41 deg, so the bearing cone drops it from the pool:
+    # a pool of one has no runner-up, and distance decides it outright.
+    assert target.runner_up_id is None
+    assert [c.cp_id for c in target.pool] == ["MIN_ON_AXIS"]
+
+
+def test_corridor_widening_the_cone_admits_the_abeam_neighbour() -> None:
+    """The corridor's abeam minimum is excluded by the CONE, not by the core.
+
+    The companion to the test above: widening the cone by a fraction of a
+    degree brings MC35 back into the pool, which proves the 45.41 deg bearing is
+    what excluded it and that the directional core was never in the way.
+    """
+    wide = _rank_corridor(cone_deg=46.0)
+
+    assert wide.target_id == "MIN_ON_AXIS"
+    assert [c.cp_id for c in wide.pool] == ["MIN_ON_AXIS", "MIN_WIDE"]
+    assert wide.runner_up_id == "MIN_WIDE"
 
 
 def test_corridor_core_exclusion_uses_the_fitted_ellipse_not_the_ring() -> None:
@@ -371,8 +586,15 @@ def test_corridor_core_exclusion_uses_the_fitted_ellipse_not_the_ring() -> None:
     """
     isotropic = _rank_corridor(core_radius_deg=CORRIDOR_MAJOR_DEG)
 
-    assert isotropic.target_id == "MIN_WIDE"
-    assert [c.cp_id for c in isotropic.pool] == ["MIN_WIDE"]
+    # The core swallows MC71 and the cone already refuses MC35, so the branch
+    # designates nothing: the neighbour is reachable ONLY through the ellipse.
+    assert isotropic.target_id is None
+    assert isotropic.status == "no_target"
+    assert isotropic.pool == ()
+    assert (
+        _rank_corridor(core_radius_deg=CORRIDOR_MAJOR_DEG, cone_deg=46.0).target_id
+        == "MIN_WIDE"
+    )
 
 
 # --- polarity -----------------------------------------------------------------
@@ -639,7 +861,26 @@ def test_summary_of_an_empty_table_is_zeros_not_nan() -> None:
     assert stats["n_branches"] == 0
     assert stats["mean_distance_deg"] == 0.0
     assert stats["max_separation_deg"] == 0.0
+    assert stats["max_bearing_deg"] == 0.0
     assert stats["unresolved"] == []
+
+
+def test_summary_reports_the_worst_bearing_the_cone_admitted() -> None:
+    """The bearing maximum is the tightest margin in the table.
+
+    A cone is a gate, so the number that matters is the widest angle it let
+    through: a field whose worst target sits at 44.9 deg of a 45 deg cone is one
+    parameter change away from designating nothing.
+    """
+    stats = summarize_vertex_targets(
+        [
+            _rank([_max("MAX_NEAR", 20.0), _max("MAX_FAR", 60.0)]),
+            _rank([_max("MAX_WIDE", 20.0, 30.0)]),
+        ]
+    )
+
+    assert stats["max_bearing_deg"] == pytest.approx(30.0, abs=1e-6)
+    assert stats["mean_bearing_deg"] == pytest.approx(15.0, abs=1e-6)
 
 
 # --- the export round trip ----------------------------------------------------
@@ -660,6 +901,26 @@ def test_state_dict_round_trips_a_targeted_row() -> None:
     )
     assert [c.cp_id for c in back.pool] == [c.cp_id for c in row.pool]
     assert back.verified == row.verified
+    # The port azimuth is what the loop finder uses for cyclic adjacency, so a
+    # snapshot that loses it silently degrades the rings of a high-order saddle.
+    assert back.port_azimuth_deg == pytest.approx(
+        row.port_azimuth_deg or 0.0, abs=1e-12
+    )
+    assert [c.bearing_deg for c in back.pool] == [c.bearing_deg for c in row.pool]
+
+
+def test_state_dict_of_a_pre_azimuth_snapshot_has_no_port_azimuth() -> None:
+    """A row saved before the field existed rehydrates as None, not 0.0.
+
+    Zero is a real azimuth, so defaulting a missing field to it would make the
+    loop finder believe every branch of a saddle leaves at the same place.
+    """
+    row = _rank([_max("MAX_NEAR", 20.0)])
+    stored = vertex_target_to_state_dict(row)
+    del stored["port_azimuth_deg"]
+    back = vertex_target_from_state_dict(stored)
+
+    assert back.port_azimuth_deg is None
 
 
 def test_state_dict_round_trips_a_no_target_row() -> None:

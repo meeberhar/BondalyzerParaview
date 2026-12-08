@@ -245,6 +245,7 @@ __all__ = [
     "MinConnection",
     "SmoothableConnection",
     "basin_centers_to_targets",
+    "bearing_angle",
     "build_connection_pool",
     "connect_seed_to_maxima",
     "connect_seed_to_minima",
@@ -1037,6 +1038,49 @@ def target_frame_angles(
         float(np.clip(float(np.dot(target_unit, ray.pole_unit)), -1.0, 1.0))
     )
     return along, cross
+
+
+def bearing_angle(
+    target_unit: npt.NDArray[np.float64],
+    ray: ConnectionRay,
+) -> float:
+    """Angle at the RAY ORIGIN between the ray's bearing and a target.
+
+    The angle in the tangent plane at ``ray.origin_unit`` between the ray's
+    initial direction and the great circle that runs from the origin to the
+    target -- the spherical bearing, in radians, in ``[0, pi]``.
+
+    Why this exists next to :func:`target_frame_angles` and not instead of it.
+    ``cross`` is the LATITUDE out of the ray's great circle: how far the target
+    strays from the arc, measured perpendicular to the arc. The bearing is how
+    far the target's DIRECTION strays from the ray's direction, measured at the
+    origin. They agree for a target near the arc and diverge sharply for a
+    target abeam: a candidate 45 deg away on a great circle 90 deg off the ray's
+    plane has latitude 45 deg (it looks like it is ON the arc's edge) and
+    bearing 90 deg (it is dead abeam, in no direction the ray points). A
+    direction gate that reads latitude therefore admits everything within
+    ``cone`` of the arc's plane out to a hemisphere, which is not "in that
+    direction". Use the bearing to gate on aim; use the cross-track to rank on
+    it.
+
+    Args:
+        target_unit: Unit radial vector of the candidate.
+        ray: The ray frame.
+
+    Returns:
+        The bearing angle in radians. Zero when the target is on the ray's
+        bearing; ``pi`` when it is directly behind. Degenerate targets (at the
+        origin, so no direction is defined) return 0.
+    """
+    origin = ray.origin_unit
+    target = np.asarray(target_unit, dtype=np.float64)
+    tangent = target - float(np.dot(target, origin)) * origin
+    norm = float(np.linalg.norm(tangent))
+    if norm <= 1e-12:
+        return 0.0
+    direction = ray.direction_unit
+    cross = float(np.dot(np.cross(direction, tangent / norm), origin))
+    return math.atan2(abs(cross), float(np.dot(direction, tangent / norm)))
 
 
 def directional_support_radius(

@@ -40,6 +40,7 @@ from gba_topology2.src.max_connection import (
     CONE_PITCH,
     CONNECTION_STATUSES,
     DIRECTION_MODES,
+    ConnectionRay,
     ConnectionTarget,
     DirectionMode,
     DiscGeometry,
@@ -47,6 +48,7 @@ from gba_topology2.src.max_connection import (
     MinConnection,
     SmoothableConnection,
     basin_centers_to_targets,
+    bearing_angle,
     build_connection_pool,
     connect_seed_to_maxima,
     connect_seed_to_minima,
@@ -190,6 +192,103 @@ def _pool(
     if extra:
         out.extend(extra)
     return out
+
+
+# --- bearing_angle: the angle in the tangent plane ----------------------------
+
+
+def _chord_ray(az_deg: float) -> ConnectionRay:
+    """The chord ray of an az-`az_deg` branch of a pole saddle."""
+    seed = _seed("SAD_1", [_branch(0, az_deg)])
+    ray = connection_ray(seed, seed.ascent_branches[0], "chord", R)
+    assert ray is not None
+    return ray
+
+
+def test_bearing_of_a_target_on_the_ray_is_zero() -> None:
+    """Dead ahead: the target's great circle IS the ray's."""
+    ray = _chord_ray(0.0)
+    assert math.degrees(bearing_angle(np.array(_pt(30.0, 0.0)), ray)) == pytest.approx(
+        0.0, abs=1e-9
+    )
+
+
+def test_bearing_of_an_abeam_target_is_ninety_degrees() -> None:
+    """The latitude/bearing split, in one number.
+
+    A target 45 deg from the centre on the meridian 90 deg round from the ray
+    has cross-track (latitude out of the ray's great circle) of exactly 45 deg,
+    so a 45 deg latitude gate admits it. Its bearing is 90 deg: the ray points
+    nowhere near it. This is the pair of numbers that collapsed the ascent
+    branches of a k = 4 saddle onto two maxima.
+    """
+    ray = _chord_ray(0.0)
+    abeam = np.array(_pt(45.0, 90.0))
+    along, cross = target_frame_angles(abeam, ray)
+
+    assert math.degrees(abs(cross)) == pytest.approx(45.0, abs=1e-9)
+    assert math.degrees(along) == pytest.approx(0.0, abs=1e-9)
+    assert math.degrees(bearing_angle(abeam, ray)) == pytest.approx(90.0, abs=1e-6)
+
+
+def test_bearing_is_independent_of_the_frame() -> None:
+    """Rotating the whole configuration cannot change an angle in the tangent plane.
+
+    The real datasets are centred and the viewer's pool is world-frame, so a
+    bearing that depended on where the saddle sits relative to +z would be a
+    frame trap. The base configuration is a pole saddle with an az-20 branch and
+    a target at (35, 70); the rotated one is the same triangle turned about two
+    axes, and the bearing must come out identical.
+    """
+    centre = np.array(_pt(0.0, 0.0), dtype=np.float64)
+    port = np.array(_pt(RING_DEG, 20.0), dtype=np.float64)
+    target = np.array(_pt(35.0, 70.0), dtype=np.float64)
+
+    def _rot(axis: np.ndarray, ang: float) -> np.ndarray:
+        c, s_ = math.cos(ang), math.sin(ang)
+        k = axis / np.linalg.norm(axis)
+        km = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+        return np.eye(3) * c + s_ * km + (1.0 - c) * np.outer(k, k)
+
+    q = _rot(np.array([1.0, 0.4, 0.2]), 0.7) @ _rot(np.array([0.2, 1.0, 0.3]), -1.1)
+
+    def _bearing(c: np.ndarray, p: np.ndarray, t: np.ndarray) -> float:
+        tangent = p - float(np.dot(p, c)) * c
+        tangent = tangent / float(np.linalg.norm(tangent))
+        branch = LaunchBranch(
+            kind="ascent",
+            sector_index=0,
+            tangent_direction=(float(tangent[0]), float(tangent[1]), float(tangent[2])),
+            launch_position=(float(p[0]), float(p[1]), float(p[2])),
+            sector_width_rad=math.radians(60.0),
+            sector_centroid_value=1.0,
+        )
+        seed = _seed(
+            "SAD_1", [branch], position=(float(c[0]), float(c[1]), float(c[2]))
+        )
+        ray = connection_ray(seed, branch, "chord", R)
+        assert ray is not None
+        return math.degrees(bearing_angle(t, ray))
+
+    base = _bearing(centre, port, target)
+    rotated = _bearing(q @ centre, q @ port, q @ target)
+
+    assert base == pytest.approx(rotated, abs=1e-9)
+    assert 0.0 < base < 90.0
+
+
+def test_bearing_of_a_target_at_the_origin_is_zero() -> None:
+    """A target AT the ray's origin has no direction, so it has no bearing."""
+    ray = _chord_ray(0.0)
+    assert bearing_angle(np.asarray(ray.origin_unit), ray) == 0.0
+
+
+def test_bearing_of_a_target_behind_the_centre_is_a_straight_angle() -> None:
+    """Behind is 180 deg, not a small angle: the sign of along is a separate gate."""
+    ray = _chord_ray(0.0)
+    assert math.degrees(
+        bearing_angle(np.array(_pt(30.0, 180.0)), ray)
+    ) == pytest.approx(180.0, abs=1e-6)
 
 
 # --- disc_entry_angle: the geometry primitive ---------------------------------

@@ -50,6 +50,40 @@ The rule, in order
    to break a tie on is a target the field did not resolve. The viewer draws
    those dim and the card counts them.
 
+Why the cone is an angle in the tangent plane, not a latitude
+-------------------------------------------------------------
+The gate is :func:`gba_topology2.src.max_connection.bearing_angle`: the angle AT
+THE SADDLE CENTRE between the branch's initial direction and the great circle
+that runs to the candidate. The obvious quantity -- the cross-track, the
+candidate's latitude out of the branch's great circle -- is not that angle, and
+the difference is what broke the index -3 saddle.
+
+A latitude gate is a slab around the branch's great circle, and a slab has no
+opinion about how far along the circle a candidate sits. In the centred frame a
+target at distance ``d`` and bearing ``b`` has ``sin(latitude) = sin(d) sin(b)``,
+so the latitude of a fixed bearing GROWS with distance and saturates at 90 deg.
+At a k = 4 saddle (index -3, a monkey saddle merged with a regular one) the four
+ascent ports are 90 deg apart and the four maxima ahead of them are equidistant
+by symmetry. The maximum straight ahead of port ``i + 1`` is 90 deg of bearing
+from port ``i`` and 45 deg of distance from the centre, so its latitude is
+exactly 45 deg: it walks through a 45 deg latitude gate, ties with that port's
+own maximum on distance (inside the 2 deg tie margin), and the separation
+tie-break is a mirror-symmetric tie that the id order decides. Two branches end
+up naming the same maximum, two name nothing, and the basin ring that needs all
+four separatrices loses them.
+
+Measured on ``Pd_06_10k_-3saddle_params.json``, ``E-SAD_MS25`` ascent branch 1:
+the chosen candidate ``MAX_440`` had cross-track 44.98 deg and a bearing of
+87.89 deg -- dead abeam -- while the correct target ``E-MAX_MC31`` sat at
+cross-track -0.33 deg and bearing 0.45 deg, in the pool and beaten on distance
+by 2.2 deg. The bearing gate refuses the abeam candidate, every branch of every
+cross saddle designates its own extremum, and the descent graph tiles all 12
+maxima with no open walks.
+
+The latitude is still recorded (``cross_track_deg``) and is still the tie-break
+metric, because on a tie the two candidates are at the same distance and there
+latitude and bearing rank them the same way.
+
 Why the cone is measured at the centre, not at the port
 -------------------------------------------------------
 Step 3 must launch from the port: it walks a ray OUTWARD and may not re-enter
@@ -63,7 +97,10 @@ neighbour nearer than that, which is exactly how MC71 (pool id ``MIN_489``,
 16.48 deg away and dead on the arc at -0.68 deg cross-track) lost to MC35
 (58.57 deg away, 37.42 deg off the arc). The two gates are the same great
 circle re-anchored: cross-track is IDENTICAL under both origins, so only the
-forward test changes.
+forward test changes. The bearing is NOT identical under both origins -- it is
+the angle at the origin, and re-anchoring moves the origin -- which is the
+point: the direction the seed specifies is the direction the branch leaves the
+SADDLE, so the angle belongs at the centre.
 
 The core exclusion that ``along > 0`` was also providing is kept, and made
 honest: a candidate is excluded when it lies inside the saddle's excision
@@ -117,6 +154,7 @@ from gba_topology2.src.max_connection import (
     ARC_SAMPLES,
     ConnectionRay,
     ConnectionTarget,
+    bearing_angle,
     connection_ray,
     directional_support_radius,
     target_frame_angles,
@@ -140,6 +178,7 @@ __all__ = [
     "VERTEX_STATUSES",
     "VertexCandidate",
     "VertexTarget",
+    "branch_port_azimuth_deg",
     "designate_basin_vertices",
     "prepare_vertex_pool",
     "rank_branch_targets",
@@ -173,6 +212,10 @@ SEPARATION_EPS_DEG = 0.05
 # resolved. The gate exists to stop a branch claiming the nearest extremum
 # BEHIND it, not to reject wide angles.
 #
+# The half-angle is a BEARING (the angle in the tangent plane at the saddle),
+# not a cross-track latitude. See :func:`_score_candidates` for why the
+# latitude version collapses a k = 4 saddle's basin ring.
+#
 # 45 deg is not a number chosen for comfort. On Pd_06 the MS7 corridor's
 # descent#0 admits MC71 at -0.68 deg cross-track (16.48 deg, the target) and
 # MC35 at +37.42 (58.57 deg, pooled and beaten on distance by 42 deg); the
@@ -180,7 +223,15 @@ SEPARATION_EPS_DEG = 0.05
 # -42.06. Tightening this constant below ~37.5 deg drops MC35 from the pool
 # entirely -- defensible, and it does not change the target -- while widening
 # it past 42 deg starts admitting extrema the branch does not point at.
-# Re-measure both Pd systems before changing it.
+#
+# The bearing version has its own floor, and it is set by the geometry of a
+# high-order saddle rather than by one dataset: a k-fold saddle's ports are
+# 360/k deg apart, so the gate must stay at least 180/k deg wide for the branch
+# at port i to see the extremum straight ahead of port i+1. At k = 4 that floor
+# is 45 deg, at k = 3 it is 60 deg. A cone narrower than the floor is not
+# "stricter", it is blind: the branch keeps only the extrema on its own
+# meridian, and a saddle whose neighbours sit between the ports designates
+# nothing. Re-measure both Pd systems before changing it.
 DIRECTION_CONE_DEG = 45.0
 
 # The four verdicts a branch can receive, in decreasing order of confidence.
@@ -214,6 +265,13 @@ class VertexCandidate:
         along_deg: Arc-length along the great arc from the SADDLE CENTRE to the
             candidate's closest point. Always positive -- a candidate behind
             the centre is rejected.
+        bearing_deg: Angle at the saddle centre between the branch's initial
+            bearing and the great circle to the candidate. This is what the
+            direction gate tests, and it is recorded because it is the evidence
+            behind a candidate being pooled at all: a candidate abeam the
+            saddle has a large bearing and a cross-track that grows with its
+            distance, so the two numbers disagree and only the bearing measures
+            aim.
         value: Representative scalar field value.
         position_unit: Candidate's unit radial in the CENTRED frame. A row
             rehydrated from a saved snapshot carries the zero vector, because
@@ -227,6 +285,7 @@ class VertexCandidate:
     along_deg: float
     value: float
     position_unit: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    bearing_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -247,6 +306,10 @@ class VertexTarget:
         separation_deg: The same angle under the name the basin tables use, so
             a vertex row and a Step 3 connector row read alike.
         cross_track_deg: Target's separation from the launch great arc.
+        bearing_deg: The target's BEARING at the saddle centre -- the angle in
+            the tangent plane, which is what the direction gate tested. Kept
+            beside the cross-track because the two disagree for a candidate that
+            is far and abeam, and the card must show which of them decided.
         target_value: Field value at the target.
         runner_up_id: Nearest pooled candidate that was NOT chosen.
         runner_up_distance_deg: Its distance.
@@ -256,6 +319,14 @@ class VertexTarget:
         pool: The pooled candidates, ordered by (distance, |cross|, id).
         arc_points: Caller-frame polyline saddle-centre to target-centre; empty
             when there is no target.
+        port_azimuth_deg: The branch's launch port bearing at the saddle centre,
+            degrees in ``[0, 360)``, measured in the tangent plane from a fixed
+            reference. A saddle's branches are the separatrices that leave it in
+            cyclic order, and this is the number that records that order: the
+            branch index is an enumeration, not a geometry, and the loop finder
+            needs the geometry to know which branches are ADJACENT. Empty
+            (``None``) for a row rehydrated from a snapshot that predates the
+            field, and for a seed whose port is degenerate.
         verified: True when the source seed's ring converged on the fold order
             the reduction reports.
     """
@@ -270,6 +341,7 @@ class VertexTarget:
     distance_deg: float | None = None
     separation_deg: float | None = None
     cross_track_deg: float | None = None
+    bearing_deg: float | None = None
     target_value: float | None = None
     runner_up_id: str | None = None
     runner_up_distance_deg: float | None = None
@@ -277,6 +349,7 @@ class VertexTarget:
     n_candidates: int = 0
     pool: tuple[VertexCandidate, ...] = ()
     arc_points: tuple[tuple[float, float, float], ...] = ()
+    port_azimuth_deg: float | None = None
     verified: bool = True
 
     @property
@@ -475,6 +548,17 @@ def _score_candidates(
     side-effect of hiding the degenerate core, which is why the forward test
     can afford to be anchored at the centre.
 
+    The cone is the BEARING at the saddle centre, not the cross-track latitude.
+    A latitude gate is a slab around the branch's great circle, and a slab has
+    no opinion about how far along the circle a candidate sits: at a k = 4
+    saddle (index -3) the ascent ports are 90 deg apart, the four maxima ahead
+    of them are equidistant, and each is 45 deg of latitude from the branch on
+    either side of it. Every branch then pools two maxima at the same distance,
+    the tie is broken by id, and the four branches name two maxima between them.
+    The ring around each of those maxima is missing the separatrix the other
+    two branches should have drawn, so the connection loops cannot close. The
+    bearing measures the direction, so a branch keeps what it points at.
+
     Args:
         seed: The source saddle, whose own id is excluded from the candidates.
         ray: The branch's great-circle ray, origin at the saddle centre.
@@ -495,7 +579,19 @@ def _score_candidates(
         if t.polarity != polarity or t.cp_id == seed.saddle_id:
             continue
         along, cross = target_frame_angles(t.position_unit, ray)
-        if along <= 0.0 or abs(cross) > cone_rad:
+        # The gate is the BEARING, not the cross-track. Cross-track is the
+        # latitude out of the branch's great circle, and a target abeam the
+        # saddle has a latitude that grows with its distance: at 45 deg from a
+        # k = 4 saddle (index -3), whose ascent ports are 90 deg apart, the
+        # maximum straight ahead of the NEXT port sits at latitude 45 deg and
+        # sails through a 45 deg latitude gate. It then ties with that port's
+        # own maximum on distance -- the four neighbours of a cross saddle are
+        # equidistant by symmetry -- and the tie is broken by id, so two
+        # branches name the same maximum, two name nothing, and the basin ring
+        # that needs all four loses every separatrix of the -3 saddle. The
+        # bearing is the angle in the tangent plane, so it measures aim.
+        aim = bearing_angle(t.position_unit, ray)
+        if along <= 0.0 or aim > cone_rad:
             continue
         # Inside the saddle's own boundary: the field there is the degenerate
         # core the boundary exists to exclude, not a neighbouring vertex.
@@ -522,6 +618,7 @@ def _score_candidates(
                     float(t.position_unit[1]),
                     float(t.position_unit[2]),
                 ),
+                bearing_deg=math.degrees(aim),
             )
         )
     scored.sort(key=lambda c: (c.distance_deg, abs(c.cross_track_deg), c.cp_id))
@@ -573,6 +670,63 @@ def _vertex_arc(
     )
 
 
+def branch_port_azimuth_deg(
+    seed: SaddleLaunchSeed,
+    branch: LaunchBranch,
+) -> float | None:
+    """The branch's launch-port bearing at the saddle centre, degrees in [0, 360).
+
+    The saddle's branches are the separatrices that leave it, and on the sphere
+    they leave in CYCLIC order: between two adjacent branches lies one sector of
+    the basin, and nothing lies between the first and the last. ``branch_index``
+    enumerates them but carries no geometry, so a consumer that needs adjacency
+    -- the loop finder, which must know which of a saddle's descent branches
+    bound the ring it is walking -- has to recover the order from the port.
+    Measuring the port (not the tangent) keeps the number independent of the
+    branch's kind, so an ascent branch and a descent branch of the same saddle
+    land on one common circle and their azimuths interleave.
+
+    Args:
+        seed: The source saddle, for its centre.
+        branch: The branch whose port is read.
+
+    Returns:
+        The bearing in degrees, or None when the saddle centre is degenerate or
+        the port carries no direction from it (a port at the centre, or at the
+        antipode, has no bearing).
+    """
+    centre = np.asarray(seed.saddle_position, dtype=np.float64)
+    centre_unit = unit(centre)
+    port_unit = unit(np.asarray(branch.launch_position, dtype=np.float64))
+    if centre_unit is None or port_unit is None:
+        return None
+    tangent = port_unit - float(np.dot(port_unit, centre_unit)) * centre_unit
+    norm = float(np.linalg.norm(tangent))
+    if norm <= 1e-12:
+        return None
+    tangent /= norm
+    # The reference meridian: the projection of a fixed axis onto the tangent
+    # plane is "north", and centre x north is "east", so the azimuth is measured
+    # the way a spherical azimuth is -- from the reference axis, increasing
+    # counter-clockwise about the outward normal. The axis is swapped when the
+    # centre lies near it, which would flatten the projection.
+    ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if abs(float(np.dot(ref, centre_unit))) > 0.9:
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    north = ref - float(np.dot(ref, centre_unit)) * centre_unit
+    north_norm = float(np.linalg.norm(north))
+    if north_norm <= 1e-12:  # pragma: no cover - ref is never parallel to centre
+        return None
+    north /= north_norm
+    east = np.cross(centre_unit, north)
+    return (
+        math.degrees(
+            math.atan2(float(np.dot(tangent, east)), float(np.dot(tangent, north)))
+        )
+        % 360.0
+    )
+
+
 def rank_branch_targets(
     seed: SaddleLaunchSeed,
     branch: LaunchBranch,
@@ -615,6 +769,7 @@ def rank_branch_targets(
     centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
     ray = connection_ray(seed, branch, "chord", 1.0)
     verified = bool(seed.index_agrees)
+    port_azimuth = branch_port_azimuth_deg(seed, branch)
 
     def _no_target(pool: tuple[VertexCandidate, ...] = ()) -> VertexTarget:
         return VertexTarget(
@@ -626,6 +781,7 @@ def rank_branch_targets(
             status="no_target",
             n_candidates=len(pool),
             pool=pool,
+            port_azimuth_deg=port_azimuth,
             verified=verified,
         )
 
@@ -665,6 +821,7 @@ def rank_branch_targets(
             distance_deg=chosen.distance_deg,
             separation_deg=chosen.distance_deg,
             cross_track_deg=chosen.cross_track_deg,
+            bearing_deg=chosen.bearing_deg,
             target_value=chosen.value,
             runner_up_id=None if runner_up is None else runner_up.cp_id,
             runner_up_distance_deg=(
@@ -679,6 +836,7 @@ def rank_branch_targets(
                 sphere_radius,
                 center,
             ),
+            port_azimuth_deg=port_azimuth,
             verified=verified,
         )
 
@@ -765,15 +923,16 @@ def summarize_vertex_targets(targets: Sequence[VertexTarget]) -> dict[str, Any]:
         targets: The table from :func:`designate_basin_vertices`.
 
     Returns:
-        Counts by status and polarity, the distance and separation statistics
-        that say how clean the field is, and an entry for every branch the rule
-        could not resolve, so an ambiguous vertex is attributable rather than
-        buried.
+        Counts by status and polarity, the distance, separation and bearing
+        statistics that say how clean the field is, and an entry for every branch
+        the rule could not resolve, so an ambiguous vertex is attributable rather
+        than buried.
     """
     distances = [t.distance_deg for t in targets if t.distance_deg is not None]
     separations = [
         abs(t.cross_track_deg) for t in targets if t.cross_track_deg is not None
     ]
+    bearings = [t.bearing_deg for t in targets if t.bearing_deg is not None]
     margins = [t.tie_margin_deg for t in targets if t.tie_margin_deg is not None]
     unresolved = [
         {
@@ -782,6 +941,7 @@ def summarize_vertex_targets(targets: Sequence[VertexTarget]) -> dict[str, Any]:
             "status": t.status,
             "distance_deg": t.distance_deg,
             "cross_track_deg": t.cross_track_deg,
+            "bearing_deg": t.bearing_deg,
             "runner_up_id": t.runner_up_id,
         }
         for t in targets
@@ -803,6 +963,11 @@ def summarize_vertex_targets(targets: Sequence[VertexTarget]) -> dict[str, Any]:
         "max_distance_deg": float(max(distances)) if distances else 0.0,
         "mean_separation_deg": float(np.mean(separations)) if separations else 0.0,
         "max_separation_deg": float(max(separations)) if separations else 0.0,
+        # The bearing is what the cone gate tested, so its maximum is the
+        # tightest margin in the table: a field whose worst target sits at 44.9
+        # deg is one parameter change away from designating nothing.
+        "mean_bearing_deg": float(np.mean(bearings)) if bearings else 0.0,
+        "max_bearing_deg": float(max(bearings)) if bearings else 0.0,
         "min_tie_margin_deg": float(min(margins)) if margins else 0.0,
         "unresolved": unresolved,
     }
@@ -832,12 +997,14 @@ def vertex_target_to_state_dict(target: VertexTarget) -> dict[str, Any]:
         "distance_deg": target.distance_deg,
         "separation_deg": target.separation_deg,
         "cross_track_deg": target.cross_track_deg,
+        "bearing_deg": target.bearing_deg,
         "target_value": target.target_value,
         "runner_up_id": target.runner_up_id,
         "runner_up_distance_deg": target.runner_up_distance_deg,
         "tie_margin_deg": target.tie_margin_deg,
         "n_candidates": target.n_candidates,
         "verified": target.verified,
+        "port_azimuth_deg": target.port_azimuth_deg,
         "arc_points": [list(p) for p in target.arc_points],
         "pool": [
             {
@@ -846,6 +1013,7 @@ def vertex_target_to_state_dict(target: VertexTarget) -> dict[str, Any]:
                 "distance_deg": c.distance_deg,
                 "cross_track_deg": c.cross_track_deg,
                 "along_deg": c.along_deg,
+                "bearing_deg": c.bearing_deg,
                 "value": c.value,
             }
             for c in target.pool
@@ -879,6 +1047,7 @@ def vertex_target_from_state_dict(row: dict[str, Any]) -> VertexTarget:
             cross_track_deg=float(p["cross_track_deg"]),
             along_deg=float(p.get("along_deg", 0.0)),
             value=float(p.get("value", 0.0)),
+            bearing_deg=float(p.get("bearing_deg", 0.0)),
         )
         for p in (row.get("pool") or [])
     )
@@ -893,6 +1062,7 @@ def vertex_target_from_state_dict(row: dict[str, Any]) -> VertexTarget:
         distance_deg=_opt_float(row.get("distance_deg")),
         separation_deg=_opt_float(row.get("separation_deg")),
         cross_track_deg=_opt_float(row.get("cross_track_deg")),
+        bearing_deg=_opt_float(row.get("bearing_deg")),
         target_value=_opt_float(row.get("target_value")),
         runner_up_id=row.get("runner_up_id"),
         runner_up_distance_deg=_opt_float(row.get("runner_up_distance_deg")),
@@ -903,6 +1073,9 @@ def vertex_target_from_state_dict(row: dict[str, Any]) -> VertexTarget:
             (float(p[0]), float(p[1]), float(p[2]))
             for p in (row.get("arc_points") or [])
         ),
+        # Absent is None, never 0.0: zero is a real azimuth, and defaulting to
+        # it would tell the loop finder every branch leaves at the same place.
+        port_azimuth_deg=_opt_float(row.get("port_azimuth_deg")),
         verified=bool(row.get("verified", True)),
     )
 
