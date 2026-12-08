@@ -4934,8 +4934,15 @@ def run_sphere_viewer(
                 # saddles.
                 if bool(getattr(state, l2_key)):
                     smoothed = _smoothed_connections(kind, refined)
+                    # path_unit is a UNIT radial; a level-1 path is a world point at
+                    # radius R. Scaling by R is what puts the smoothed curve on the
+                    # same shell as the boundary it replaces -- without it the arc
+                    # sits on a radius-1 sphere around the nucleus, i.e. inside the
+                    # molecule, and "turning on level 2 makes the boundary vanish".
                     curves: Sequence[Sequence[Sequence[float]]] = [
-                        to_global_array(s.path_unit, session.center).tolist()
+                        to_global_array(
+                            s.path_unit * session.sphere_radius, session.center
+                        ).tolist()
                         for s in smoothed
                     ]
                 else:

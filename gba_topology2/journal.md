@@ -6508,3 +6508,51 @@ a legacy key the viewer no longer writes.)
 
 **Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success
 (90 files); `uv run pytest -q` **1514 passed, 7 skipped**.
+
+## 2026-12-08 — Level 2 made the boundary VANISH: a unit radial is not a world point
+
+Reported from the screen: with **Refine Maximum/Minimum Boundaries** on, a clean
+boundary appears; turning on the level-2 switch makes it disappear. Not a compute
+failure -- the actor had cells and was visible. The curve was being drawn on the
+wrong SPHERE.
+
+`SmoothedConnection.path_unit` is a **(K, 3) array of UNIT radials** in the CENTRED
+frame: the smoothing is shape, and shape needs no radius. A level-1
+`RefinedConnection.points` entry is a WORLD point at radius R. The emitter fed the
+unit radials straight into `to_global_array(s.path_unit, session.center)`, which only
+ADDS the centre -- so the smoothed boundary landed on a sphere of radius 1.0000 about
+the nucleus while the isosurface, the level-1 boundary, and every arc live at
+R = 1.0385. The curve was there, 3.7% of the radius INSIDE the surface, and the
+surface occludes it. "Turn on level 2, the boundary disappears."
+
+The fix is one multiplication: `s.path_unit * session.sphere_radius` before
+`to_global_array`. Verified on the reported snapshot
+(`Pd_06_10k_rotated_system_atom1_20261208T073055Z_params.json`): the smoothed curve's
+world radius is 1.0385/1.0385 across all its points, matching the level-1 path, and
+its start point coincides with the traced path's to 0.000000 A -- the endpoints are
+pinned, so any gap there would mean the curve had drifted off its own connection.
+Live in the viewer, the magenta boundary now appears when the switch is turned on,
+with the card reporting Nodes 256 / Kinks 0 / Max dev 0.78 deg for the maximum group
+and Nodes 192 / Kinks 0 / Max dev 0.00 deg for the minimum group (every ascent
+connection is a gate-passed great arc, so smoothing it is a no-op by construction).
+
+**The general rule: a `_unit` suffix is a contract.** Every consumer that draws must
+scale by R and add the centre; every consumer that measures angles must NOT. The
+probe overlay already followed the rule (`sample.from_unit` is multiplied by
+`session.sphere_radius` at its draw site) and the new emitter did not, which is why
+the level-1 code looked like evidence that the pattern was unnecessary.
+`TestRefinementLevel2.test_the_smoothed_curve_is_scaled_to_the_sphere_radius` now
+pins the multiplication in the emitter's source, because a radius bug is invisible to
+every geometry test -- the SHAPE is correct at any radius, and the smoothing's own
+tests work in the centred unit frame where R never appears.
+
+**Why no test caught it.** The unit tests assert shape, nodes, and deviation, all
+radius-free; the viewer guards are source-shape assertions; and the headless replay
+never draws. Only a render can see this class of bug, and the snapshot's own
+statistics were identical either way. When a feature is "geometry computed in a
+canonical frame, drawn in a world frame", the frame conversion is the part that needs
+a guard, because it is the part no numerical test can observe.
+
+**Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success
+(90 files); `uv run pytest -q` **1515 passed, 7 skipped**; plus a live check in the
+viewer on the reported snapshot, toggling both level-2 switches.

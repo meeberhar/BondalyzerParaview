@@ -1033,6 +1033,17 @@ class TestRefinementLevel2:
         assert "to_global_array" in body
         assert "curves" in body
 
+    def test_the_smoothed_curve_is_scaled_to_the_sphere_radius(self) -> None:
+        """``path_unit`` is a UNIT radial; a level-1 point is a world point at R.
+
+        Feeding the unit radials straight into ``to_global_array`` draws the
+        smoothed boundary on a radius-1 sphere around the nucleus -- inside the
+        molecule -- so turning on level 2 makes a visible boundary VANISH. The
+        emitter must scale by ``session.sphere_radius`` before going to world.
+        """
+        body = _body_src("_emit_refined_connections")
+        assert "path_unit * session.sphere_radius" in body
+
     def test_level2_consumes_level1s_paths(self) -> None:
         """Level 2 smooths the traced polyline, so it is fed level 1's output."""
         body = _body_src("_smoothed_connections")
