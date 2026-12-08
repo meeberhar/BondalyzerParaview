@@ -202,6 +202,87 @@ Before every commit, the hook suite runs:
 
 ---
 
+## 7. Branch Lifecycle and Merging into `main`
+
+`main` is the trunk and the baseline every new branch starts from. A feature branch
+is a **temporary** line of work with a defined end. Long-lived feature branches that
+spawn further feature branches are a defect, not a workflow: work lands on the tip
+branch and never reaches `main`, so `main` silently rots and the next branch inherits
+an unreviewed stack.
+
+**Never branch from a feature branch.** Branch from `main`. If the new work genuinely
+depends on unmerged work, that is the signal to merge the dependency first.
+
+### The agent must offer to merge back into `main`
+
+Raise the offer — never perform the merge unprompted — at these two moments:
+
+1. **Gear shift.** When the developer proposes a new direction, a new feature, or a
+   "next step", **do not create the new branch yet.** First say what the current
+   branch contains, and offer to consolidate it into `main` and branch fresh from
+   there. This is the failure mode this section exists to prevent.
+2. **Milestone.** After completing an atomic unit whose four completion gates
+   (section 1) all pass, ask whether this is a good point to merge into `main` and
+   open a fresh branch for the next step. Ask at natural seams — a feature that
+   works end to end, a green suite after a hard bug, a journal entry that closes a
+   thread. Do not ask after every single commit; that is noise.
+
+### Conditions on the offer
+
+Only offer a merge when all of these hold:
+
+- The developer is **satisfied with the current development point** — ask explicitly,
+  do not infer it from a passing suite.
+- `uv run pytest` passes, and `ruff check` / `mypy` are clean on the gated trees.
+- The working tree is clean (no uncommitted work to strand).
+- The preflight below has been run and reported.
+
+If any condition fails, **say so and merge nothing.** Finish the failing gate first.
+Never merge, push, or delete a branch without explicit approval for that specific
+action; approval to merge is not approval to delete.
+
+### Branch-hygiene preflight (mandatory before proposing a merge)
+
+Run these and report the results — they distinguish a clean fast-forward from a
+genuine merge, which changes the whole risk profile:
+
+```bash
+git status --porcelain                              # must be empty
+git branch --merged main                            # branches fully absorbed
+git branch --no-merged main                         # branches with unique work
+git merge-base --is-ancestor main HEAD && echo FF   # fast-forward is possible
+git rev-list --count main..HEAD                     # commits to be absorbed
+git rev-list --count --ancestry-path main..HEAD     # equal to above => linear, no side branches
+git cherry -v main HEAD | grep '^-'                 # any output => cherry-picked
+                                                    # commits, double-apply risk
+git log --oneline main..HEAD                        # the actual list, for the human
+```
+
+Interpretation:
+
+| Observation | Meaning | Action |
+|---|---|---|
+| `--is-ancestor` succeeds | `main` has not moved | `git merge --ff-only` — no conflicts possible |
+| `--is-ancestor` fails | `main` advanced | real three-way merge; expect and resolve conflicts |
+| ancestry-path count `<` total | side-branches exist | enumerate them before touching anything |
+| `git cherry` prints `-` lines | commits already in `main` as patches | do **not** re-apply; rebase/rebase-drop first |
+
+### Merging and cleanup
+
+1. Tag the tip first: `git tag consolidation/<name> <branch>` — the rollback point.
+2. Record the branch's lineage in `journal.md` **before** merging: the chain, per-leg
+   commit counts, and what each branch delivered.
+3. `git switch main && git merge --ff-only <branch>` (fall back to `--no-ff` only
+   when `main` has advanced).
+4. Re-run `uv run pytest` on `main` to confirm the trunk is green.
+5. Push `main`.
+6. Only then delete the merged branch, locally (`git branch -d`, never `-D`) and on
+   the remote (`git push origin --delete <branch>`). `-d` is the safety net: git
+   refuses to delete a branch that is not fully merged.
+7. `git switch` to `main` and create the next branch from it.
+
+---
+
 ## Summary Checklist for Every Atomic Task
 - [ ] Task scoped to a minimal logical unit.
 - [ ] Code implemented in appropriate source files (e.g., `gba_topology2/src/`).
@@ -212,3 +293,5 @@ Before every commit, the hook suite runs:
 - [ ] Docstrings and `journal.md` documentation updated.
 - [ ] Pre-commit hook passes cleanly before committing.
 - [ ] Commit changes with a conventional commit message.
+- [ ] On a gear shift or milestone: branch-hygiene preflight run, merge into `main`
+      offered (section 7).
