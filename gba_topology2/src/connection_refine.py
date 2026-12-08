@@ -194,6 +194,19 @@ class RefinedConnection:
     great_circle_deg: float = 0.0
 
     @property
+    def label(self) -> str:
+        """Stable identity, unique within one kind.
+
+        Deliberately the same string :meth:`connection_loops.ConnectionEdge.edge_id`
+        builds, because the Step 3 rings are keyed by it: a viewer that has a
+        ring's ``edge_ids`` can select exactly the refined paths that ring is made
+        of, which is how "show the refined boundary of the CP on screen" finds its
+        connections. A descent connection's TARGET is a minimum, so the connection
+        cannot be found by matching the maximum whose boundary it bounds.
+        """
+        return f"{self.saddle_id}[{self.branch_index}]"
+
+    @property
     def is_traced(self) -> bool:
         """True when the field, not the great circle, drew any part of this path."""
         return self.method in ("traced", "traced_from_target", "met")

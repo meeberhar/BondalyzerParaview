@@ -65,6 +65,20 @@ LOOP_KEYS = frozenset(
         "show_connection_loops_for_selected_minimum",
     }
 )
+# basin Step 4 (REFINEMENT LEVEL 1): the five switches that replace a connection's
+# great arc with the field's own path. The refined paths come from the lazily
+# computed refinement of the vertex table the last rebuild made, so showing them is
+# a view change -- and tracing costs a field sample every mesh pitch, which is
+# precisely why a toggle must not start a pipeline rebuild.
+REFINE_KEYS = frozenset(
+    {
+        "refine_max_boundary",
+        "refine_min_boundary",
+        "show_refined_for_selected_maximum",
+        "show_refined_for_selected_minimum",
+        "show_refined_geodesic_fallbacks",
+    }
+)
 
 
 def _ring(
@@ -502,6 +516,7 @@ class TestToggleRouting:
                 VERTEX_KEY,
             }
             | LOOP_KEYS
+            | REFINE_KEYS
         )
         for key in BASIN_ONLY_TOGGLES:
             assert is_basin_only_change({key}), key
@@ -780,10 +795,11 @@ class TestConnectionLoopWiring:
         order = [
             src.index('html.Span("Basins: Step 2 Launch Seeds")'),
             src.index('html.Span("Basins: Step 3 Vertex Targets")'),
+            src.index('html.Span("Basins: Step 4 Refine Connections")'),
             src.index('html.Span("Basins: Step 4 Additional Tools")'),
         ]
         assert order == sorted(order)
-        # The loop switches live in the Step 3 card, not the Step 4 one.
+        # The loop switches live in the Step 3 card, not a later one.
         step3 = src[order[1] : order[2]]
         for key in LOOP_KEYS:
             assert f'v_model=("{key}",)' in step3, key
@@ -800,6 +816,149 @@ class TestConnectionLoopWiring:
         site = src.index("runtime_vertex_targets = designate_basin_vertices")
         window = src[site : site + 2500]
         assert "runtime_connection_loops.clear()" in window
+
+
+class TestRefinementWiring:
+    """The Step 4 refinement switches must be wired end to end.
+
+    The coarse_ridge_curves lesson for the fifth time: a switch whose schema key,
+    card, and consumer all exist but which is missing from the state subscription
+    is inert. Five switches, two actors and a lazy cache make that easy to repeat,
+    so the whole chain is asserted here.
+    """
+
+    @pytest.mark.parametrize("key", sorted(REFINE_KEYS))
+    def test_each_refine_switch_is_a_control(self, key: str) -> None:
+        from gba_topology2.src.params_schema import (
+            DEFAULT_UI_STATE,
+            PARAM_BOOL_KEYS,
+            PARAM_CONTROL_KEYS,
+        )
+
+        assert key in PARAM_CONTROL_KEYS
+        assert key in PARAM_BOOL_KEYS
+        assert DEFAULT_UI_STATE[key] is False
+
+    def test_every_refine_switch_is_subscribed(self) -> None:
+        """In a ``@state.change`` list, or the handler never sees the toggle."""
+        watched: set[str] = set()
+        for node in ast.walk(ast.parse(SOURCE.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "change"
+                ):
+                    watched |= {
+                        a.value
+                        for a in dec.args
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                    }
+        missing = sorted(REFINE_KEYS - watched)
+        assert not missing, f"not subscribed: {missing}"
+
+    def test_the_funnel_refreshes_the_refined_paths(self) -> None:
+        """Basin-only batches reach the funnel and stop; it must draw the paths."""
+        calls = _calls_in("_refresh_basin_overlays")
+        assert "_emit_refined_connections" in calls, sorted(calls)
+
+    def test_selecting_a_cp_redraws_the_refined_boundary(self) -> None:
+        """The selected-CP switches follow the selection, so it must re-draw."""
+        assert "_emit_refined_connections" in _calls_in("select_basin_center")
+
+    def test_the_refinement_is_not_the_additional_tools(self) -> None:
+        """A NEW tool, not a repurposed one.
+
+        The operator was explicit: the boundary routines in Additional Tools are
+        not reliable and must stay in their own section. Importing the ridge
+        smoother, the coarse-curve builder or the gradient connector machinery
+        under the new switches would put the discredited path back in play.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        body = src[
+            src.index("def _refined_connections") : src.index("def select_basin_center")
+        ]
+        assert "refine_boundary_connections" in body
+        for forbidden in (
+            "refine_ridge_paths",
+            "coarse_ridge_curves",
+            "trace_uphill",
+            "trace_downhill",
+            "gradify_arc",
+        ):
+            assert forbidden not in body, forbidden
+
+    def test_the_refine_connections_import_is_aliased(self) -> None:
+        """``refine_connections`` is taken by max_connection's ridge smoother.
+
+        Two imports of the same name at module level are accepted by ruff and mypy
+        and the later binding silently wins, which would make the new switches run
+        the smoothing pass. The alias is the only thing keeping them apart.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        assert "refine_connections as refine_boundary_connections" in src
+        assert "refine_boundary_connections(" in _body_src("_refined_connections")
+
+    def test_the_refined_paths_are_scoped_by_the_rings_edges(self) -> None:
+        """A descent connection's TARGET is a minimum, not the maximum it bounds.
+
+        So "the refined boundary of the CP on screen" cannot be found by matching
+        target ids; it is the set of connections the Step 3 ring is chained from,
+        which is why the ring's ``edge_ids`` and the refined row's ``label`` are
+        the same string.
+        """
+        body = _body_src("_emit_refined_connections")
+        assert "_boundary_edge_ids" in body
+        assert "conn.label" in body
+        assert "conn.target_id != sel_id" not in body
+
+    def test_the_refined_cache_is_invalidated_with_the_vertex_table(self) -> None:
+        """A traced boundary from the previous parameter set is a lie."""
+        src = SOURCE.read_text(encoding="utf-8")
+        site = src.index("runtime_vertex_targets = designate_basin_vertices")
+        window = src[site : site + 4000]
+        assert "runtime_connection_refined.clear()" in window
+        assert "runtime_refine_inputs = {" in window
+
+    def test_the_refinement_stats_metric_is_exported(self) -> None:
+        from gba_topology2.src.params_schema import PARAM_METRIC_KEYS
+
+        assert "connection_refine_stats" in PARAM_METRIC_KEYS
+
+    @pytest.mark.parametrize(
+        "name,stats_key",
+        [
+            ("_refined_connections", "connection_refine_stats"),
+            ("_connection_loop_report", "connection_loop_stats"),
+        ],
+    )
+    def test_the_stats_are_reassigned_not_mutated(
+        self, name: str, stats_key: str
+    ) -> None:
+        """``state.stats[kind] = ...`` does not reach the browser.
+
+        trame pushes a key when its VALUE is replaced; mutating a dict already in
+        state is invisible until some later top-level assignment flushes it. A
+        refine toggle is a basin-only change -- the handler draws and returns -- so
+        nothing follows it, and the card kept showing "-" beside a boundary that was
+        on screen. The loops had the same latent bug; their panel looked fine only
+        because the test snapshot carried the stats in from a previous session.
+        """
+        assert stats_key in _assigns_in(name)
+        assert f"state.{stats_key}[" not in _body_src(name)
+
+    def test_the_refine_switches_bind_in_the_step4_card(self) -> None:
+        """Every switch has a widget, in the card the operator reads it from."""
+        src = SOURCE.read_text(encoding="utf-8")
+        card = src[
+            src.index('html.Span("Basins: Step 4 Refine Connections")') : src.index(
+                'html.Span("Basins: Step 4 Additional Tools")'
+            )
+        ]
+        for key in REFINE_KEYS:
+            assert f'v_model=("{key}",)' in card, key
 
 
 # ---------------------------------------------------------------------------

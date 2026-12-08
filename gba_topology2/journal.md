@@ -5920,3 +5920,114 @@ fields exist so level 2 can report what it cleaned up. No crossing repair.
 
 **Validation.** `ruff format`/`check` clean; `mypy` Success;
 `uv run pytest -q` **1439 passed, 7 skipped**.
+
+## 2026-12-08 — Refinement level 1 reaches the viewer, and trame taught us that nested state does not propagate
+
+**Objective.** Wire the `connection_refine` module into `sphere_viewer.py` behind
+a new "Basins: Step 4 Refine Connections" card, with the four switches the loops
+already use (refine maximum boundaries / refine minimum boundaries, plus
+show-for-selected for each) and a fifth that reveals the great-circle fallbacks.
+The Additional Tools keep their own section at the bottom of the menu and are
+**not** repurposed — the operator was explicit about this, and a guard test now
+enforces it.
+
+**The card sits between Step 3's vertex targets and Additional Tools**, which is
+the workflow order the operator asked for: designate targets, read the
+connections and loops, refine them, and only then reach for the heavier
+independent tools.
+
+**Colours are the two hues the loops do not use.** `REFINE_MAX_RGB` is magenta
+and `REFINE_MIN_RGB` is green, against the loops' orange/violet. A refined path
+must never be mistaken for the ring it is a better version of, and on this
+dataset both are on screen at once. `pink` and `pink-darken-2` had to be added to
+`VUE3_THEME_CONFIG` — the theme guard test catches an unregistered `color=` in
+the drawer, which is the right kind of test to have.
+
+**"For selected" means the Step 3 ring, not the connection's own endpoint.** A
+descent connection's target is a *minimum*; the maximum whose boundary it bounds
+is not one of its endpoints. Matching on `conn.target_id` therefore draws the
+wrong set. The selection filter is the ring's `edge_ids`, and
+`RefinedConnection.label` is byte-identical to `ConnectionEdge.edge_id`
+(`f"{saddle_id}[{branch_index}]"`) for exactly this reason. Verified live:
+selecting `E-MAX_MC4` narrows 16 connections to the 4 edges of its ring.
+
+**The refinement inputs have to be staged, not looked up.** `session` has no
+`f_vals_np` — the field array is a local of `update_topology`. So the pass that
+builds the vertex table also fills `runtime_refine_inputs` (positions, ports,
+radii, field), and the lazy compute reads that bundle. The cache
+(`runtime_connection_refined`) is cleared wherever the vertex table is rebuilt,
+same as the loops.
+
+**Radii do not come from `connection_pool` in an offline probe.** That pool is
+filled by the `connect` stage, which is *after* `stop_after="launch"`, so a probe
+that stops early sees zero radii and every connection silently degrades to
+`geodesic` — the symptom is a descent pass that burns the whole step budget
+(12.4 s instead of 1.1 s) and reports 16/16 great arcs. `ctx.eff_disc_geometry`
+is the early-available source. The viewer itself is past `connect` and uses
+`build_connection_pool`, which covers all 18 needed ids with no zeros.
+
+**The finding of the session: `state.dict[key] = value` never reaches the
+browser.** trame pushes a state key when its *value is replaced*. Mutating a dict
+that is already in state is invisible, and a basin-only toggle's handler draws and
+returns, so nothing follows to flush it. The card kept showing `-` beside geometry
+that was demonstrably on screen. The fix is to reassign the whole dict:
+
+```python
+state.connection_refine_stats = {**state.connection_refine_stats, kind: summary}
+```
+
+which is the file's own convention elsewhere (`state.basin_group_stats`).
+
+**The Step 3 loop stats panel had the identical latent bug.** It looked healthy
+because the test snapshot has the loop toggles ON and *carries*
+`connection_loop_stats` from the session that saved it — so a freshly launched
+viewer shows populated loop stats with no live compute at all. That is also why
+this was expensive to find: a snapshot-provided metric is not evidence that a
+code path ran. The loops are fixed the same way, and
+`test_the_stats_are_reassigned_not_mutated` guards both functions by asserting
+the key is assigned in the body and that `state.<key>[` never appears in it.
+
+**A warm cache must restate the summary.** The rebuild clears the stats, and the
+cache outlives that clear, so the cache-hit path writes the summary too —
+otherwise a topology rebuild leaves the card showing `-` next to a boundary that
+is still drawn. `_enclosed_cp_ids` and `_branch_count` exist so that path can
+restate `n_cps` / `n_branches` without recomputing.
+
+**Verified live**, headless viewer against the real 347 MB `.plt` (VTK renders
+server-side), driving the actual UI switches:
+
+| group | traced | great arc | max gap | max ratio |
+|---|---|---|---|---|
+| maximum boundaries (descent) | 16 | 0 | 3.4 deg | 1.12 |
+| minimum boundaries (green) | 0 | 16 | 0.0 deg | 1.00 |
+
+That is the operator's ground truth reproduced in the panel: every descending
+path traced, every ascending connection left a great circle. The green minimum
+boundaries only appear when "Show Great-Circle Fallbacks" is on, because on this
+dataset they *are* all fallbacks — the switch is not a debug aid there, it is the
+only way to see them.
+
+**Two pre-existing gaps surfaced and were left alone.** `reset_camera` and
+`select_cp_from_list` are wired to the UI but not implemented on the server, so
+both buttons raise `FunctionNotImplementedError`. Both are unimplemented in HEAD
+and unrelated to this change; the basin-centre table
+(`select_basin_center_from_list`) is the working way to select a CP.
+
+**Also learned the hard way:** `st.update()` from `page.evaluate` does *not* fire
+`@state.change` — only a real click does. And `print` from a server that is not
+attached to a TTY is block-buffered, so diagnostics appear to be missing when
+they are merely unflushed; launch with `PYTHONUNBUFFERED=1`.
+
+**Files.** `gba_topology2/src/sphere_viewer.py` (colours, actors, state, cache,
+input staging, funnel, card, theme, loop-stats fix),
+`gba_topology2/src/params_schema.py` (5 bools, schema v16, `connection_refine_stats`
+metric), `gba_topology2/src/connection_refine.py` (`label` property),
+`tests/test_sphere_viewer_basin_groups.py` (`TestRefinementWiring`, 12 tests),
+`tests/test_sphere_viewer_params_export.py` (v15 to v16 migration).
+
+**Deliberately not done.** No smoothing (level 2), no crossing repair (warn
+only), endpoints never move, and a connection is never lost to refinement — the
+field refuses it, it stays a great circle, and `status` says why.
+
+**Validation.** `ruff format`/`check` clean; `mypy` Success;
+`uv run pytest -q` **1456 passed, 7 skipped**.

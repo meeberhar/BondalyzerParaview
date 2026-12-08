@@ -218,6 +218,32 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     "show_all_min_connection_loops": False,
     "show_connection_loops_for_selected_maximum": False,
     "show_connection_loops_for_selected_minimum": False,
+    # Basin Locator Step 4 (REFINEMENT LEVEL 1): replace a connection's great arc
+    # with the field's own path. The gate is the Step 2 launch seed's AIM -- the
+    # cross-track angle the vertex table already records -- because a seed that
+    # points at its target needs no field at all, and a seed that points 22 degrees
+    # away is a straight line through a field that has no such ridge. Above the
+    # gate the connection stays a great circle; below it the path is traced from
+    # BOTH ends and any gap between the legs is closed with a great circle. The
+    # result is a better approximation to the real gradient path and is explicitly
+    # NOT smooth -- smoothing is refinement level 2's job.
+    #
+    # Two groups, because a maximum's boundary is made of DESCENT connections and a
+    # minimum's of ASCENT ones, and on a real dataset they behave completely
+    # differently: on the Pd test snapshot every ascent connection is straight (its
+    # seed aims at its minimum to within 0.02 degrees) while every descent
+    # connection is curved and must be traced. Defaults are False -- tracing costs
+    # a field sample every mesh pitch, and a boundary is drawn only when asked.
+    # "Selected" narrows the drawing to the ring around the CP on screen; the
+    # refinement itself always covers the whole group.
+    "refine_max_boundary": False,
+    "refine_min_boundary": False,
+    "show_refined_for_selected_maximum": False,
+    "show_refined_for_selected_minimum": False,
+    # Show the connections the gate kept as great circles. Off by default, so what
+    # is on screen under a refine switch is what the FIELD produced -- and turning
+    # it on is how the operator sees which connections the field refused to trace.
+    "show_refined_geodesic_fallbacks": False,
 }
 
 # Schema version of the JSON file written by the "Save Parameters" button.
@@ -345,14 +371,25 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # recorded. The loop metrics (derived_metrics.connection_loop_stats) are absent
 # from those files because the decomposition was never run, which diagnose_params
 # reports as "no comparable metric", not as a zero.
-PARAMS_SCHEMA_VERSION = 15
+# Version 16 adds the REFINEMENT LEVEL 1 switches: the two group switches that
+# replace a connection's great arc with the field's own path, the two
+# selected-CP switches that narrow the drawing to the ring around the CP on
+# screen, and the switch that reveals the great-circle fallbacks. It exports what
+# the pass concluded (derived_metrics.connection_refine_stats): the per-method
+# counts, the worst closing leg, the curvature ratio, and the warnings. The
+# refinement is not recoverable from any other section -- it is a property of the
+# field along each connection, measured by tracing -- so a file that predates it
+# has no way to state it. v15 is admitted as legacy: the five switches did not
+# exist, so they fill to False, and a v15 file replays exactly the arcs it
+# recorded.
+PARAMS_SCHEMA_VERSION = 16
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.
@@ -462,6 +499,14 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # warning chip is not a record of it. None for a kind means the loops were
     # never asked for, which is not the same as "asked and found none".
     "connection_loop_stats",
+    # basin Step 4: the REFINEMENT LEVEL 1 verdict, per kind. Which connections the
+    # gate left as great circles, which the field traced, the longest closing leg
+    # between the two legs, and how much longer the traced path is than the
+    # straight arc. The traced polylines themselves are not saved -- they are a
+    # function of the field, the ports and the gate, all of which are recorded --
+    # but the verdict is the finding, and "the descent boundary is 12% longer than
+    # the straight arcs" is not recoverable from anything else in the file.
+    "connection_refine_stats",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so

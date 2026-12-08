@@ -151,6 +151,10 @@ def _make_state(**overrides: Any) -> _FakeState:
     # "never asked for" must survive the round trip, and it is not "asked, found
     # none", which is a dict with n_loops == 0.
     values["connection_loop_stats"] = {"descent": None, "ascent": None}
+    # basin Step 4: the refinement level 1 verdicts, per kind. A kind is None
+    # until a refine toggle has asked for it, so tracing never ran -- which is not
+    # the same as "traced, and every connection stayed a great circle".
+    values["connection_refine_stats"] = {"descent": None, "ascent": None}
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None
@@ -330,6 +334,42 @@ def test_a_version_14_snapshot_loads_the_connection_loops_as_off() -> None:
         assert params[key] is False, key
     # The vertex table the loops read is a v14 metric and survives untouched.
     assert "basin_vertex_list" in payload["derived_metrics"]
+
+
+def test_a_version_15_snapshot_loads_the_refinement_as_off() -> None:
+    """The connection-loop snapshots on disk are version 15.
+
+    v16 adds the five REFINEMENT LEVEL 1 switches. A v15 file has no such key, and
+    the switches did not exist, so nothing was traced -- filling them from the
+    default (off) is the faithful reading, exactly as the v14 -> v15 step did for
+    the loop switches. Rejecting the file would make the operator's settled
+    connection record, including the loop verdicts, unreadable.
+    """
+    payload = _export()
+    payload["schema_version"] = 15
+    for key in (
+        "refine_max_boundary",
+        "refine_min_boundary",
+        "show_refined_for_selected_maximum",
+        "show_refined_for_selected_minimum",
+        "show_refined_geodesic_fallbacks",
+    ):
+        del payload["params"]["bools"][key]
+    # v15 has no refinement metric either, and a metric the file never had stays
+    # absent -- diagnose_params reports it as "no comparable metric", not a zero.
+    payload["derived_metrics"].pop("connection_refine_stats", None)
+
+    params = load_params_from_dict(payload)
+    for key in (
+        "refine_max_boundary",
+        "refine_min_boundary",
+        "show_refined_for_selected_maximum",
+        "show_refined_for_selected_minimum",
+        "show_refined_geodesic_fallbacks",
+    ):
+        assert params[key] is False, key
+    # The loop stats the refinement builds on are a v15 metric and survive untouched.
+    assert "connection_loop_stats" in payload["derived_metrics"]
 
 
 def test_legacy_version_loads_with_defaults_for_new_controls() -> None:

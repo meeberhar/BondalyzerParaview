@@ -119,6 +119,22 @@ from gba_topology2.src.connection_loops import (
 from gba_topology2.src.connection_loops import (
     summarize_connections as summarize_connection_loops_report,
 )
+
+# Both names are aliased. `refine_connections` collides with max_connection's
+# RIDGE SMOOTHING post-pass (imported below, driven by the Additional Tools'
+# refine_ridge_paths switch), and `summarize_refined` is generic enough to collide
+# with anything. The shadowing is silent -- ruff and mypy both accept it and the
+# later binding wins -- which is the trap already recorded for
+# summarize_connections above.
+from gba_topology2.src.connection_refine import (
+    RefinedConnection,
+)
+from gba_topology2.src.connection_refine import (
+    refine_connections as refine_boundary_connections,
+)
+from gba_topology2.src.connection_refine import (
+    summarize_refined as summarize_boundary_refinement,
+)
 from gba_topology2.src.excision_boundary import (
     KNearestFinder,
     profile_boundary_loop,
@@ -301,6 +317,12 @@ VUE3_THEME_CONFIG: dict[str, Any] = {
                     # hue pushed to an olive dark enough to read on white, since the
                     # stock Material lime (#cddc39) is 1.5:1 on a white card.
                     "lime": "#4C5A00",
+                    # Basin Step 4 REFINEMENT LEVEL 1's accent. The refined paths in
+                    # the 3D scene are a bright magenta (REFINE_MAX_RGB); the UI
+                    # accent is the same hue at Material pink 900, dark enough to
+                    # read on white, kept distinct from ``purple`` (the loops' and
+                    # catastrophe inspector's accent).
+                    "pink": "#880E4F",
                     # trame's layout footer hardcodes ``text-grey-lighten-1`` on
                     # its "Powered by trame" links. The static Material value
                     # (#bdbdbd) is legible on the dark footer it was written for
@@ -321,6 +343,7 @@ VUE3_THEME_CONFIG: dict[str, Any] = {
                     "cyan-darken-2": "#006069",
                     "purple-darken-2": "#7B1FA2",
                     "lime-darken-2": "#3A4600",
+                    "pink-darken-2": "#6A0D40",
                     "grey-darken-1": "#4A4A4A",
                 },
                 "variables": {
@@ -458,6 +481,16 @@ BASIN_ONLY_TOGGLES: frozenset[str] = frozenset(
         "show_all_min_connection_loops",
         "show_connection_loops_for_selected_maximum",
         "show_connection_loops_for_selected_minimum",
+        # basin Step 4: refinement level 1. Same argument as the loops -- the
+        # refined paths come from the lazily computed, cached refinement of the
+        # table the last rebuild made, so showing them is a view change. The
+        # first toggle on a fresh table pays for the tracing, which is why the
+        # cache lives on the runtime and not on the actor.
+        "refine_max_boundary",
+        "refine_min_boundary",
+        "show_refined_for_selected_maximum",
+        "show_refined_for_selected_minimum",
+        "show_refined_geodesic_fallbacks",
     }
 )
 
@@ -1940,6 +1973,15 @@ LOOP_MAX_RGB = (1.00, 0.80, 0.10)
 LOOP_MIN_RGB = (0.10, 0.80, 0.95)
 LOOP_OPACITY = 0.95
 
+# Basin Step 4 REFINEMENT LEVEL 1: the connection after the field has been asked
+# what its path is. Two actors, one per boundary group -- a MAXIMUM's boundary is
+# made of descent connections and a MINIMUM's of ascent ones. The hues are the two
+# the loops do not use, so a refined path is never mistaken for the ring it belongs
+# to: magenta against the loops' gold, green against their cyan.
+REFINE_MAX_RGB = (1.00, 0.30, 0.65)
+REFINE_MIN_RGB = (0.35, 0.90, 0.35)
+REFINE_OPACITY = 0.95
+
 # The ridge probe's two glyph sets. Knots are BLACK: they mark a position on the
 # traced path (a sharp continuous bend), and black is the one hue that reads as
 # "a mark on the geometry" against the cyan path, the gold arcs and the sphere.
@@ -2546,6 +2588,19 @@ def run_sphere_viewer(
         renderer, LOOP_MIN_RGB, opacity=LOOP_OPACITY
     )
 
+    # 10d. REFINED CONNECTIONS (Basin Locator Step 4, refinement level 1)
+    # The same connections the Step 3 rings are made of, redrawn after the field
+    # has been asked where its path goes: a great arc where the launch seed
+    # already aims at its target, a traced path where it does not. Two actors, one
+    # per boundary group, filled by _emit_refined_connections. Overlay-only -- the
+    # table is computed in the rebuild and cached, so drawing it must not rebuild.
+    refine_max_poly, refine_max_actor = _make_seed_actor(
+        renderer, REFINE_MAX_RGB, opacity=REFINE_OPACITY
+    )
+    refine_min_poly, refine_min_actor = _make_seed_actor(
+        renderer, REFINE_MIN_RGB, opacity=REFINE_OPACITY
+    )
+
     # The ridge probe overlay: black circles at the sharp continuous bends of a
     # traced connector, white circles at the ridge the field puts beside it. Filled
     # by _emit_max_arcs, so it is scoped to the SELECTION like the arcs and costs
@@ -2729,6 +2784,22 @@ def run_sphere_viewer(
     # means "never computed"; a dict with crossings means the matrix is not planar
     # and no ring was searched for.
     state.connection_loop_stats = {"descent": None, "ascent": None}
+    # Basin Locator Step 4, REFINEMENT LEVEL 1: replace a connection's great arc
+    # with the field's own path. Two groups, because the operator refines a
+    # maximum's boundary and a minimum's boundary separately -- they are the
+    # descent and the ascent tables, and on a real dataset one is often entirely
+    # straight while the other is entirely curved. "Selected" narrows the DRAWING
+    # to the boundary of the CP on screen; the refinement itself always covers the
+    # whole group, so the switch is a view, not a computation.
+    state.refine_max_boundary = False
+    state.refine_min_boundary = False
+    state.show_refined_for_selected_maximum = False
+    state.show_refined_for_selected_minimum = False
+    state.show_refined_geodesic_fallbacks = False
+    # The refinement's verdict, JSON-safe, per group. None means "never computed";
+    # a dict is the counts, the worst gap and the curvature ratio, plus the
+    # warnings the card shows.
+    state.connection_refine_stats = {"descent": None, "ascent": None}
     state.selected_minimum_id = None
     # The selected maximum, named so the selection-driven basin toggles can find
     # the basin of the CP on screen. The center itself is state.selected_basin_center.
@@ -2789,6 +2860,20 @@ def run_sphere_viewer(
     # vertex table changes, which `runtime_vertex_targets` being rebuilt is the
     # signal of, and the cache is cleared at that site.
     runtime_connection_loops: dict[str, ConnectionReport] = {}
+    # The Step 4 refinement, computed LAZILY and cached per kind. Tracing is the
+    # expensive step (a gradient sample every pitch, on both legs), and a refined
+    # boundary is an overlay the operator asks for, so the cost is paid the first
+    # time a refine toggle is on and reused until the vertex table changes -- the
+    # same lazy pattern as the loops, and cleared at the same site.
+    runtime_connection_refined: dict[str, list[RefinedConnection]] = {}
+    # What the refinement needs that the loops do not: the CP positions, the Step 2
+    # launch ports, and the excision radii. They are locals of the topology pass,
+    # so the lazy compute cannot close over them; the rebuild writes the bundle
+    # beside the vertex table it belongs to, and the cache is cleared with it.
+    # ``radii`` is keyed by CP id and holds the ANGULAR radius in radians, which is
+    # what the arrival test needs -- the excision boundary is the region the
+    # reduction declared to be that CP, and a leg is connected when it enters it.
+    runtime_refine_inputs: dict[str, Any] = {}
 
     # Re-entrancy latch for bulk state writes (see reset_defaults). Trame fires a
     # @state.change callback per changed key, so a 19-key batched reset would
@@ -2803,6 +2888,7 @@ def run_sphere_viewer(
         nonlocal runtime_traced_connections
         nonlocal runtime_seed_ids
         nonlocal runtime_vertex_targets
+        nonlocal runtime_refine_inputs
         cur_field = _state_str(state.selected_field, "selected_field")
         pd = session.sphere_poly.GetPointData()
         # The field name comes from state and is typed Any|None; an unset selection
@@ -3671,6 +3757,41 @@ def run_sphere_viewer(
         # asked to show them must not pay for the crossing check.
         runtime_connection_loops.clear()
         state.connection_loop_stats = {"descent": None, "ascent": None}
+        # Step 4 REFINEMENT LEVEL 1: the inputs the lazy refinement needs. It
+        # traces on the field, so unlike the loops it cannot work from the vertex
+        # table alone -- it needs where every CP is, where each branch's launch
+        # PORT is, and how big each CP's excision disc is.
+        #
+        # The ports are the saddle-side legs' start points and they are not a
+        # detail: inside a CP's excision boundary the field is the degenerate core
+        # the reduction exists to remove, and a leg started at a saddle centre has
+        # no gradient to follow (measured on Pd_06_10k: the field at a saddle
+        # centre and one mesh pitch away agree to 1e-18).
+        #
+        # Saddle centres come from the seeds, in the CENTRED frame, and are mapped
+        # out here so the bundle is one frame. The basin centres are already world.
+        # The radii come from the SAME pool Step 3 used, so the arrival disc is the
+        # boundary the operator sees and the two steps cannot disagree about it.
+        runtime_refine_inputs = {
+            "f_vals": f_vals_np,
+            "positions": {
+                **{bc.center_id: tuple(bc.position) for bc in basin_centers},
+                **{
+                    s.saddle_id: tuple(to_global(s.saddle_position, session.center))
+                    for s in [*seeds, *unverified_seeds]
+                },
+            },
+            "ports": {
+                (s.saddle_id, b.kind, b.sector_index): tuple(
+                    to_global(b.launch_position, session.center)
+                )
+                for s in [*seeds, *unverified_seeds]
+                for b in s.all_branches
+            },
+            "radii": {t.cp_id: float(t.angular_radius_rad) for t in connection_pool},
+        }
+        runtime_connection_refined.clear()
+        state.connection_refine_stats = {"descent": None, "ascent": None}
         # Step 3, arc GRADIFICATION: the ray's answer about an endpoint, drawn as a
         # great circle, is not a gradient path -- a true one crosses the contours
         # perpendicular to them. This bends each straight connector onto the crest
@@ -4450,6 +4571,28 @@ def run_sphere_viewer(
         # state.basin_vertex_list for the card's counts and the export.
         state.basin_vertex_arcs_list = rows
 
+    def _enclosed_cp_ids(kind: str) -> list[str]:
+        """The ids of the extrema one kind of ring encloses.
+
+        A DESCENT ring encloses a MAXIMUM and an ASCENT ring a MINIMUM -- the
+        branches that make a ring are the ones that FEED the enclosed CP, so the
+        polarity is always the opposite of the branch's own direction.
+
+        Args:
+            kind: ``"descent"`` or ``"ascent"``.
+
+        Returns:
+            Sorted CP ids from the visible basin-centre table.
+        """
+        enclosed = "maximum" if kind == "descent" else "minimum"
+        return sorted(
+            {
+                str(c["id"])
+                for c in state.basin_centers_list
+                if c.get("polarity") == enclosed
+            }
+        )
+
     def _connection_loop_report(kind: str) -> ConnectionReport | None:
         """The loop findings for one kind, computed on demand and cached.
 
@@ -4469,20 +4612,28 @@ def run_sphere_viewer(
             return None
         cached = runtime_connection_loops.get(kind)
         if cached is not None:
-            return cached
-        enclosed = "maximum" if kind == "descent" else "minimum"
-        cp_ids = sorted(
-            {
-                str(c["id"])
-                for c in state.basin_centers_list
-                if c.get("polarity") == enclosed
+            # Same reason as the refinement: the stats describe the rings being
+            # drawn, so a warm cache must be able to re-state them.
+            state.connection_loop_stats = {
+                **state.connection_loop_stats,
+                kind: summarize_connection_loops_report(
+                    cached, n_cps=len(_enclosed_cp_ids(kind))
+                ),
             }
-        )
+            return cached
+        cp_ids = _enclosed_cp_ids(kind)
         report = check_connections(runtime_vertex_targets, kind, cp_ids=cp_ids)
         runtime_connection_loops[kind] = report
-        state.connection_loop_stats[kind] = summarize_connection_loops_report(
-            report, n_cps=len(cp_ids)
-        )
+        # The WHOLE dict is reassigned, not one key of it mutated. trame pushes a
+        # key when its value is replaced; a nested mutation of a dict already in
+        # state reaches the browser only by luck -- when some later top-level
+        # assignment flushes the state, which is what hid this during a rebuild.
+        # A ring toggle is a basin-only change, so nothing follows it, and the card
+        # would keep showing "-" next to rings that are on screen.
+        state.connection_loop_stats = {
+            **state.connection_loop_stats,
+            kind: summarize_connection_loops_report(report, n_cps=len(cp_ids)),
+        }
         return report
 
     def _emit_connection_loops() -> None:
@@ -4530,6 +4681,154 @@ def run_sphere_viewer(
                         if not show_all and loop.enclosed_id != sel_id:
                             continue
                         _append_lifted_arc(pts, cells, loop.points, session.center)
+            actor.SetVisibility(cells.GetNumberOfCells() > 0)
+            if cells.GetNumberOfCells() > 0:
+                poly.SetPoints(pts)
+                poly.SetLines(cells)
+                poly.Modified()
+
+    def _branch_count(kind: str) -> int:
+        """How many branches of one kind the current vertex table carries."""
+        return sum(
+            1 for v in runtime_vertex_targets if str(getattr(v, "kind", "")) == kind
+        )
+
+    def _refined_connections(kind: str) -> list[RefinedConnection]:
+        """The Step 4 refinement of one boundary group, computed on demand.
+
+        Tracing is the expensive step in the whole drawer: a field sample every
+        mesh pitch, on both legs, of every branch. So it is lazy and cached like
+        the loops -- paid the first time a refine toggle is on, reused until the
+        vertex table is rebuilt, which is where the cache is cleared.
+
+        Args:
+            kind: ``"descent"`` (a maximum's boundary) or ``"ascent"`` (a
+                minimum's).
+
+        Returns:
+            The refined connections, empty when there is no vertex table or the
+            refinement inputs were never staged.
+        """
+        if not runtime_vertex_targets:
+            return []
+        inputs = runtime_refine_inputs
+        f_vals = inputs.get("f_vals")
+        if f_vals is None:
+            return []
+        cached = runtime_connection_refined.get(kind)
+        if cached is not None:
+            # The summary is written on a cache HIT too. It describes the paths
+            # being drawn, so a warm cache must never leave the card showing "-"
+            # next to a boundary that is on screen -- and the rebuild clears the
+            # stats, which is exactly the state a warm cache outlives.
+            state.connection_refine_stats = {
+                **state.connection_refine_stats,
+                kind: summarize_boundary_refinement(
+                    cached, n_branches=_branch_count(kind)
+                ),
+            }
+            return cached
+        branches = [
+            v for v in runtime_vertex_targets if str(getattr(v, "kind", "")) == kind
+        ]
+        refined = refine_boundary_connections(
+            branches,
+            positions_by_id=inputs.get("positions", {}),
+            mesh_pts=session.pts_np,
+            f_vals=f_vals,
+            sphere_radius=session.sphere_radius,
+            delta_theta_mesh_rad=session.delta_theta_rad,
+            center=session.center,
+            find_k_nearest=session.locator,
+            ports=inputs.get("ports"),
+            radii_by_id=inputs.get("radii"),
+            kinds=(kind,),
+        )
+        runtime_connection_refined[kind] = refined
+        # Reassigned, not mutated -- see _connection_loop_report.
+        state.connection_refine_stats = {
+            **state.connection_refine_stats,
+            kind: summarize_boundary_refinement(refined, n_branches=len(branches)),
+        }
+        return refined
+
+    def _boundary_edge_ids(kind: str, enclosed_id: Any) -> set[str]:
+        """The connections that make up the ring around one CP.
+
+        Args:
+            kind: ``"descent"`` (rings maxima) or ``"ascent"`` (rings minima).
+            enclosed_id: The CP on screen, whose ring is wanted.
+
+        Returns:
+            The edge labels of that CP's ring(s), empty when nothing is selected,
+            no ring is chained, or the CP is not on the tiling.
+        """
+        if enclosed_id is None:
+            return set()
+        report = _connection_loop_report(kind)
+        if report is None or report.loops is None:
+            return set()
+        return {
+            eid
+            for loop in report.loops.loops
+            if loop.enclosed_id == enclosed_id
+            for eid in loop.edge_ids
+        }
+
+    def _emit_refined_connections() -> None:
+        """Draw the Step 4 refined connections of one boundary group.
+
+        Four switches, two actors, the same shape as the loops. A maximum's
+        boundary is made of DESCENT connections and a minimum's of ASCENT ones,
+        and the groups are refined separately because on a real dataset they
+        behave completely differently -- on the Pd test snapshot every ascent
+        connection is a straight great arc (its launch seed aims at its minimum to
+        within 0.02 degrees, so the gate leaves it alone) while every descent
+        connection is curved and has to be traced.
+
+        "Selected" narrows the DRAWING to the boundary of the CP on screen, which
+        is the Step 3 RING around it -- the refined paths are the same connections
+        the ring is chained from, so the ring's edge list is what "its boundary"
+        means. The refinement itself always covers the whole group: the gate and
+        the trace depend only on a branch and its field, so refining a subset would
+        give the same paths and a table that does not describe what is on screen.
+
+        A refined path is drawn in the hue of the CP it bounds -- magenta for a
+        maximum, green for a minimum -- and the great-circle fallbacks can be
+        switched off, which is how the operator sees exactly which connections the
+        field refused to trace.
+        """
+        for kind, poly, actor, all_key, sel_key, sel_id in (
+            (
+                "descent",
+                refine_max_poly,
+                refine_max_actor,
+                "refine_max_boundary",
+                "show_refined_for_selected_maximum",
+                state.selected_maximum_id,
+            ),
+            (
+                "ascent",
+                refine_min_poly,
+                refine_min_actor,
+                "refine_min_boundary",
+                "show_refined_for_selected_minimum",
+                state.selected_minimum_id,
+            ),
+        ):
+            pts, cells = vtkPoints(), vtkCellArray()
+            show_all = bool(getattr(state, all_key))
+            show_sel = bool(getattr(state, sel_key))
+            if show_all or show_sel:
+                wanted = None if show_all else _boundary_edge_ids(kind, sel_id)
+                for conn in _refined_connections(kind):
+                    if wanted is not None and conn.label not in wanted:
+                        continue
+                    if conn.method == "geodesic" and not bool(
+                        state.show_refined_geodesic_fallbacks
+                    ):
+                        continue
+                    _append_lifted_arc(pts, cells, conn.points, session.center)
             actor.SetVisibility(cells.GetNumberOfCells() > 0)
             if cells.GetNumberOfCells() > 0:
                 poly.SetPoints(pts)
@@ -4592,6 +4891,9 @@ def run_sphere_viewer(
         # basin Step 3: the selected-CP ring switches follow the selection, so a
         # new CP must re-draw the rings even when the "all" switches are off.
         _emit_connection_loops()
+        # basin Step 4: same for the refined boundary of the CP on screen, whose
+        # connections ARE the ring's edges.
+        _emit_refined_connections()
         render_window.Render()
         request_view_update()
 
@@ -4770,6 +5072,9 @@ def run_sphere_viewer(
         # they read the vertex table plus the SELECTION (the selected-CP switches),
         # so neither compute function above can refresh them.
         _emit_connection_loops()
+        # basin Step 4: the refined connections are the fifth basin overlay, with
+        # the same dependency on the vertex table and the selection.
+        _emit_refined_connections()
 
     @state.change(
         "selected_field",
@@ -4828,6 +5133,12 @@ def run_sphere_viewer(
         "show_all_min_connection_loops",
         "show_connection_loops_for_selected_maximum",
         "show_connection_loops_for_selected_minimum",
+        # basin Step 4: the five refinement switches, watched for the same reason.
+        "refine_max_boundary",
+        "refine_min_boundary",
+        "show_refined_for_selected_maximum",
+        "show_refined_for_selected_minimum",
+        "show_refined_geodesic_fallbacks",
     )
     def on_param_change(**kwargs: Any) -> None:
         if suppress_param_change:
@@ -7204,6 +7515,158 @@ def run_sphere_viewer(
                                 html.Div(
                                     "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Gap = how far the runner-up was. Pool size, tie margin and cone are fixed constants, not controls."
                                 )
+
+                # Basin Locator Step 4: Refine Connections Card
+                # The connections Step 3 verified, redrawn as the FIELD draws them.
+                # The gate is the launch seed's aim -- the cross-track angle the
+                # vertex table already records -- because a seed that points at its
+                # target needs no field at all, and a seed that points 22 degrees
+                # away is a straight line through a field with no such ridge. Above
+                # the gate the connection stays a great circle; below it the path is
+                # traced from BOTH ends and any gap is closed with a great circle.
+                # The output is explicitly NOT smooth: smoothing is level 2.
+                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            with html.Div(classes="d-flex align-center"):
+                                v3.VIcon(
+                                    "mdi-spline-squiggle",
+                                    classes="mr-2",
+                                    color="pink",
+                                )
+                                html.Span("Basins: Step 4 Refine Connections")
+                            v3.VChip(
+                                "{{ (connection_refine_stats.descent?.n_traced ?? 0) + (connection_refine_stats.ascent?.n_traced ?? 0) + (connection_refine_stats.descent?.n_met ?? 0) + (connection_refine_stats.ascent?.n_met ?? 0) }} traced",
+                                size="x-small",
+                                color="pink-darken-2",
+                            )
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        with html.Div(
+                            classes="text-caption text-medium-emphasis mb-1 font-italic",
+                        ):
+                            html.Div(
+                                "Refinement level 1: keep the great arc when the Step 2 launch seed already aims at its target, follow the field when it does not. A connection is never lost -- a path the field refuses to trace stays a great circle and is counted as a fallback. The result is a better approximation to the real gradient path and is deliberately NOT smooth."
+                            )
+                        v3.VSwitch(
+                            label="Refine Maximum Boundaries (Magenta)",
+                            v_model=("refine_max_boundary",),
+                            density="compact",
+                            color="pink",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Refine Minimum Boundaries (Green)",
+                            v_model=("refine_min_boundary",),
+                            density="compact",
+                            color="green",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Show Refined for Selected Maximum",
+                            v_model=("show_refined_for_selected_maximum",),
+                            density="compact",
+                            color="pink",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Show Refined for Selected Minimum",
+                            v_model=("show_refined_for_selected_minimum",),
+                            density="compact",
+                            color="green",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
+                            label="Show Great-Circle Fallbacks",
+                            v_model=("show_refined_geodesic_fallbacks",),
+                            density="compact",
+                            color="grey",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+
+                        # The refinement's verdict, per group. The counts say how
+                        # much of the boundary the field actually drew; the closing
+                        # leg says how far apart the two legs were left; the ratio
+                        # says how badly the straight arc misrepresented the path.
+                        with html.Div(
+                            v_if="refine_max_boundary"
+                            " || refine_min_boundary"
+                            " || show_refined_for_selected_maximum"
+                            " || show_refined_for_selected_minimum",
+                            classes="mt-1",
+                        ):
+                            for _kind, _color, _name in (
+                                ("descent", "pink", "Maximum boundaries"),
+                                ("ascent", "green", "Minimum boundaries"),
+                            ):
+                                with html.Div(classes="mt-1 pa-2 rounded surface"):
+                                    html.Div(
+                                        _name,
+                                        classes=f"text-caption font-weight-bold text-{_color}",
+                                    )
+                                    with v3.VRow(
+                                        dense=True, classes="text-caption text-center"
+                                    ):
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Traced",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_refine_stats['{_kind}']?.n_traced ?? '-' }}}}",
+                                                classes=f"text-subtitle-2 font-weight-bold text-{_color}",
+                                            )
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Great arc",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_refine_stats['{_kind}']?.n_geodesic ?? '-' }}}}",
+                                                classes="text-subtitle-2 font-weight-bold",
+                                            )
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Max gap",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_refine_stats['{_kind}'] ? connection_refine_stats['{_kind}'].max_gap_deg.toFixed(1) + '°' : '-' }}}}",
+                                                classes="text-subtitle-2 font-weight-bold",
+                                            )
+                                        with v3.VCol(cols=3):
+                                            html.Div(
+                                                "Max ratio",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                f"{{{{ connection_refine_stats['{_kind}'] ? connection_refine_stats['{_kind}'].max_curvature_ratio.toFixed(2) : '-' }}}}",
+                                                classes="text-subtitle-2 font-weight-bold",
+                                            )
+                                    # Every warning this group raised: the
+                                    # connections that fell back to a great circle
+                                    # and the ones that met short of a target, each
+                                    # NAMED, so the operator can go look at it.
+                                    with html.Div(
+                                        v_for=f"(w, i) in (connection_refine_stats['{_kind}']?.warnings ?? [])",
+                                        classes="text-warning text-caption font-mono",
+                                    ):
+                                        html.Span("{{ w }}")
+
+                        with html.Div(
+                            classes="text-caption text-medium-emphasis mt-1 font-italic",
+                        ):
+                            html.Div(
+                                "A leg starts on the CP's excision boundary, never at its centre: inside that boundary the field is the degenerate core the reduction exists to remove, and a leg started there has no gradient to follow. A leg succeeds by ARRIVING inside the target's excision boundary, not by aiming at it -- on the Pd test dataset the aim test fires 36° short of the minimum. Max gap is the closing great circle; max ratio is the traced length over the straight arc, so 1.00 means the straight connector was right."
+                            )
 
                 # Basin Locator Step 4: Boundary Refinement (Additional Tools) Card
                 with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
