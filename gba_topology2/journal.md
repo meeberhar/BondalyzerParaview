@@ -6657,3 +6657,189 @@ feature branch; offer to merge back on a gear shift (before creating the new bra
 and at milestones; run the branch-hygiene preflight above and report it before
 proposing any merge; tag, journal, merge, test, push, and only then delete -- with
 `-d`, never `-D`, because git's own refusal is the last safety net.
+
+## 2026-12-08 — The index -3 saddle's connections were missing because the cone measured a latitude, not an aim
+
+Two snapshots of the same Pd_06_10k rotated system, saved minutes apart:
+
+| | `Pd_06_10k_rotated_dissociated_params.json` | `Pd_06_10k_-3saddle_params.json` |
+|---|---|---|
+| the region | `E-SAD_MC39` (monkey, index -2) + `E-SAD_MC40` (saddle) | merged into `E-SAD_MS25..MS28`, fold order 4, index -3 |
+| `launch_stats.max_fold_order` | 3 | 4 |
+| `reduction_stats.n_clusters_bridged` | 0 | 8 |
+| descent loops / maxima | 15 / 12 | 18 / 12 |
+| descent open walks | 8 | 12 |
+| odd nodes (descent) | 40 | 32 |
+
+The operator's report: the merged index -3 saddle has four maxima and four minima
+attached, and "when we show all connections all the connections from this index -3
+saddle are missing". The loops do not close, so the basin rings have holes exactly
+where the -3 saddle sits.
+
+### Step 2 and Step 3 were innocent
+
+Replayed headless (`diagnose_params.py`, 146/147 metrics reproduced):
+
+* **Step 2 launch seeds.** All four `E-SAD_MS*` saddles have fold order 4,
+  `index_agrees=True`, four ascent ports at azimuths 359.8 / 90.0 / 180.2 / 270.0
+  and four descent ports at 61.9 / 118.1 / 244.2 / 295.8, all on the same ring
+  radius. The cyclic structure is there.
+* **Step 3 connectors.** All eight branches of all four MS saddles are
+  `status=connected, verified=True`, 25 arc points, pointing at four distinct
+  maxima and four distinct minima.
+
+So the connections exist. They vanish in **Step 4**, the vertex-target table --
+which is the ONLY input the loop finder reads.
+
+### The defect: cross-track is a latitude, and a latitude is not an aim
+
+`basin_vertex._score_candidates()` gated candidates on `abs(cross_track) > cone`.
+`target_frame_angles()` returns `cross = asin(target . pole)`, the candidate's
+LATITUDE out of the branch's great circle. In the centred frame, for a target at
+distance `d` and bearing `b`,
+
+```
+sin(latitude) = sin(d) * sin(b)
+```
+
+so the latitude of a fixed bearing GROWS with distance and saturates at 90 deg. A
+latitude gate is a slab around the great circle, and a slab has no opinion about
+how far ALONG the circle a candidate sits.
+
+At a k = 4 saddle the four ascent ports are 90 deg apart and the four maxima ahead
+of them are equidistant by symmetry. The maximum straight ahead of port `i + 1` is
+90 deg of BEARING from port `i` at 45 deg of DISTANCE, so its latitude is exactly
+45 deg -- it walks through the 45 deg latitude gate. It ties with that port's own
+maximum on distance (inside `TIE_MARGIN_DEG = 2.0`), the separation tie-break is a
+mirror-symmetric tie, and the id order decides. Measured on `E-SAD_MS25` ascent
+branch 1:
+
+| candidate | distance | cross-track | **bearing** | verdict |
+|---|---|---|---|---|
+| `MAX_440` | 45.02 | 44.98 | **87.89** | chosen -- dead abeam |
+| `E-MAX_MC31` | 47.22 | -0.33 | **0.45** | in the pool, beaten by 2.2 deg |
+
+Two branches name the same maximum, two name nothing, and the ring that needs all
+four separatrices loses them.
+
+### The fix, part 1: gate on the bearing
+
+`max_connection.bearing_angle()` computes the angle at the ray's origin in the
+tangent plane:
+
+```
+tangent = target - (target . origin) origin      (normalised)
+cross   = (direction x tangent) . origin
+bearing = atan2(|cross|, direction . tangent)
+```
+
+`_score_candidates()` now tests `bearing <= cone`. On the -3saddle snapshot the
+vertex table went from `unique 110 / tie_broken 16 / ambiguous 2` to
+**`unique 128`, zero tie-broken, zero ambiguous**, and `max_separation_deg` from
+44.98 deg to 2.26 deg. Every MS saddle designates four distinct maxima and four
+distinct minima.
+
+The cone's half-angle is now bounded from BELOW by the geometry, not by taste: a
+k-fold saddle's ports are `360/k` deg apart, so the gate must be at least
+`180/k` deg wide for branch `i` to see the extremum ahead of branch `i + 1`. At
+k = 4 that floor is 45 deg -- the constant we already use. A narrower cone is not
+stricter, it is blind. Recorded on `DIRECTION_CONE_DEG`.
+
+`cross_track_deg` stays as the tie-break metric (on a distance tie the two
+candidates are equidistant, where latitude and bearing rank identically) and the
+bearing is recorded alongside it on `VertexCandidate`, on `VertexTarget`, in the
+summary (`max_bearing_deg` -- the tightest margin in the table) and in the card's
+new Bearing column, because the two numbers disagree for a far abeam candidate
+and the operator has to be able to see which one decided.
+
+### The fix, part 2: the loop grouping was a k = 2 rule
+
+`connection_loops` grouped every branch of a saddle under EVERY CP the saddle
+feeds. Its own docstring said why: "a saddle lies between TWO extrema of the
+enclosing polarity". True for k = 2, over-broad for k = 4 -- all four descent
+separatrices land in all four maxima's groups, so each maximum gets the same
+eight-edge graph, which peels into 2-edge lens loops and open walks. Patching the
+six mismatched ascent targets by hand and re-running the OLD grouping gave 24
+loops for 12 maxima with 23 two-edge lenses: the targeting fix alone is not
+enough.
+
+The cyclic order is the geometry. A saddle's separatrices leave it in a circle,
+and the branch at port `i` bounds exactly the sectors between ports `i - 1` and
+`i + 1`. So a branch's owners are the targets of its two ADJACENT branches of the
+opposite kind, read round the circle (`_saddle_circles`, `_adjacent_owners`). For
+k = 2 the two neighbours ARE the two opposite branches, so k = 2 is reproduced
+exactly; a row with no port azimuth falls back to the old rule.
+
+The azimuth needed a place to live: `VertexTarget.port_azimuth_deg`, the launch
+port's bearing at the saddle centre, measured in a frame built from the centre's
+own normal so ascent and descent azimuths interleave on one common circle.
+`branch_index` is an enumeration, not a geometry.
+
+### Result
+
+| | before | after |
+|---|---|---|
+| -3saddle descent | 18 loops / 12 maxima, 12 open walks, 32 odd | **12 loops / 12 maxima, 0 walks, 0 odd** |
+| -3saddle ascent | 37 loops / 26 minima, 14 walks, 23 lens loops | **26 loops / 26 minima, 0 walks, 0 lens** |
+| dissociated descent | 15 loops / 12 maxima, 8 walks, 40 odd | 16 loops / 12 maxima, 7 walks, **16 odd** |
+| dissociated ascent | 24 loops / 26 minima, 16 walks, 40 odd | 18 loops / 26 minima, 8 walks, **16 odd** |
+
+The -3saddle snapshot now tiles the sphere: one ring per maximum, one per minimum,
+nothing open. Each of the four cross saddles appears in exactly the four maximum
+rings it feeds, e.g. `E-SAD_MS25` in `E-MAX_MC31`, `E-MAX_MC33`, `MAX_440` and
+`MAX_446`, contributing the two descent separatrices that bound each.
+
+The dissociated snapshot is NOT clean, and it was not clean before: its odd nodes
+are `MIN_1360..MIN_1371` at degree 1 and a set of degree-5 minima and maxima, and
+its Step 3 table carries 30 `occluded` ascent branches. Occluded branches produce
+no vertex, so the graph is genuinely not a tiling there -- a separate finding,
+improved by this change (odd nodes 40 -> 16) and not caused by it.
+
+### Known asymmetry, deliberately left alone
+
+Step 3's `_walk_branch()` uses the same latitude test with `CONE_PITCH = 6.0`
+(pitch-relative, ~14 deg on the Pd mesh pitch of 2.329 deg). It is not broken
+here: it ranks by `along` (first hit wins) and only captures the arrival polarity,
+and a 14 deg cone makes the latitude approximation harmless. Switching it to the
+bearing is a real change to Step 3's contract with no observed failure behind it,
+so it stays as recorded debt.
+
+### A latent bug the fix exposed: a virtual bridge has no edge index
+
+With the cyclic grouping in place, the dissociated snapshot reported a `MAX_440`
+"loop" of ONE edge whose node list was a single saddle: `('E-SAD_MC39',)`. A ring
+of one saddle and no minimum is not a ring.
+
+`_Graph.build()` pairs the odd nodes with virtual edges numbered `-1, -2, ...` so
+one Hierholzer pass yields both circuits and open trails. `_Graph.nodes_of()`
+walked that circuit with `self.edges[eid]` -- and a negative index into a Python
+list is the wrap-around, not an error. It read the LAST real edge of the group and
+reported a step that never happened.
+
+The shape that triggers it is small and completely ordinary: one saddle whose two
+descent branches land on two minima that are each otherwise alone in the group.
+The bridge joins those two minima; the wrap invents a step from the saddle back to
+itself; `_peel_cycles` sees a repeated node and peels a one-edge closed circuit.
+The report then shows a ring that names a maximum and contains no minimum, plus a
+truncated one-edge walk.
+
+```
+group = {S1 -> MIN_1, S1 -> MIN_2}          # MIN_1, MIN_2 are the odd nodes
+virtual = [(MIN_1, MIN_2)]
+circuit from S1 = [1, 0]                     # real edges only
+nodes_of([1, 0], "S1")  before: S1 -> edges[-1] -> S1 -> MIN_2   # fabricated
+nodes_of([1, 0], "S1")  after:  MIN_1 -> S1 -> MIN_2             # one open walk
+```
+
+`nodes_of` now reads a bridge's endpoints from `self.virtual[-1 - eid]`. The
+bridge is a CUT, never a ring, so no legitimate ring is lost: on the dissociated
+snapshot the descent loops went 16 -> 9 and every one of the 7 that disappeared
+was a fabricated self-loop (four 1-edge "rings" of `E-SAD_MC39..MC42` and three
+truncated walks). The 44 walk edges plus the 24 loop edges account for all 68
+connections, and the loops that remain are the 9 real basin rings.
+
+The dissociated snapshot is still not a tiling -- 16 odd nodes, 7 open walks --
+and that is a genuine finding, not a defect of this module: its Step 3 table
+carries 30 `occluded` ascent branches, an occluded branch designates no vertex, and
+a graph with holes in it has open walks. Before this change the same holes were
+being reported as extra rings.
