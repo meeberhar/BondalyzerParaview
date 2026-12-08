@@ -78,6 +78,7 @@ __all__ = [
     "MIDLINE_PITCH",
     "MIN_INTERVAL_SEGMENTS",
     "NODE_PITCH",
+    "STRAIGHT_TURN_DEG",
     "SmoothedConnection",
     "find_kinks",
     "smooth_connection",
@@ -172,6 +173,17 @@ MIDLINE_PITCH = 2.0
 #: found lies on both arcs.
 MIN_INTERVAL_SEGMENTS = 3
 
+#: Total turning, in degrees, below which a path is treated as STRAIGHT.
+#:
+#: The floor the reduction ratios are measured against. A gate-passed great circle
+#: (every ascent connection on the Pd snapshot) carries 6e-6 deg of total turning --
+#: float noise in ``arccos``, not curvature -- and a ratio whose denominator is that
+#: small amplifies the noise into a number: the ascent group reported a median turn
+#: REDUCTION of -29% while its smoothed curve sat 1e-6 deg from the input, i.e. while
+#: the smoothing changed nothing at all. Any path with less than a hundredth of a
+#: degree of turning has nothing to smooth, so its reduction is reported as 0.0.
+STRAIGHT_TURN_DEG = 0.01
+
 #: Rise above the local baseline, in degrees, that makes a vertex a kink.
 #:
 #: 35 deg is the value :mod:`ridge_refiner` measures for corner detection: the
@@ -244,7 +256,7 @@ class SmoothedConnection:
         corner conserves the sum by construction, so this reads near zero (or
         negative, from the bow) on a path whose only feature is a bend.
         """
-        if self.total_turn_before_deg <= 1e-9:
+        if self.total_turn_before_deg <= STRAIGHT_TURN_DEG:
             return 0.0
         return 1.0 - self.total_turn_after_deg / self.total_turn_before_deg
 
@@ -256,7 +268,7 @@ class SmoothedConnection:
         that angle over the arc between the brackets, so the peak falls and the sum
         does not.
         """
-        if self.max_turn_before_deg <= 1e-9:
+        if self.max_turn_before_deg <= STRAIGHT_TURN_DEG:
             return 0.0
         return 1.0 - self.max_turn_after_deg / self.max_turn_before_deg
 

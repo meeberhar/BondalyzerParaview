@@ -27,6 +27,7 @@ from gba_topology2.src.connection_smooth import (
     BRACKET_PITCH,
     MIN_INTERVAL_SEGMENTS,
     NODE_PITCH,
+    STRAIGHT_TURN_DEG,
     find_kinks,
     smooth_connection,
     smooth_connections,
@@ -213,6 +214,20 @@ class TestCurve:
         res = smooth_connection(path, PITCH)
         assert res.max_deviation_deg < 0.05
         assert res.total_turn_after_deg < 1.0
+
+    def test_a_straight_path_reports_no_smoothing(self) -> None:
+        """A path with no turning has nothing to smooth: the reduction is 0.0.
+
+        The ratio's denominator is float noise on a gate-passed great circle (the
+        whole ascent boundary on the Pd snapshot carries 6e-6 deg of turning), and
+        dividing by it reported a median turn REDUCTION of -29% for a curve that sat
+        1e-6 deg from its input.
+        """
+        a, b = _latlon(0.0, 0.0), _latlon(0.0, 40.0)
+        res = smooth_connection(_great_circle(a, b, 60), PITCH)
+        assert res.total_turn_before_deg < STRAIGHT_TURN_DEG
+        assert res.turn_reduction == 0.0
+        assert res.peak_turn_reduction == 0.0
 
     def test_chatter_is_removed(self) -> None:
         a, b = _latlon(0.0, 0.0), _latlon(0.0, 60.0)

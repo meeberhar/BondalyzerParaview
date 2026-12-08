@@ -23,6 +23,17 @@ Stages (viewer order, --only stops after the named one, inclusive):
                   gradify_connections runs for gradify_arcs (bending the straight
                   arcs onto the crest) on BOTH polarities, before the smoother, as
                   the viewer does
+    vertices      designate_basin_vertices (Basin Locator Step 4)
+    refine        the Step 4 boundary refinement, BOTH levels and BOTH groups:
+                  connection_refine.refine_connections follows the field (level 1)
+                  and connection_smooth.smooth_connections replaces each traced
+                  polyline with a smooth curve through its nodes (level 2). The
+                  viewer computes these lazily inside a closure the replay cannot
+                  reach, so the verdicts (``connection_refine_stats`` /
+                  ``connection_smooth_stats``) had no headless analogue. The stage
+                  runs both levels unconditionally -- the switches say what was ON
+                  SCREEN, not what was TRUE -- and level 1 always runs first,
+                  because level 2 consumes its polylines.
     probe         probe_gradient_ridge (Step 3 CP probing) on every traced ascent
 
 The connect stage's summary carries the card's per-connector ridge output as well as
@@ -86,6 +97,24 @@ from gba_topology2.src.basin_vertex import (
 from gba_topology2.src.catastrophe_classifier import (
     EffectiveCatastrophe,
     classify_catastrophes,
+)
+from gba_topology2.src.connection_refine import (
+    RefinedConnection,
+)
+from gba_topology2.src.connection_refine import (
+    refine_connections as refine_boundary_connections,
+)
+from gba_topology2.src.connection_refine import (
+    summarize_refined as summarize_boundary_refinement,
+)
+from gba_topology2.src.connection_smooth import (
+    SmoothedConnection,
+)
+from gba_topology2.src.connection_smooth import (
+    smooth_connections as smooth_boundary_connections,
+)
+from gba_topology2.src.connection_smooth import (
+    summarize_smoothed as summarize_boundary_smoothing,
 )
 from gba_topology2.src.excision_boundary import (
     KNearestFinder,
@@ -296,6 +325,22 @@ class RunContext:
     #: and adds nothing to the pipeline.
     vertex_targets: list[VertexTarget] = field(default_factory=list)
     vertex_stats: dict[str, Any] = field(default_factory=dict)
+    #: Refinement LEVEL 1: the traced boundary paths, per kind ("descent" = a
+    #: maximum's boundary, "ascent" = a minimum's), and the verdict under the
+    #: viewer's ``connection_refine_stats`` name. The viewer computes them lazily
+    #: when a refine toggle is on; the replay computes them on demand so a saved
+    #: verdict is reproducible headless.
+    refined_connections: dict[str, list[RefinedConnection]] = field(
+        default_factory=dict
+    )
+    refine_stats: dict[str, Any] = field(default_factory=dict)
+    #: Refinement LEVEL 2: the smoothed curves, per kind, and the verdict under the
+    #: viewer's ``connection_smooth_stats`` name. Level 2 consumes level 1, so the
+    #: stage fills ``refined_connections`` first even when only level 2 is asked for.
+    smoothed_connections: dict[str, list[SmoothedConnection]] = field(
+        default_factory=dict
+    )
+    smooth_stats: dict[str, Any] = field(default_factory=dict)
     #: Minimum basin boundaries computed from connections.
     minimum_basins: dict[str, Any] = field(default_factory=dict)
     #: basin v11: the dual, bounded by the DESCENT arcs at the saddles whose
@@ -1153,6 +1198,97 @@ def stage_vertices(ctx: RunContext) -> dict[str, Any]:
     return dict(ctx.vertex_stats)
 
 
+def _refine_inputs(ctx: RunContext) -> dict[str, Any]:
+    """The bundle the refinement needs, in the frame the refinement expects.
+
+    Mirrors the viewer's ``runtime_refine_inputs`` exactly: CP positions in the
+    WORLD frame (basin centres already are, saddle centres are mapped out of the
+    centred frame), the Step 2 launch ports in the world frame, and the ANGULAR
+    excision radii off the same ``connection_pool`` Step 3 filled. One builder so
+    the replay and the screen cannot disagree about where a CP is.
+    """
+    return {
+        "positions": {
+            **{bc.center_id: tuple(bc.position) for bc in ctx.basin_centers},
+            **{
+                s.saddle_id: tuple(to_global(s.saddle_position, ctx.center))
+                for s in [*ctx.seeds, *ctx.unverified_seeds]
+            },
+        },
+        "ports": {
+            (s.saddle_id, b.kind, b.sector_index): tuple(
+                to_global(b.launch_position, ctx.center)
+            )
+            for s in [*ctx.seeds, *ctx.unverified_seeds]
+            for b in s.all_branches
+        },
+        "radii": {t.cp_id: float(t.angular_radius_rad) for t in ctx.connection_pool},
+    }
+
+
+def stage_refine(ctx: RunContext) -> dict[str, Any]:
+    """Refine the basin boundaries: level 1 follows the field, level 2 smooths it.
+
+    Headless replay of the viewer's Step 4 refinement, which the viewer itself
+    computes lazily inside a closure pytest cannot reach. Both levels run for both
+    groups, unconditionally: the switches say what was ON SCREEN, not what was
+    TRUE, and the whole point of the replay is to report the verdict for a boundary
+    the operator did not think to ask about. A snapshot predating either control
+    replays identically, because the geometry does not depend on the switches.
+
+    Level 2 consumes level 1's polylines, so level 1 always runs first -- the same
+    dependency the viewer enforces by gating the level-2 switch on its level-1 one.
+
+    Args:
+        ctx: Run context with the ``vertices`` stage already run.
+
+    Returns:
+        The two verdicts, keyed ``"level1"`` and ``"level2"``, each a dict per kind.
+
+    Raises:
+        RuntimeError: If the ``vertices`` stage has not run.
+    """
+    if not ctx.vertex_targets:
+        raise RuntimeError("the 'vertices' stage must run before 'refine'")
+    inputs = _refine_inputs(ctx)
+    for kind in ("descent", "ascent"):
+        branches = [
+            v for v in ctx.vertex_targets if str(getattr(v, "kind", "")) == kind
+        ]
+        refined = refine_boundary_connections(
+            branches,
+            positions_by_id=inputs["positions"],
+            mesh_pts=ctx.pts,
+            f_vals=ctx.f_vals,
+            sphere_radius=ctx.sphere_radius,
+            delta_theta_mesh_rad=ctx.delta_theta_rad,
+            center=ctx.center,
+            find_k_nearest=ctx.locator,
+            ports=inputs["ports"],
+            radii_by_id=inputs["radii"],
+            kinds=(kind,),
+        )
+        ctx.refined_connections[kind] = refined
+        ctx.refine_stats[kind] = summarize_boundary_refinement(
+            refined, n_branches=len(branches)
+        )
+        ctx.smoothed_connections[kind] = smooth_boundary_connections(
+            [list(c.points) for c in refined],
+            inputs["positions"],
+            inputs["radii"],
+            ctx.delta_theta_rad,
+            endpoint_ids=[(c.saddle_id, c.target_id) for c in refined],
+            center=ctx.center,
+        )
+        ctx.smooth_stats[kind] = summarize_boundary_smoothing(
+            ctx.smoothed_connections[kind]
+        )
+    return {
+        "level1": dict(ctx.refine_stats),
+        "level2": dict(ctx.smooth_stats),
+    }
+
+
 def stage_minimum_basins(ctx: RunContext) -> dict[str, Any]:
     """Compute minimum basin boundaries from the connection topology.
 
@@ -1428,6 +1564,7 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("launch", stage_launch),
     ("connect", stage_connect),
     ("vertices", stage_vertices),
+    ("refine", stage_refine),
     ("minimum_basins", stage_minimum_basins),
     ("probe", stage_probe),
 ]
@@ -1720,6 +1857,15 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
     # reports "no comparable metric" instead of a false drift.
     if ctx.vertex_stats:
         metrics["basin_vertex_stats"] = ctx.vertex_stats
+    # basin Step 4: the two refinement verdicts, under the viewer's state-key names
+    # so a saved snapshot diffs field-for-field. Gated on non-empty for the same
+    # reason as the vertex stats: a snapshot predating the refinement has no such
+    # key, and diff_metrics walks the SAVED side, so the run reports "no comparable
+    # metric" instead of a false drift.
+    if ctx.refine_stats:
+        metrics["connection_refine_stats"] = ctx.refine_stats
+    if ctx.smooth_stats:
+        metrics["connection_smooth_stats"] = ctx.smooth_stats
     return metrics
 
 
@@ -1821,6 +1967,43 @@ def dump_results(ctx: RunContext, path: str) -> None:
         # state key names, so a saved vertex table is replayable and diffable.
         # The POOL travels with each row -- it is the evidence for the verdict.
         "basin_vertex_stats": ctx.vertex_stats,
+        # Basin Step 4, the refinement: both levels' verdicts under the viewer's
+        # state-key names, so a saved snapshot diffs field-for-field, plus the
+        # per-connection evidence the verdicts are aggregates of. The traced and
+        # smoothed POLYLINES are not dumped -- they are a deterministic function of
+        # the field, the ports, the gate and the node constants, and the numbers
+        # below are the finding.
+        "connection_refine_stats": ctx.refine_stats,
+        "connection_smooth_stats": ctx.smooth_stats,
+        "refine_details": [
+            {
+                "label": c.label,
+                "kind": c.kind,
+                "method": c.method,
+                "status": c.status,
+                "gap_deg": float(c.gap_deg),
+                "arc_length_deg": float(c.arc_length_deg),
+                "great_circle_deg": float(c.great_circle_deg),
+            }
+            for kind in ("descent", "ascent")
+            for c in ctx.refined_connections.get(kind, ())
+        ],
+        "smooth_details": [
+            {
+                "kind": kind,
+                "n_nodes": s.n_nodes,
+                "n_kinks": len(s.kink_indices),
+                "n_centre_nodes": len(s.centre_indices),
+                "n_bracket_nodes": len(s.bracket_indices),
+                "total_turn_before_deg": float(s.total_turn_before_deg),
+                "total_turn_after_deg": float(s.total_turn_after_deg),
+                "max_turn_before_deg": float(s.max_turn_before_deg),
+                "max_turn_after_deg": float(s.max_turn_after_deg),
+                "max_deviation_deg": float(s.max_deviation_deg),
+            }
+            for kind in ("descent", "ascent")
+            for s in ctx.smoothed_connections.get(kind, ())
+        ],
         "basin_vertices": [vertex_target_to_state_dict(v) for v in ctx.vertex_targets],
         "connection_pool": [
             {

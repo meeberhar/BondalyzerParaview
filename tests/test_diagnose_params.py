@@ -41,6 +41,7 @@ from gba_topology2.diagnose_params import (
     stage_connect,
     stage_minimum_basins,
     stage_probe,
+    stage_refine,
     stage_vertices,
     summarize_ridge_postpass,
 )
@@ -52,6 +53,7 @@ from gba_topology2.src.basin_boundary import (
     serialize_maximum_basins,
 )
 from gba_topology2.src.point_locator import make_kdtree_nearest_finder
+from gba_topology2.src.sphere_frame import angular_distance, unit
 
 
 def _poly_from_points(pts: np.ndarray) -> vtkPolyData:
@@ -286,6 +288,9 @@ class TestRunStages:
             # nothing else; it sits before the basin stages because it consumes
             # no basin output.
             "vertices",
+            # Basin Step 4's refinement consumes the vertex table, so it follows it
+            # directly -- the same order the viewer's card puts them in.
+            "refine",
             # Minimum basins are computed from the connections topology.
             "minimum_basins",
             # The probe runs last: it measures the traced ascent, which only exists
@@ -1016,3 +1021,95 @@ class TestVerticesStage:
                 assert math.dist(p, (0.0, 0.0, 0.0)) == pytest.approx(
                     ctx.sphere_radius, rel=1e-9
                 )
+
+
+def _unit(point: Any) -> np.ndarray:
+    """Unit radial of a world point (the fixture's centre is the origin)."""
+    v = unit(np.asarray(point, dtype=np.float64))
+    assert v is not None
+    return v
+
+
+class TestRefineStage:
+    """Basin Step 4: the headless replay of the boundary refinement, both levels."""
+
+    def _run(self, **overrides: Any) -> RunContext:
+        ctx = _make_ctx(**overrides)
+        run_stages(ctx, stop_after="refine")
+        return ctx
+
+    def test_refine_requires_vertices(self) -> None:
+        """The vertex table is the branch list; a bare ctx must not pass.
+
+        An empty table would refine nothing and report an empty verdict, which is
+        indistinguishable from "the boundary is entirely great circles".
+        """
+        with pytest.raises(RuntimeError, match="'vertices' stage"):
+            stage_refine(_make_ctx())
+
+    def test_refine_is_a_known_stage_after_vertices(self) -> None:
+        names = [n for n, _ in STAGES]
+        assert names.index("refine") == names.index("vertices") + 1
+
+    def test_both_groups_are_refined(self) -> None:
+        """Both polarities, unconditionally: the switches say what was ON SCREEN."""
+        ctx = self._run()
+        assert set(ctx.refine_stats) == {"descent", "ascent"}
+        assert set(ctx.smooth_stats) == {"descent", "ascent"}
+        for kind in ("descent", "ascent"):
+            assert ctx.refine_stats[kind]["n_refined"] == len(
+                ctx.refined_connections[kind]
+            )
+            assert ctx.smooth_stats[kind]["n"] == len(ctx.smoothed_connections[kind])
+
+    def test_level2_consumes_level1(self) -> None:
+        """Every smoothed curve corresponds to one traced path, in order."""
+        ctx = self._run()
+        for kind in ("descent", "ascent"):
+            refined = ctx.refined_connections[kind]
+            smoothed = ctx.smoothed_connections[kind]
+            assert len(smoothed) == len(refined)
+            for r, s in zip(refined, smoothed):
+                # The curve starts and ends where the traced path does: the
+                # endpoints are pinned, so the connection's identity survives.
+                assert angular_distance(s.path_unit[0], _unit(r.points[0])) < 1e-9
+                assert angular_distance(s.path_unit[-1], _unit(r.points[-1])) < 1e-9
+
+    def test_the_verdicts_are_published_under_the_viewer_names(self) -> None:
+        """A saved snapshot diffs field-for-field only under the same key names."""
+        from gba_topology2.src.connection_refine import summarize_refined
+        from gba_topology2.src.connection_smooth import summarize_smoothed
+
+        ctx = self._run()
+        assert ctx.refine_stats == {
+            k: summarize_refined(v, n_branches=len(v))
+            for k, v in ctx.refined_connections.items()
+        }
+        assert ctx.smooth_stats == {
+            k: summarize_smoothed(v) for k, v in ctx.smoothed_connections.items()
+        }
+        metrics = computed_metrics(ctx)
+        assert metrics["connection_refine_stats"] == ctx.refine_stats
+        assert metrics["connection_smooth_stats"] == ctx.smooth_stats
+
+    def test_dump_records_both_verdicts_and_their_evidence(
+        self, tmp_path: Path
+    ) -> None:
+        """``--out`` carries the aggregates AND the per-connection rows."""
+        ctx = self._run()
+        out = tmp_path / "dump.json"
+        dump_results(ctx, str(out))
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        assert payload["connection_refine_stats"] == ctx.refine_stats
+        assert payload["connection_smooth_stats"] == ctx.smooth_stats
+        assert len(payload["refine_details"]) == sum(
+            len(v) for v in ctx.refined_connections.values()
+        )
+        assert {"method", "status", "gap_deg", "arc_length_deg"} <= set(
+            payload["refine_details"][0]
+        )
+        assert {"n_nodes", "n_kinks", "max_turn_after_deg", "max_deviation_deg"} <= set(
+            payload["smooth_details"][0]
+        )
+        # JSON-safe: no numpy scalars, no tuples that would become lists on reload.
+        json.dumps(payload)

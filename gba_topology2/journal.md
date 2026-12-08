@@ -6441,3 +6441,70 @@ the change is additive and a v16 file needs no translation.
 
 **Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success
 (90 files); `uv run pytest -q` **1507 passed, 7 skipped**.
+
+## 2026-12-08 — The `refine` stage: diagnose_params replays the boundary refinement headless
+
+Both refinement levels existed only inside the viewer, computed lazily in closures
+pytest cannot reach. That left the operator with no way to answer "is this boundary
+right?" from a file, and left the centre-anchor fix untestable against a real
+snapshot. `diagnose_params.py` had **no level-1 replay at all** -- the pipeline ran
+`connect -> vertices -> minimum_basins` and stopped, so Step 4's geometry was the one
+part of the viewer a snapshot could not check.
+
+`("refine", stage_refine)` now sits directly after `("vertices", ...)`: the vertex
+table IS the branch list, and the refinement consumes nothing the basin stages
+produce. It raises if `ctx.vertex_targets` is empty, because an empty table refines
+nothing and reports an empty verdict, which is indistinguishable from "this boundary
+is entirely great circles".
+
+**Both levels run for both groups, unconditionally.** The switches say what was ON
+SCREEN, not what was TRUE. A replay that honoured `refine_max_boundary_l2` would
+report nothing about a boundary the operator forgot to toggle, and the whole point of
+the replay is to surface the verdict for exactly that boundary. The geometry depends
+only on the field, the ports, the excision radii and the node constants -- never on a
+switch -- so a snapshot written before either control existed replays identically.
+Level 1 always runs first because level 2 consumes its polylines, the same dependency
+the viewer enforces by gating the level-2 switch on its level-1 parent.
+
+`_refine_inputs(ctx)` mirrors the viewer's `runtime_refine_inputs` in one place: CP
+positions in the WORLD frame (basin centres already are; saddle centres are mapped out
+of the centred frame), the Step 2 launch ports likewise, and the ANGULAR excision
+radii off the same `connection_pool` Step 3 filled. One builder, so the replay and the
+screen cannot disagree about where a CP is.
+
+The verdicts are published under the viewer's own key names --
+`connection_refine_stats` and `connection_smooth_stats` in `computed_metrics`, so a
+saved snapshot diffs field-for-field -- and `--out` adds `refine_details` /
+`smooth_details`, the per-connection rows (method, status, gap, arc length; nodes,
+kinks, turn reduction, deviation) that the aggregates alone cannot explain.
+
+### The straightness floor: a ratio whose denominator is float noise
+
+The first real-data replay reported `median_turn_reduction: -0.287` for the ASCENT
+group while its smoothed curve sat 1e-6 deg from its input -- i.e. while the
+smoothing changed nothing whatsoever. Every ascent connection passes the great-circle
+gate, and a gate-passed great arc carries 6e-6 deg of total turning: float noise in
+`arccos`, not curvature. A reduction ratio `1 - after/before` with that denominator is
+pure noise amplification, and it was being written into snapshots.
+
+`STRAIGHT_TURN_DEG = 0.01` is now the floor for both `turn_reduction` and
+`peak_turn_reduction`: a path with less than a hundredth of a degree of turning has
+nothing to smooth, so its reduction is 0.0. The rule generalises the lesson -- any
+ratio whose denominator is a measured near-zero is a noise amplifier, and the floor
+belongs in the metric, not in the caller.
+
+### What the replay says about the reported snapshot
+
+On `Pd_06_10k_rotated_system_atom1_20261208T021601Z_params.json` (the file with the
+maxima crossing near MC10's excision boundary) the replay runs in ~6 s and reports
+173/177 matches, with DRIFT on `connection_refine_stats.descent.{max_curvature_ratio,
+max_gap_deg,median_curvature_ratio}`. That drift is GENUINE and expected: the snapshot
+was written before the centre-anchor fix, so the saved level-1 statistics describe
+boundaries that aimed at the excision-boundary port. The replay is doing its job --
+it caught a behaviour change in the exact dataset the operator reported. The ascent
+smoothing stats now match exactly, which is the `STRAIGHT_TURN_DEG` floor at work.
+(The fourth drift, `connection_stats.trace_connector_stats.descent`, is pre-existing:
+a legacy key the viewer no longer writes.)
+
+**Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success
+(90 files); `uv run pytest -q` **1514 passed, 7 skipped**.
