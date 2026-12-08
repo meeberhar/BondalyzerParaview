@@ -6206,3 +6206,176 @@ core and is a great circle, no seed reads the field from the first step).
 Success; `uv run pytest tests/ -q` **1180 passed**. Re-measured on the reported
 snapshot after the change: 42 -> 16 crossings, junction kink max 130.2 -> 0.0 deg,
 total turning per connection 725.7 -> 92.5 deg median.
+
+## 2026-12-08 — Refinement level 2: a smooth curve through nodes, and why the node set is the algorithm
+
+The operator's framing: what the project called `connection_refine` is **level 1**,
+and it answers "where does the gradient actually go?". Its answer is a polyline
+sampled one mesh pitch at a time, so it carries everything the integrator carried --
+the sawtooth of a wide flat ridge, the kink where a leg hands over to its straight
+closing arc, the wiggle of an interpolant whose gradient is noise over a few
+pitches. All of that is real about the *integration*; almost none of it is real
+about the *connection*, which is what the 3D picture is for. **Level 2** answers
+"what is the shape of this connection?" and its whole job is to smooth.
+
+Level 2 replaces the two Additional-Tools smoothing switches (`Smooth Sawtooth
+Chatter`, `Coarse Structural Curves`) for basin boundaries. Those stay where they
+are, as connector diagnostics; the basin-boundary case gets one switch, gated on
+level 1, and "show refine" draws the highest enabled level -- the level-2 line
+*replaces* the level-1 line, it is not drawn alongside it.
+
+New module: `gba_topology2/src/connection_smooth.py`. Pure geometry -- no field is
+sampled, and the output is a deterministic function of the input polyline.
+
+### The node set is the algorithm
+
+The curve is one SQUAD (spherical Catmull-Rom) through a set of nodes: it
+interpolates every node, is tangent-continuous, and reduces to the ordinary cubic
+on a flat surface. The curve is *not* a low-pass filter applied to the dense path.
+It is a curve through the nodes and nothing else, so the node set -- where the
+nodes are, and what position each one carries -- is the entire design. Four
+measurements taught this, in order.
+
+**1. A node must be the path's MIDLINE, not its nearest vertex.** A node placed on
+a sawtooth tooth makes the curve reproduce the tooth: it interpolates the tip of
+the tooth, which is exactly the feature being removed. A shape node is therefore
+the windowed average of the unit radials around it, re-normalised to the sphere
+(`_midline_position`). The window is `MIDLINE_PITCH = 2.0` pitches -- two teeth,
+enough for the chatter to cancel. It is deliberately NOT tied to the node spacing:
+at 8 pitches the window averages 9 pitches of arc, and on a path that is genuinely
+CURVED (the Pd_06_10k descent boundary, whose 16.4 deg of level-1 peak turn is real
+curvature) that cuts the corner, moves every node inward, and leaves the spline
+with a LARGER peak turn than the path it was meant to smooth -- measured 16.4 ->
+18.2 deg. Pinned nodes (endpoints, excision centre, brackets) keep the exact
+vertex: they are positions the pipeline determined by other means, and a smoothing
+that moved one would contradict the topology.
+
+**2. Pinned nodes are ANCHORS, and the shape nodes fill each interval.** The first
+implementation laid one global arc-length grid at 8 pitches and merged the pinned
+nodes into it. The anchors land wherever the topology puts them, so the merged
+polygon was uneven -- nodes at 0, 13.7, 37.0, 51.0, 69.6 deg of arc, gaps of 10, 6,
+8, 10 pitches. A Catmull-Rom tangent at a knot is built from its neighbours'
+positions, so the knot with a 6-pitch neighbour on one side and an 8-pitch one on
+the other got a tangent that overshot: peak turn 21.4 deg against the input's 16.3.
+The smoothing ADDED a bend. `_fill_between` now divides every anchor-to-anchor
+interval independently, which keeps every gap at most one stride -- the condition
+the spline needs -- and leaves the anchors exactly where the topology put them.
+
+**3. Rounding a corner CONSERVES its angle.** The metric to publish for kink
+rounding is not total turning. Rounding redistributes a corner's angle over many
+vertices; the sum barely moves. Total turning is the right metric for CHATTER
+(chatter's turning is spurious and cancels over a window), and
+`max_turn_*_deg` is the right metric for a KINK. Both are published, with that
+documented on the dataclass, because the first version of the tests asserted the
+wrong one and "failed" on correct behaviour.
+
+**4. `NODE_PITCH` has to be a CEILING, not a stride.** This was the expensive one.
+A basin boundary between a saddle and a minimum is only ~30 mesh pitches long, so
+the inherited 8-pitch stride yields FIVE nodes and the "smooth curve" is a
+pentagon: the turning level 1 spread over 30 vertices reappears as four corners,
+one per node, and the peak turn gets WORSE than level 1. An interpolating curve
+keeps the angle of the polygon it interpolates -- no spline choice fixes that, so
+the cure is more nodes. `MIN_INTERVAL_SEGMENTS = 3` divides every anchor-to-anchor
+span into at least three arcs; long paths keep the nominal 8-pitch stride
+untouched. Measured on the reported snapshot (16 descent connections; level 1: 26
+crossings, 1508 deg total turning, 16.8 deg peak turn, over all pairs):
+
+| segs/span | peak turn (worst) | median | total turn | crossings | max deviation | nodes |
+|---|---|---|---|---|---|---|
+| 1 | 19.7 deg | 17.8 | 970 | 7 | 1.36 deg | 6 |
+| 2 | 17.3 | 14.6 | 972 | 0 | 0.97 | 11 |
+| **3** | **13.1** | **11.7** | **1008** | **0** | **0.73** | **16** |
+| 4 | 13.8 | 10.5 | 1239 | 4 | 0.73 | 21 |
+| 6 | 15.0 | 10.3 | 1464 | 18 | 0.73 | 31 |
+
+Level 1 in the same measurement: 16 crossings, 1508 deg, 16.8 deg peak turn.
+
+Three is the smallest floor whose peak turn beats level 1 -- two does not, 17.3
+against 16.8 -- and it is the only row that is simultaneously crossing-free and
+removes a third of the turning. At four the crossings come back (4), because the
+curve is now close enough to level 1 to follow the wander that caused them; at six
+it reproduces level 1 outright (18 crossings, 1464 of the 1508 deg), which is what
+happens when the path is sampled every ~2.5 pitches, the mesh's own resolution. The
+floor is per SPAN, not per path, because a path that transits a CP is split into
+spans by the centre node and its two brackets, and each span has to be smooth on its
+own.
+
+**A measurement trap worth recording.** The crossing column counts intersection
+POINTS of the drawn polylines, with touches at a shared endpoint dropped. The
+obvious implementation -- for each pair of segments, test whether each endpoint pair
+straddles the other's great circle -- reports **85** crossings for level 1, and the
+extra 69 are not real. Two connections that share a subpath (the
+pair-of-branches-into-one-minimum case, which is exactly the population these
+crossings live in) have segments whose signed distances to each other's great circle
+are 1e-7 noise, so the straddle test fires on rounding, and the point it computes is
+the ANTIPODE of the shared arc -- verified by arc-length additivity, which put the
+claimed intersection 355.3 deg off the segment it was supposed to lie on. Any
+crossing metric must guard the degenerate-arc norm and verify that the point it
+found lies on both arcs.
+One ordering trap: the stride must be tightened from the raw anchors BEFORE
+`_prune_close_nodes` runs, and pruning must then use the tightened stride. In the
+reverse order the nominal stride on a 30-pitch path is the whole path, so a prune
+at half of it deletes the excision centre as "too close" to its own bracket.
+
+### Nodes at the excision region
+
+A path crossing a critical point's disc is carried across it by construction -- the
+field inside is declared degenerate, so nothing between the two boundary ports is
+determined by the field. Level 2 pins three nodes there: one at the region CENTRE
+(at the target, so the curve passes through the CP the topology names, which is
+what the connection is *about*) and one `BRACKET_PITCH = 2.0` pitches OUTSIDE the
+boundary on the way in and on the way out, which fixes where the carry starts and
+ends. Without the outside nodes the spline takes a shortcut across the disc and the
+connection visibly misses the CP. Two pitches, not one, buys margin against the
+boundary circle being fitted a fraction of a pitch off the mesh -- it is a fitted
+circle through mesh vertices, not a set of them.
+
+### Kinks are bracketed, never honoured
+
+`find_kinks` looks for a LOCALISED excursion in the path's average direction: a
+vertex whose windowed deflection exceeds its neighbourhood's baseline by
+`KINK_EXCESS_DEG = 35.0` (the `ridge_refiner` corner threshold, so a feature the
+Additional-Tools curve calls a corner is the feature level 2 rounds off). Sustained
+curvature deflects every vertex in the window by about the same amount and is NOT a
+kink -- that is the shape, and level 2 keeps it. Nodes are placed on either side of
+a kink and deliberately NOT at it: a node at the turn pins the turn. This is the
+operator's stated intent -- "pick points on either side of the kink for use in the
+fitting, this should eliminate the kink or make it less acute."
+
+### The honesty check
+
+`max_deviation_deg` is the largest angular distance from any smoothed point to the
+input path, measured to the nearest point ON a segment (nearest-vertex distance has
+a floor of half the vertex spacing, which made the first version of the metric
+useless). A curve that is smooth because it ignored the connection has a large
+value here. Note the sagitta floor when reading it: a curve through nodes `s` apart
+on an arc of spherical radius `r` cannot follow it closer than
+`r * (1 - cos(s/2))`, which is what the latitude-circle test asserts against.
+
+### Result on the reported snapshot
+
+`Pd_06_10k_rotated_system_atom1_20261208T021601Z_params.json`, atom 1, mesh pitch
+2.329 deg, 16 descent + 16 ascent connections:
+
+| | level 1 | level 2 |
+|---|---|---|
+| descent crossings | 16 | **0** |
+| descent peak turn (worst) | 16.8 deg | 13.1 deg |
+| descent total turning | 1508.0 deg | 1007.9 deg |
+| deviation from level 1 | -- | 0.73 deg median, 0.80 max |
+| ascent | 0 crossings, 0 turning | reproduced exactly (0.00 deg) |
+
+The 16 surviving level-1 crossings were the pair-of-branches-into-one-minimum case
+that level 1 cannot fix: two legs sharing a target converge through the same inflow
+channel, and the field's descent heading around a minimum sits ~140 deg off the
+inward radial at every radius, so no target choice separates them (see the previous
+entry). Level 2 removes all 16 for the reason the design predicts -- the wander is
+shorter than the node spacing, so it is not in the node set and the curve cannot
+reproduce it. The ascent boundaries, which are already great circles, come out
+bit-identical: a great circle through nodes on it IS the great circle.
+
+**Validation.** 30 tests in `tests/test_connection_smooth.py` (nodes, curve,
+excision regions, kinks, batch, summary); setting `MIN_INTERVAL_SEGMENTS = 1` makes
+the kink-rounding tests fail, so the floor is covered by a real regression.
+`ruff format`/`check` clean; `mypy gba_topology2 tests tools` Success (90 files);
+`uv run pytest -q` **1496 passed, 7 skipped**.
