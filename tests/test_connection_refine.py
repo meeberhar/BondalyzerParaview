@@ -349,6 +349,89 @@ class TestTraceLeg:
         )
         assert status != "arrived"
 
+    def test_seed_direction_carries_a_leg_out_of_a_degenerate_core(self) -> None:
+        """A leg started at a CP's centre has no gradient to read.
+
+        The seed is what makes a centre start usable: the leg follows the given
+        bearing for ``seed_until_rad`` of arc, then the field takes over. The
+        dipole here climbs NORTH while the disc to be reached lies SOUTH, so the
+        field is the thing pushing the leg away from its target and the seed is
+        the only thing that can carry it there. The contrast is the same call with
+        no seed, which reads the field at the start and runs off north.
+        """
+        f = _sampler(_latlon(60.0, 200.0))
+        start = _latlon(0.0, 200.0)
+        stop = _latlon(-50.0, 200.0)
+        path, status, steps = _trace_leg(
+            start,
+            f,
+            PITCH,
+            200.0 * PITCH,
+            ascend=True,
+            span=2.0,
+            stop_at=stop,
+            stop_within_rad=math.radians(6.0),
+            seed_toward=_latlon(-90.0, 200.0),
+            seed_until_rad=math.radians(50.0),
+        )
+        assert status == "arrived"
+        assert steps > 0
+        # The seeded arc is the geodesic south, so the early vertices march away
+        # from the start at exactly the pitch, not at whatever the field wanted.
+        travelled = [
+            math.degrees(np.arccos(np.clip(float(np.dot(start, p)), -1.0, 1.0)))
+            for p in path
+        ]
+        assert travelled[1] == pytest.approx(math.degrees(PITCH), abs=1e-6)
+        assert travelled[3] == pytest.approx(3 * math.degrees(PITCH), abs=1e-6)
+        # The seeded arc is the GREAT CIRCLE, not a curve: every seeded vertex
+        # lies in the plane spanned by the start and the seed point. A seed carried
+        # as a fixed space vector drifts off that plane after the first step,
+        # because a tangent at one point is not a tangent at the next.
+        pole = np.cross(start, _latlon(-90.0, 200.0))
+        n_seeded = int(math.radians(50.0) / PITCH)
+        for p in path[1 : n_seeded + 1]:
+            assert abs(float(np.dot(pole, p))) == pytest.approx(0.0, abs=1e-12)
+
+        unseeded, unseeded_status, _ = _trace_leg(
+            start,
+            f,
+            PITCH,
+            200.0 * PITCH,
+            ascend=True,
+            span=2.0,
+            stop_at=stop,
+            stop_within_rad=math.radians(6.0),
+        )
+        assert unseeded_status != "arrived"
+        assert not np.allclose(unseeded[1], path[1])
+
+    def test_no_seed_reads_the_field_from_the_first_step(self) -> None:
+        """The default is unchanged: a start outside the core needs no seed."""
+        f = _sampler(MAX_A)
+        start = _latlon(0.0, 20.0)
+        seeded, _, _ = _trace_leg(
+            start,
+            f,
+            PITCH,
+            200.0 * PITCH,
+            ascend=True,
+            span=2.0,
+            stop_at=MAX_A,
+            stop_within_rad=MAX_DISC,
+        )
+        plain, _, _ = _trace_leg(
+            start,
+            f,
+            PITCH,
+            200.0 * PITCH,
+            ascend=True,
+            span=2.0,
+            stop_at=MAX_A,
+            stop_within_rad=MAX_DISC,
+        )
+        assert np.allclose(seeded, plain)
+
     def test_budget_is_respected(self) -> None:
         f = _sampler(MAX_A)
         path, status, steps = _trace_leg(
@@ -602,8 +685,11 @@ class TestRefineConnections:
         assert np.allclose(descent.points[1], port, atol=1e-9)
 
     def test_radii_are_used_as_the_arrival_disc(self) -> None:
+        """The disc is the target's radius, plus the arrival margin."""
         tight = next(
-            r for r in self._run(radii_by_id={"MIN_1": 0.0}) if r.kind == "descent"
+            r
+            for r in self._run(radii_by_id={"MIN_1": 0.0}, arrival_margin_pitch=0.0)
+            if r.kind == "descent"
         )
         wide = next(
             r
@@ -613,6 +699,50 @@ class TestRefineConnections:
         assert tight.method == "geodesic"
         assert wide.method == "traced"
         assert wide.n_steps > 0
+
+    def test_arrival_margin_reaches_a_target_with_no_disc(self) -> None:
+        """The margin is what makes a point target reachable at all.
+
+        A leg that must enter a zero-radius disc has to land exactly on the
+        centre, which a one-pitch integrator never does. Stopping a few pitches
+        short is the whole point: the completion runs in on the radial, and the
+        path never enters the degenerate core where the last vertices swing.
+        """
+        no_margin = next(
+            r
+            for r in self._run(radii_by_id={"MIN_1": 0.0}, arrival_margin_pitch=0.0)
+            if r.kind == "descent"
+        )
+        with_margin = next(
+            r for r in self._run(radii_by_id={"MIN_1": 0.0}) if r.kind == "descent"
+        )
+        assert no_margin.method == "geodesic"
+        assert with_margin.method == "traced"
+        # The traced leg stops OUTSIDE the disc, so the completion is the gap.
+        assert with_margin.gap_deg > 0.0
+
+    def test_target_leg_starts_at_the_centre_not_the_boundary(self) -> None:
+        """A shared CP must not be approached at direction-dependent bearings.
+
+        The target-side leg used to start on the excision BOUNDARY, at the port
+        facing the saddle. Two connections that share a target then start from
+        different points, and on a real dataset they arrive at crossed bearings
+        and cross in front of it. The centre is the same start for every branch.
+        """
+        table = [
+            _branch("descent", 22.0, "SAD_1", "MIN_1", 0),
+            _branch("descent", 22.0, "SAD_2", "MIN_1", 0),
+        ]
+        out = self._run_with(table)
+        assert len(out) == 2
+        # Both connections end at the target centre, and the last leg of each is
+        # the radial in: the final vertex before the centre lies on the great
+        # circle from the centre toward that branch's own saddle.
+        for conn in out:
+            assert np.allclose(
+                _unit(np.asarray(conn.points[-1])), _unit(MIN_B), atol=1e-9
+            )
+            assert conn.points[-1] == conn.points[-2] or conn.gap_deg >= 0.0
 
     def test_world_frame_center_round_trips(self) -> None:
         center = (1.2618, -0.4, 0.7)

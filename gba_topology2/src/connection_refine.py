@@ -73,6 +73,7 @@ from gba_topology2.src.sphere_frame import (
     angular_distance,
     rotate_towards,
     slerp,
+    tangent_project,
     to_global,
     to_local,
     unit,
@@ -80,6 +81,7 @@ from gba_topology2.src.sphere_frame import (
 
 __all__ = [
     "AIM_GATE_DEG",
+    "ARRIVAL_MARGIN_PITCH",
     "MEETING_TOL_DEG",
     "METHODS",
     "RefinedConnection",
@@ -129,6 +131,39 @@ _ORBIT_TOLERANCE_RAD = 1e-9
 #: Arc-length budget per leg, in mesh pitches. Half the tracer's, because this is
 #: TWO legs meeting in the middle, not one path running the whole way.
 _LEG_BUDGET_PITCH = 200.0
+
+#: How far OUTSIDE a target's excision boundary a leg stops, in mesh pitches.
+#:
+#: A leg used to run until it entered the boundary, and the boundary is the edge of
+#: the region the reduction declared degenerate -- so the last few vertices are
+#: chased by interpolation noise, not by a gradient. Measured on Pd_06_10k atom 1,
+#: descent branch E-SAD_MC12[1] -> E-MIN_MC10 (pitch 2.33 deg, boundary 13.64 deg):
+#: the heading sits 0.5 deg off the inward radial at 18.6 deg from the centre, then
+#: swings 15.6, 39.4, 54.8 deg as it closes on the boundary. Two descent branches
+#: that share a valley therefore arrive at crossed bearings and CROSS: 42 crossings
+#: on that dataset, every one of them between connections to the SAME minimum
+#: (zero cross-target, so the basin topology was never wrong -- the drawing was),
+#: at angles up to 90 deg.
+#:
+#: Stopping outside the degenerate region and completing the last stretch with the
+#: straight radial to the CENTRE removes the swing. Measured over all 16 descent
+#: branches, junction kink (the turn where the completion begins):
+#:
+#:   margin 0 pitches -> median 43.8 deg, max 130.2 deg; 42 crossings (33 over 5 deg)
+#:   margin 1           -> median 40.0,      max 131.5;      33 crossings
+#:   margin 2           -> median 14.0,      max  52.4;      24 crossings
+#:   margin 3           -> median  0.1,      max  11.1;      16 crossings  (9 over 5 deg)
+#:   margin 4           -> median  0.5,      max   2.2;        --
+#:
+#: 3 pitches is where the kink collapses; past it the cost is only a longer
+#: completion (median gap 12.0 -> 18.6 deg), which is published, not hidden. The
+#: crossings that survive are two branches descending into one shared minimum
+#: through the same inflow channel: measured on the same dataset, the field's
+#: descent heading around a minimum sits ~140 deg from the inward radial at every
+#: radius -- flow into a well is a channel, not a radial -- so two legs that share
+#: a target converge by construction. That is the field, not the tracer, and it
+#: is level 2's to smooth.
+ARRIVAL_MARGIN_PITCH = 3.0
 
 #: The five verdicts a connection can come back with.
 METHODS: tuple[str, ...] = (
@@ -360,6 +395,8 @@ def _trace_leg(
     span: float,
     stop_at: npt.NDArray[np.float64] | None = None,
     stop_within_rad: float = 0.0,
+    seed_toward: npt.NDArray[np.float64] | None = None,
+    seed_until_rad: float = 0.0,
 ) -> tuple[list[npt.NDArray[np.float64]], str, int]:
     """Follow the field from one point, stopping when it reaches a point's disc.
 
@@ -378,6 +415,18 @@ def _trace_leg(
             here -- measured on the Pd_06_10k descent branches, the path aims
             within 3 deg of the minimum while still 36 deg away from it, and the
             closing leg that produces is longer than the tracing saved.
+        seed_toward: A point whose geodesic from ``start_unit`` to follow for the
+            first ``seed_until_rad`` of arc, INSTEAD of the field. A leg started at
+            a CP's CENTRE is inside the degenerate core, where there is no gradient
+            to read; the geodesic out of the centre is the honest stand-in, and it
+            is what makes a leg started at a centre leave it. The bearing is
+            re-projected at every step, so the seeded arc IS the great circle -- a
+            fixed vector in space stops being tangent after one step and the path
+            curves off it. None reads the field from the first step, which is right
+            for a start already outside the core.
+        seed_until_rad: Arc length over which ``seed_toward`` is followed.
+            Normally the start's excision radius, so the field takes over exactly
+            where it stops being degenerate.
 
     Returns:
         ``(path, status, n_steps)``. ``path`` includes ``start_unit`` and is in
@@ -392,10 +441,20 @@ def _trace_leg(
     min_gain = _MIN_PROGRESS_FRACTION * span
     here = f(start_unit)
     while travelled < budget_rad:
-        grad = _surface_gradient(path[-1], f, step_rad)
-        if grad is None:
+        seed_target = seed_toward if travelled < seed_until_rad else None
+        grad = (
+            None
+            if seed_target is not None
+            else _surface_gradient(path[-1], f, step_rad)
+        )
+        if seed_target is not None:
+            heading = unit(tangent_project(seed_target - path[-1], path[-1]))
+        else:
+            heading = grad
+        if heading is None:
             return path, "flat", steps
-        heading = grad if ascend else -grad
+        if seed_target is None:
+            heading = heading if ascend else -heading
         if (
             stop_at is not None
             and stop_within_rad > 0.0
@@ -414,9 +473,16 @@ def _trace_leg(
         steps += 1
         there = f(nxt)
         # Progress is measured along the direction being followed, so one rule
-        # serves both legs: a descent is an ascent of the negated field.
+        # serves both legs: a descent is an ascent of the negated field. A SEEDED
+        # step is exempt: the leg is following a prescribed bearing out of a region
+        # the reduction declared degenerate, so the field there is flat by
+        # construction and a stall test on it fires immediately. The value is still
+        # carried, so the first unseeded step measures its gain from the last
+        # seeded one.
         gain = (there - here) if ascend else (here - there)
-        flat_run = flat_run + 1 if gain <= min_gain else 0
+        flat_run = (
+            0 if seed_target is not None else (flat_run + 1 if gain <= min_gain else 0)
+        )
         here = there
         if flat_run >= _STALL_PATIENCE:
             return path, "stalled", steps
@@ -439,6 +505,8 @@ def refine_connection(
     target_start_unit: npt.NDArray[np.float64] | None = None,
     saddle_within_rad: float = 0.0,
     target_within_rad: float = 0.0,
+    arrival_margin_rad: float = 0.0,
+    target_seed_rad: float = 0.0,
 ) -> RefinedConnection:
     """Refine one connection: keep the great circle, or follow the field.
 
@@ -451,6 +519,14 @@ def refine_connection(
        down from a maximum, the opposite polarity to step 2 -- and stop when it
        aims at the saddle. If that fails too, step BOTH legs and stop when their
        tips aim at each other within ``meeting_tol_deg``.
+
+    Both ends are anchored at the CP's CENTRE, never at its excision boundary.
+    The boundary is a fitted circle around a degenerate region; treating a point
+    on it as the target makes the drawn path depend on the direction of arrival,
+    and two connections that share a CP then arrive at crossed bearings and cross
+    in front of it. The centre is the one point every direction agrees on, so the
+    leg starts there, is SEEDDED along the geodesic out of the core while the
+    field is degenerate, and the completion runs in on the radial.
 
     Args:
         branch: The vertex-target row (object or dict). Only ``saddle_id``,
@@ -472,14 +548,23 @@ def refine_connection(
             the Pd_06_10k descent branches, the field at a saddle centre and one
             mesh pitch away agree to 1e-18, so a leg started there has no gradient
             to follow. None falls back to the centre.
-        target_start_unit: The same for the target-side leg: a point on the
-            target's excision boundary, since a minimum's centre is degenerate for
-            exactly the same reason. None falls back to the centre.
+        target_start_unit: Where the target-side leg starts. Pass the target's
+            CENTRE: the leg is seeded out of the degenerate core (see
+            ``target_seed_rad``), so a centre start is now the right answer and the
+            boundary port is not. None falls back to the centre.
         saddle_within_rad: Angular radius of the saddle's excision disc, the
             target-side leg's arrival test. 0.0 means the leg can only reach the
             centre point, which on a degenerate core it never will.
         target_within_rad: The target's disc radius, the saddle-side leg's
             arrival test.
+        arrival_margin_rad: Extra radius added to that arrival disc, so the leg
+            stops OUTSIDE the degenerate region instead of running through it.
+            See :data:`ARRIVAL_MARGIN_PITCH` for the measurement that sets it.
+        target_seed_rad: Arc length over which the target-side leg follows the
+            geodesic from the target centre toward the saddle instead of the
+            field. Its excision radius is the natural value: that is exactly where
+            the field stops being degenerate. 0.0 reads the field from step one,
+            which is right for a start already outside the core.
 
     Returns:
         A :class:`RefinedConnection`. Endpoints are never moved, so the basin
@@ -523,6 +608,11 @@ def refine_connection(
     saddle_ascends = kind == "ascent"
     start_a = saddle_start_unit if saddle_start_unit is not None else saddle_unit
     start_b = target_start_unit if target_start_unit is not None else target_unit
+    # The target-side leg is seeded out of the core: a leg started at a CP's
+    # centre has no gradient to read there, so it follows the geodesic toward the
+    # saddle until the field stops being degenerate. The seed is the SADDLE itself
+    # -- the leg re-aims at it every step, so the seeded arc is the great circle
+    # out of the centre.
     leg, status, steps = _trace_leg(
         start_a,
         f,
@@ -531,7 +621,7 @@ def refine_connection(
         ascend=saddle_ascends,
         span=span,
         stop_at=target_unit,
-        stop_within_rad=target_within_rad,
+        stop_within_rad=target_within_rad + arrival_margin_rad,
     )
     if status == "arrived":
         pts = tuple(_emit(p, radius, center) for p in leg)
@@ -560,6 +650,8 @@ def refine_connection(
         span=span,
         stop_at=saddle_unit,
         stop_within_rad=saddle_within_rad,
+        seed_toward=saddle_unit,
+        seed_until_rad=target_seed_rad,
     )
     if status_b == "arrived":
         pts_a = tuple(_emit(p, radius, center) for p in leg)
@@ -586,11 +678,21 @@ def refine_connection(
     budget = _LEG_BUDGET_PITCH * step_rad
     while travelled < budget:
         ga = _surface_gradient(a, f, step_rad)
-        gb = _surface_gradient(b, f, step_rad)
-        if ga is None or gb is None:
+        # The target tip is seeded out of the core exactly as its solo leg is: it
+        # follows the geodesic from the target centre toward the saddle, and the
+        # polarity flip does not apply to a seeded heading because a seed is a
+        # direction of travel, not a gradient. The SADDLE tip starts on its port,
+        # outside the core, so it reads the field from the first step.
+        seeded_b = travelled < target_seed_rad
+        gb = None if seeded_b else _surface_gradient(b, f, step_rad)
+        hb = (
+            unit(tangent_project(saddle_unit - b, b))
+            if seeded_b
+            else (None if gb is None else (gb if not saddle_ascends else -gb))
+        )
+        if ga is None or hb is None:
             break
         ha = ga if saddle_ascends else -ga
-        hb = gb if not saddle_ascends else -gb
         aim_ab = _aim_angle(a, ha, b)
         aim_ba = _aim_angle(b, hb, a)
         if aim_ab <= meeting_tol_deg and aim_ba <= meeting_tol_deg:
@@ -648,6 +750,7 @@ def refine_connections(
     kinds: Sequence[str] = ("ascent", "descent"),
     ports: Mapping[tuple[str, str, int], Sequence[float]] | None = None,
     radii_by_id: Mapping[str, float] | None = None,
+    arrival_margin_pitch: float = ARRIVAL_MARGIN_PITCH,
 ) -> list[RefinedConnection]:
     """Refine a whole vertex-target table, one connection at a time.
 
@@ -673,9 +776,13 @@ def refine_connections(
             the Step 2 launch seeds. A saddle-side leg starts HERE, outside the
             saddle's degenerate core; without it the leg starts at the centre and
             has no gradient to follow.
-        radii_by_id: ``id -> excision-boundary angular radius`` in radians. A
-            target-side leg starts on the target's boundary, for the same reason.
-            A missing id means a point target, so the leg starts at the centre.
+        radii_by_id: ``id -> excision-boundary angular radius`` in radians. It is
+            the arrival disc for both legs and the arc over which the target-side
+            leg is seeded out of its centre's degenerate core. A missing id means a
+            point target.
+        arrival_margin_pitch: How far outside a target's excision boundary the
+            saddle-side leg stops, in mesh pitches. See
+            :data:`ARRIVAL_MARGIN_PITCH`, whose measurement is the whole argument.
 
     Returns:
         One :class:`RefinedConnection` per branch that has both endpoints, in
@@ -723,21 +830,6 @@ def refine_connections(
         pos = ports.get((saddle_id, kind, branch_index))
         return unit(to_local_opt(_arr_of(pos))) if pos is not None else None
 
-    def boundary_of(
-        id_: str, toward: npt.NDArray[np.float64]
-    ) -> npt.NDArray[np.float64] | None:
-        """The point on ``id_``'s excision boundary in the direction of ``toward``."""
-        centre = centred(id_)
-        if centre is None:
-            return None
-        radius_rad = float((radii_by_id or {}).get(id_, 0.0))
-        if radius_rad <= 0.0:
-            return centre
-        moved = unit(
-            rotate_towards(centre, _unit_or(toward - centre, centre), radius_rad, 1.0)
-        )
-        return moved if moved is not None else centre
-
     out: list[RefinedConnection] = []
     for branch in branches:
         kind = str(_get(branch, "kind", ""))
@@ -752,6 +844,7 @@ def refine_connections(
         if saddle_unit is None or target_unit is None:
             continue
         branch_index = int(_get(branch, "branch_index", 0) or 0)
+        target_radius = float((radii_by_id or {}).get(target_id, 0.0))
         out.append(
             refine_connection(
                 branch,
@@ -765,24 +858,22 @@ def refine_connections(
                 meeting_tol_deg=meeting_tol_deg,
                 span=field_span,
                 saddle_start_unit=port_of(saddle_id, kind, branch_index),
-                target_start_unit=boundary_of(target_id, saddle_unit),
+                # The target-side leg starts at the target's CENTRE, not a point on
+                # its excision boundary: the boundary is a fitted circle, so a port
+                # depends on the direction of arrival and two connections sharing a
+                # CP arrive at crossed bearings. The centre is the one point every
+                # direction agrees on, and the leg is seeded out of the core.
+                target_start_unit=target_unit,
                 saddle_within_rad=float((radii_by_id or {}).get(saddle_id, 0.0)),
-                target_within_rad=float((radii_by_id or {}).get(target_id, 0.0)),
+                target_within_rad=target_radius,
+                arrival_margin_rad=arrival_margin_pitch * step_rad,
+                # Seed for the whole excision radius: the field is degenerate
+                # inside it, so the leg follows the geodesic out of the centre
+                # until there is a gradient worth reading.
+                target_seed_rad=target_radius,
             )
         )
     return out
-
-
-def _unit_or(
-    value: npt.NDArray[np.float64], fallback: npt.NDArray[np.float64]
-) -> npt.NDArray[np.float64]:
-    """Unit vector, or ``fallback`` when ``value`` has no direction.
-
-    ``unit(x) or fallback`` is NOT the way to write this: ``or`` evaluates the
-    truth value of the array and raises on anything with more than one element.
-    """
-    out = unit(value)
-    return fallback if out is None else out
 
 
 def _arr_of(pos: Sequence[float]) -> npt.NDArray[np.float64]:

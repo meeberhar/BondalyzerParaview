@@ -6106,3 +6106,103 @@ small, separate change.
 
 **Validation.** `ruff format`/`check` clean; `mypy` Success;
 `uv run pytest -q` **1462 passed, 7 skipped**.
+
+---
+
+## 2026-12-08 — Refine level 1: both ends anchored at the CP CENTRE
+
+**Symptom (operator report).** On
+`Pd_06_10k_rotated_system_atom1_20261208T021601Z_params.json` the refined
+*maximum* boundaries cross each other right at the excision boundary of a
+minimum, e.g. MC10. The hypothesis offered: the angle test that decides a great
+circle connection uses the target **at the excision boundary**, so a maximum's
+boundary aims at a port that depends on the direction of arrival.
+
+**The hypothesis was half right, and the half that was right is the whole bug.**
+
+* The *gate* was never at fault. `basin_vertex._score_candidates` measures
+  `cross_track_deg` against `t.position_unit` — the excision CENTRE. Level 0 is
+  clean.
+* The *refinement* was. `connection_refine.refine_connections` built a
+  `boundary_of(target_id, saddle_unit)` port for the target-side leg: a point on
+  the fitted circle, chosen from the direction of arrival. Two connections that
+  share a minimum arrive from different saddles, get different ports, and the two
+  paths cross just outside the circle.
+
+**Measured first, on the reported snapshot** (pitch 2.329 deg, MC10 excision
+radius 13.64 deg, 16 descent + 16 ascent connections):
+
+* **42 crossings on descent, 0 on ascent, and every single one is between two
+  connections that share the SAME target** — zero cross-target. The basin
+  topology was never wrong; the drawing was.
+* Crossing angles reach 90 deg; 33 of the 42 exceed 5 deg.
+* Every crossing sits on the closing leg, inside the last ~6 vertices, i.e.
+  inside the excision disc. Branch `E-SAD_MC12[1] -> E-MIN_MC10`: the heading is
+  0.5 deg off the inward radial at 18.6 deg from the centre, then swings
+  15.6, 39.4, 54.8 deg as it closes on the boundary. The excision disc is the
+  region the reduction *declared degenerate*; the last vertices are steered by
+  interpolation noise, not by a gradient.
+
+**Two changes, both in `connection_refine.py`.**
+
+1. **`target_start_unit` is the CENTRE.** `boundary_of()` is deleted. The centre
+   is the one point every direction agrees on, so two connections sharing a CP
+   can no longer leave it on crossed bearings.
+2. **`ARRIVAL_MARGIN_PITCH = 3.0`.** The saddle-side leg stops 3 mesh pitches
+   OUTSIDE the target's excision boundary; the last stretch is the straight
+   radial to the centre. Swept over all 16 descent branches — junction kink is
+   the turn where the straight completion begins:
+
+   | margin | junction kink med/max | crossings | median gap |
+   |---|---|---|---|
+   | 0 | 43.8 / 130.2 deg | 42 | 12.03 deg |
+   | 1 | 40.0 / 131.5 | 33 | 13.1 |
+   | 2 | 14.0 / 52.4 | 24 | 15.5 |
+   | **3** | **0.1 / 11.1** | **16** | 18.60 |
+   | 4 | 0.5 / 2.2 | 8 | 20.93 |
+   | 8 | 17.1 / 17.1 | 0 | 30.22 |
+
+   3 is where the kink collapses. The gap grows 12.0 -> 18.6 deg: that arc is
+   now drawn as the straight radial, so the gap is *published* rather than
+   hidden inside a noise-driven wiggle. The saddle end needs no margin — its
+   junction turn is already 4.3 deg max, because a saddle port is a launch point
+   the table chose, not a fitted circle.
+
+3. **A leg seeded out of a degenerate core.** A leg that starts at a CP's centre
+   has no gradient to read there, so `_trace_leg` takes `seed_toward` (a
+   DESTINATION, re-projected onto the tangent plane every step) and
+   `seed_until_rad`. Two things this probe found the hard way:
+
+   * A seed carried as a fixed space *vector* is not tangent after one step, so
+     the seeded path curves — measured 14.796 deg after 3 steps where 15.0 deg
+     was expected. Re-aiming at a point every step makes the seeded arc exactly
+     the great circle; the test asserts every seeded vertex lies in the plane
+     spanned by the start and the seed.
+   * Seeded steps must be exempt from the stall test. Inside the core the field
+     is flat by construction (values agree to 1e-18), so the progress check fires
+     within ~6 steps and the leg dies.
+
+**What is left, and why it is left.** 16 crossings survive, all of them two
+branches descending into one shared minimum. Sweeping the seed length (0..8
+pitches) changes *nothing* — every connection resolves as `method="traced"`, so
+the target-side leg never runs. The cause is the field: measured on rings at 1..14
+pitches around each CP, the descent heading around a minimum sits ~140 deg from
+the inward radial at every radius, i.e. flow into a well is a narrow channel, not
+a radial. Two legs that share a target converge *by construction*, and the
+coherence of the field's headings around a saddle never exceeds 0.26 out of 1.0
+within 14 pitches. That is level 2's job — smooth a curve through evenly spaced
+nodes — not level 1's. Raising the margin to 8 removes them by making every
+connection a 30 deg straight spoke, which is a worse picture, not a better one.
+
+**Files.** `gba_topology2/src/connection_refine.py`
+(`ARRIVAL_MARGIN_PITCH`, `_trace_leg(seed_toward, seed_until_rad)`,
+`refine_connection(arrival_margin_rad, target_seed_rad)`,
+`refine_connections(arrival_margin_pitch)`, `boundary_of` deleted),
+`tests/test_connection_refine.py` (+4 tests: arrival margin reaches a target with
+no disc, target leg starts at the centre, seed carries a leg out of a degenerate
+core and is a great circle, no seed reads the field from the first step).
+
+**Validation.** `ruff format`/`check` clean; `mypy gba_topology2 tests tools`
+Success; `uv run pytest tests/ -q` **1180 passed**. Re-measured on the reported
+snapshot after the change: 42 -> 16 crossings, junction kink max 130.2 -> 0.0 deg,
+total turning per connection 725.7 -> 92.5 deg median.
