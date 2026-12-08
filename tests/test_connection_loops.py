@@ -15,6 +15,7 @@ import pytest
 
 from gba_topology2.src.connection_loops import (
     ConnectionEdge,
+    LoopReport,
     check_connections,
     connection_edges,
     find_connection_loops,
@@ -31,9 +32,15 @@ def _row(
     branch: int = 0,
     status: str = "unique",
     pts: list[list[float]] | None = None,
+    azimuth_deg: float | None = None,
 ) -> dict[str, Any]:
-    """One vertex-target row, in the ``basin_vertex_list`` shape."""
-    return {
+    """One vertex-target row, in the ``basin_vertex_list`` shape.
+
+    ``azimuth_deg`` is left OUT of the row when not given, which is the shape a
+    snapshot saved before the field existed has: the loop finder must fall back
+    to the k = 2 rule rather than read a missing azimuth as zero.
+    """
+    row: dict[str, Any] = {
         "saddle_id": saddle,
         "target_id": target,
         "kind": kind,
@@ -42,6 +49,9 @@ def _row(
         "polarity": "maximum" if kind == "ascent" else "minimum",
         "arc_points": pts if pts is not None else [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
     }
+    if azimuth_deg is not None:
+        row["port_azimuth_deg"] = azimuth_deg
+    return row
 
 
 def _ring(
@@ -669,3 +679,263 @@ class TestCheckConnections:
         assert not report.blocked
         assert report.loops is not None
         assert report.loops.loops == ()
+
+
+# --- the cyclic order of a high-order saddle ----------------------------------
+
+
+def _cross(
+    saddle: str,
+    maxima: Sequence[str],
+    minima: Sequence[str],
+    azimuths: Sequence[tuple[str, float]],
+) -> list[dict[str, Any]]:
+    """One k = 4 saddle: four ascent and four descent branches, in cyclic order.
+
+    ``azimuths`` are the launch ports' bearings at the saddle centre, so the
+    rows carry the geometry the loop finder needs. An index -3 saddle is a
+    cross: its ports alternate ascent, descent, ascent, descent round the
+    centre, and the maximum between two descent separatrices owns the ring they
+    bound.
+    """
+    rows: list[dict[str, Any]] = []
+    for i, (kind, az) in enumerate(azimuths):
+        branch = sum(1 for k, _ in azimuths[:i] if k == kind)
+        target = maxima[branch] if kind == "ascent" else minima[branch]
+        rows.append(_row(saddle, target, kind, branch, azimuth_deg=az))
+    return rows
+
+
+_CROSS_AZIMUTHS = (
+    ("ascent", 0.0),
+    ("descent", 62.0),
+    ("ascent", 90.0),
+    ("descent", 118.0),
+    ("ascent", 180.0),
+    ("descent", 244.0),
+    ("ascent", 270.0),
+    ("descent", 296.0),
+)
+
+
+def _owners_by_edge(report: LoopReport) -> dict[str, set[str]]:
+    """``edge id -> the CPs whose group the edge was placed in``.
+
+    Rings and open walks both come out of the per-CP grouping, so membership has
+    to be read from both: a lone saddle cannot close a ring, but the CPs that
+    claim its separatrices are the finding under test.
+    """
+    out: dict[str, set[str]] = {}
+    groups: list[tuple[tuple[str, ...], str | None]] = []
+    groups.extend((loop.edge_ids, loop.enclosed_id) for loop in report.loops)
+    groups.extend((walk.edge_ids, walk.enclosed_id) for walk in report.open_walks)
+    for edge_ids, enclosed_id in groups:
+        if enclosed_id is None:
+            continue
+        for eid in edge_ids:
+            out.setdefault(eid, set()).add(enclosed_id)
+    return out
+
+
+class TestCyclicGrouping:
+    def test_each_descent_branch_belongs_to_the_two_maxima_it_bounds(self) -> None:
+        """The cyclic rule: a branch's owners are its neighbours on the circle.
+
+        An index -3 saddle is a cross, and its ports alternate ascent, descent,
+        ascent, descent round the centre. The descent separatrix at 62 deg lies
+        between the ascent branches at 0 deg and 90 deg, so it is part of
+        MAX_0's boundary and of MAX_1's and of nobody else's. Grouping every
+        branch under every CP the saddle feeds -- the k = 2 rule applied to a
+        k = 4 saddle -- puts all four descent separatrices in all four maxima's
+        groups, which is the over-assignment that leaves the operator with
+        2-edge lens loops and a graph that does not tile.
+        """
+        rows = _cross(
+            "S1",
+            ["MAX_0", "MAX_1", "MAX_2", "MAX_3"],
+            ["MIN_0", "MIN_1", "MIN_2", "MIN_3"],
+            _CROSS_AZIMUTHS,
+        )
+        report = find_connection_loops(
+            rows, "descent", cp_ids=["MAX_0", "MAX_1", "MAX_2", "MAX_3"]
+        )
+        owners = _owners_by_edge(report)
+
+        assert owners == {
+            "S1[0]": {"MAX_0", "MAX_1"},
+            "S1[1]": {"MAX_1", "MAX_2"},
+            "S1[2]": {"MAX_2", "MAX_3"},
+            "S1[3]": {"MAX_3", "MAX_0"},
+        }
+        # A lone saddle has no ring to close, so every group is the 2-edge path
+        # between the two minima its bounding separatrices land on.
+        assert report.loops == ()
+        assert {w.enclosed_id for w in report.open_walks} == {
+            "MAX_0",
+            "MAX_1",
+            "MAX_2",
+            "MAX_3",
+        }
+        assert all(w.n_edges == 2 for w in report.open_walks)
+
+    def test_the_ascent_graph_uses_the_same_cyclic_rule(self) -> None:
+        """The same cross read from the other end: each ascent branch is bounded
+        by the two descent branches beside it, so it feeds two minima."""
+        rows = _cross(
+            "S1",
+            ["MAX_0", "MAX_1", "MAX_2", "MAX_3"],
+            ["MIN_0", "MIN_1", "MIN_2", "MIN_3"],
+            _CROSS_AZIMUTHS,
+        )
+        report = find_connection_loops(
+            rows, "ascent", cp_ids=["MIN_0", "MIN_1", "MIN_2", "MIN_3"]
+        )
+        owners = _owners_by_edge(report)
+
+        # Ascent branch 0 (az 0) sits between descent 3 (296) and descent 0 (62),
+        # which land on MIN_3 and MIN_0.
+        assert owners == {
+            "S1[0]": {"MIN_3", "MIN_0"},
+            "S1[1]": {"MIN_0", "MIN_1"},
+            "S1[2]": {"MIN_1", "MIN_2"},
+            "S1[3]": {"MIN_2", "MIN_3"},
+        }
+
+    def test_a_cross_saddle_tiles_a_ring_of_four_saddles(self) -> None:
+        """Four cross saddles sharing minima: the tiling theorem still holds.
+
+        The count check is the theorem -- one ring per maximum -- and it is the
+        check the operator sees. Every saddle feeds every maximum here, so the
+        k = 2 grouping gives each maximum the same sixteen-edge graph, which
+        peels into rings that belong to no basin.
+        """
+        rows: list[dict[str, Any]] = []
+        maxima = ["MAX_0", "MAX_1", "MAX_2", "MAX_3"]
+        for i in range(4):
+            rows += _cross(
+                f"S{i}",
+                maxima,
+                [
+                    f"MIN_{i}",
+                    f"MIN_{(i + 1) % 4}",
+                    f"MIN_{(i + 2) % 4}",
+                    f"MIN_{(i + 3) % 4}",
+                ],
+                _CROSS_AZIMUTHS,
+            )
+        report = find_connection_loops(rows, "descent", cp_ids=maxima)
+
+        assert len(report.loops) == len(maxima)
+        assert set(report.enclosed_by_loop.values()) == set(maxima)
+        assert report.cp_ids_without_loop == ()
+        assert report.open_walks == ()
+        assert report.n_odd == 0
+        # Each maximum's ring is the eight separatrices that bound it: two
+        # descent branches from each of the four saddles.
+        assert all(l.n_edges == 8 for l in report.loops)
+        assert all(
+            len({e.split("[")[0] for e in l.edge_ids}) == 4 for l in report.loops
+        )
+
+    def test_a_branch_with_no_target_is_stepped_over(self) -> None:
+        """An untargeted branch bounds no ring, so the walk passes through it.
+
+        Dropping a branch from the circle (rather than stepping over it) would
+        leave its neighbours with a single owner and open the ring.
+        """
+        rows = _cross(
+            "S1",
+            ["MAX_0", "MAX_1", "MAX_2", "MAX_3"],
+            ["MIN_0", "MIN_1", "MIN_2", "MIN_3"],
+            _CROSS_AZIMUTHS,
+        )
+        for r in rows:
+            if r["kind"] == "ascent" and r["branch_index"] == 1:
+                r["target_id"] = None
+                r["status"] = "no_target"
+        report = find_connection_loops(rows, "descent")
+        owners = _owners_by_edge(report)
+
+        # Descent branch 0 (az 62) loses the ascent branch at 90 deg and takes
+        # MAX_2, the next targeted ascent branch going round. Descent branch 1
+        # (az 118) has that same dead branch as its BACKWARD neighbour, so it
+        # steps over it backwards to MAX_0 and keeps MAX_2 forwards.
+        assert owners["S1[0]"] == {"MAX_0", "MAX_2"}
+        assert owners["S1[1]"] == {"MAX_0", "MAX_2"}
+        # The dead branch's own edge is gone, and no group is left with a
+        # single edge: every surviving branch still has two owners.
+        assert "S1[1]" in owners and len(owners) == 4
+
+    def test_rows_without_azimuths_keep_the_two_branch_rule(self) -> None:
+        """A snapshot predating the port azimuth degrades, it does not invent one.
+
+        Every existing fixture is of this shape, which is why the k = 2 answer
+        is the fallback: with no geometry to order the branches, a saddle's
+        branches go under every CP it feeds.
+        """
+        rows = _ring(["S1", "S2"], ["MIN_1", "MIN_2"], "descent", enclosed="MAX_A")
+        assert all("port_azimuth_deg" not in r for r in rows)
+        report = find_connection_loops(rows, "descent", cp_ids=["MAX_A"])
+
+        assert len(report.loops) == 1
+        assert report.loops[0].n_edges == 4
+
+
+class TestVirtualBridgeNodes:
+    """The bridge between two odd nodes carries no edge, so it has no index.
+
+    Hierholzer's circuit walks real and virtual edges together, and the virtual
+    ones are numbered negatively. Indexing the real edge list with a negative
+    number is Python's wrap-around: it reads the LAST edge and reports a step
+    that never happened.
+    """
+
+    def test_a_bridge_never_fabricates_a_self_loop(self) -> None:
+        """One saddle, two minima, both minima odd: the answer is one open walk.
+
+        The bridge joins the two minima, so the trail is
+        ``MIN_1 - S1 - MIN_2``. Reading the bridge as ``edges[-1]`` invents a
+        step from ``S1`` back to ``S1``, which peels into a one-edge "ring" of a
+        single saddle plus a truncated one-edge walk -- a ring that names a
+        maximum and contains no minimum at all.
+        """
+        rows = [
+            _row("S1", "MIN_1", "descent", 0),
+            _row("S1", "MIN_2", "descent", 1),
+            _row("S1", "MAX_A", "ascent", 0),
+        ]
+        report = find_connection_loops(rows, "descent", cp_ids=["MAX_A"])
+
+        assert report.loops == ()
+        assert len(report.open_walks) == 1
+        walk = report.open_walks[0]
+        assert walk.node_ids == ("MIN_1", "S1", "MIN_2")
+        assert walk.n_edges == 2
+        assert report.n_odd == 2
+
+    def test_a_bridge_inside_a_bigger_group_keeps_the_ring(self) -> None:
+        """The bridge is a cut, not a ring: a real ring in the group survives.
+
+        MAX_A's group is a closed four-edge ring on MIN_1/MIN_2 through S1/S2,
+        plus a dangling saddle S3 whose two minima are odd. The bridge pairs
+        those two, so the group yields the ring AND one open walk -- and the
+        ring's node list repeats nothing.
+        """
+        rows = [
+            _row("S1", "MIN_1", "descent", 0),
+            _row("S1", "MIN_2", "descent", 1),
+            _row("S2", "MIN_2", "descent", 0),
+            _row("S2", "MIN_1", "descent", 1),
+            _row("S3", "MIN_3", "descent", 0),
+            _row("S3", "MIN_4", "descent", 1),
+            *[_row(s, "MAX_A", "ascent", 0) for s in ("S1", "S2", "S3")],
+        ]
+        report = find_connection_loops(rows, "descent", cp_ids=["MAX_A"])
+
+        assert len(report.loops) == 1
+        loop = report.loops[0]
+        assert loop.n_edges == 4
+        assert set(loop.node_ids) == {"S1", "S2", "MIN_1", "MIN_2"}
+        assert len(set(loop.node_ids)) == len(loop.node_ids)
+        assert len(report.open_walks) == 1
+        assert report.open_walks[0].node_ids == ("MIN_3", "S3", "MIN_4")

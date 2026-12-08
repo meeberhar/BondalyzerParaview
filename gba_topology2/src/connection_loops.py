@@ -50,13 +50,32 @@ decompose the whole graph. It groups the edges by the CP their saddle feeds (the
 opposite kind's target) and walks each group on its own, which is the
 decomposition the field itself defines.
 
-A saddle lies between TWO extrema of the enclosing polarity, and its two
+Which CPs a branch belongs between -- the cyclic rule
+-----------------------------------------------------
+A k = 2 saddle lies between TWO extrema of the enclosing polarity, and its two
 branches of the opposite kind name both. Its ``kind`` branches are the
 separatrices that form the boundary those two extrema share, so they are grouped
 under EACH of them: the per-CP edge sets overlap, and that overlap is the
-geometry rather than a bug. A saddle with no target of the opposite kind feeds
-nothing, and its branches are reported as unassigned rather than forced into a
-ring.
+geometry rather than a bug.
+
+That statement is exact only for k = 2. An index -3 saddle is a CROSS: four
+ascent ports and four descent ports interleaved 90 deg apart, feeding four
+maxima and four minima. Grouping all four of its descent separatrices under all
+four maxima gives every maximum the same eight-edge graph, which peels into
+2-edge lens loops and open walks -- the rings of a cross saddle are not four
+copies of one graph.
+
+The fix is the cyclic order. A saddle's separatrices leave it in a circle, and
+the branch at port ``i`` bounds exactly the two sectors between port ``i - 1``
+and port ``i + 1``. So a branch's owners are the targets of its two ADJACENT
+branches of the opposite kind, read round the circle -- which is what
+:func:`_saddle_circles` and :func:`_adjacent_owners` compute from each row's
+``port_azimuth_deg``. For k = 2 the two neighbours ARE the two opposite
+branches, so the k = 2 behaviour is reproduced exactly, and a row with no port
+azimuth (a snapshot saved before the field existed) falls back to it.
+
+A saddle with no target of the opposite kind feeds nothing, and its branches are
+reported as unassigned rather than forced into a ring.
 """
 
 from __future__ import annotations
@@ -412,8 +431,17 @@ class _Graph:
     def nodes_of(self, edge_ids: Sequence[int], start: str) -> list[str]:
         """Node sequence of the trail starting at ``start`` and taking ``edge_ids``.
 
+        Virtual edges are bridges between two odd nodes, and they carry no entry
+        in :attr:`edges` -- a negative index there is Python's wrap-around, which
+        silently reads the LAST real edge and reports a step that never happened.
+        A saddle whose two descent branches land on two minima that are each
+        otherwise alone in the group is exactly that shape: the bridge joins those
+        two minima, the wrap invents a self-loop at the saddle, and the report
+        shows a one-edge "ring" of a single saddle plus a truncated walk. The
+        bridge's endpoints are known exactly, so read them from the pairing.
+
         Args:
-            edge_ids: Consecutive edge indices.
+            edge_ids: Consecutive edge indices; virtual edges appear as negatives.
             start: An endpoint of ``edges[edge_ids[0]]``.
 
         Returns:
@@ -422,8 +450,12 @@ class _Graph:
         nodes = [start]
         cur = start
         for eid in edge_ids:
-            e = self.edges[eid]
-            nxt = e.target_id if cur == e.saddle_id else e.saddle_id
+            if eid < 0:
+                u, v = self.virtual[-1 - eid]
+                nxt = v if cur == u else u
+            else:
+                e = self.edges[eid]
+                nxt = e.target_id if cur == e.saddle_id else e.saddle_id
             nodes.append(nxt)
             cur = nxt
         return nodes
@@ -582,11 +614,23 @@ def find_connection_loops(
     edges = connection_edges(targets, kind)
     # saddle id -> the CP it feeds, read from the OPPOSITE kind's targets.
     feeds = _feeds_map(targets, "ascent" if kind == "descent" else "descent")
+    # The cyclic order, when the rows carry port azimuths. It refines `feeds`
+    # branch by branch; a saddle without azimuths keeps the k = 2 answer.
+    circles = _saddle_circles(targets)
 
     groups: dict[str, list[ConnectionEdge]] = {}
     unassigned: list[ConnectionEdge] = []
     for e in edges:
-        owners = feeds.get(e.saddle_id) or ()
+        saddle_circle = circles.get(e.saddle_id)
+        if saddle_circle is not None:
+            circle = saddle_circle.get((kind, e.branch_index))
+            owners = (
+                ()
+                if circle is None
+                else _adjacent_owners(circle, (kind, e.branch_index), kind)
+            )
+        else:
+            owners = feeds.get(e.saddle_id) or ()
         if not owners:
             unassigned.append(e)
         for owner in owners:
@@ -672,6 +716,11 @@ def _feeds_map(targets: Sequence[Any], other_kind: str) -> dict[str, tuple[str, 
     the descending separatrix of a saddle between maxima M and M' is precisely
     the boundary M and M' share.
 
+    This is the k = 2 rule, and it is the fallback: it is exact when a saddle
+    has two branches of each kind, and over-broad for a higher-order saddle,
+    which is why :func:`_saddle_circles` supersedes it whenever the port
+    azimuths are available.
+
     A saddle with no target of ``other_kind`` feeds nothing and gets no entry;
     the caller reports its branches as unassigned.
     """
@@ -684,6 +733,113 @@ def _feeds_map(targets: Sequence[Any], other_kind: str) -> dict[str, tuple[str, 
             continue
         votes.setdefault(str(_get(row, "saddle_id", "")), set()).add(str(target))
     return {s: tuple(sorted(t)) for s, t in votes.items() if t}
+
+
+@dataclass(frozen=True)
+class _CircleBranch:
+    """One targeted branch, positioned on its saddle's circle."""
+
+    branch_index: int
+    kind: str
+    target_id: str
+    azimuth_deg: float
+
+
+def _saddle_circles(
+    targets: Sequence[Any],
+) -> dict[str, dict[tuple[str, int], tuple[_CircleBranch, ...]]]:
+    """``saddle id -> (branch key -> the saddle's branches in cyclic order)``.
+
+    A saddle's separatrices leave it in CYCLIC order, and the ring a given
+    extremum owns is bounded by the branches that leave toward it. So the
+    extrema a branch's edge belongs between are named by its two NEIGHBOURS on
+    the circle, not by every branch of the opposite kind. For a k = 2 saddle the
+    two neighbours ARE the two opposite branches, so this reproduces
+    :func:`_feeds_map` exactly; for a k = 4 saddle (an index -3 point, four
+    maxima and four minima) it is the difference between each maximum's ring
+    taking the two descent separatrices that bound it and taking all four, which
+    is what makes the four rings of a cross saddle close.
+
+    The circle is built from BOTH kinds, so ascent and descent azimuths
+    interleave on one common reference. Rows without a port azimuth -- a
+    snapshot saved before the field existed, a degenerate port -- are skipped,
+    and a saddle left with no circle falls back to the k = 2 rule.
+
+    Args:
+        targets: The vertex-target rows, BOTH kinds.
+
+    Returns:
+        Per saddle id, a mapping from ``(kind, branch_index)`` to that saddle's
+        targeted branches sorted by azimuth. Saddles with no positioned branch
+        are absent.
+    """
+    by_saddle: dict[str, list[_CircleBranch]] = {}
+    for row in targets:
+        row_kind = _get(row, "kind")
+        if row_kind not in KINDS:
+            continue
+        target = _get(row, "target_id")
+        if not target:
+            continue
+        azimuth = _get(row, "port_azimuth_deg")
+        if azimuth is None:
+            continue
+        by_saddle.setdefault(str(_get(row, "saddle_id", "")), []).append(
+            _CircleBranch(
+                branch_index=int(_get(row, "branch_index", 0) or 0),
+                kind=str(row_kind),
+                target_id=str(target),
+                azimuth_deg=float(azimuth),
+            )
+        )
+    return {
+        saddle: {(b.kind, b.branch_index): circle for b in circle}
+        for saddle, circle in (
+            (s, tuple(sorted(v, key=lambda b: (b.azimuth_deg, b.kind, b.branch_index))))
+            for s, v in by_saddle.items()
+        )
+    }
+
+
+def _adjacent_owners(
+    circle: Sequence[_CircleBranch],
+    self_key: tuple[str, int],
+    kind: str,
+) -> tuple[str, ...]:
+    """The CPs named by the opposite-kind branches adjacent to one branch.
+
+    Walking each way round the circle from ``self_key`` and stopping at the
+    first branch of the opposite kind is what makes the rule survive a missing
+    target: a branch that designates nothing bounds no ring, so the walk passes
+    it and takes the next one that does. A saddle whose circle holds only one
+    polarity names nothing.
+
+    Args:
+        circle: The saddle's targeted branches in cyclic order.
+        self_key: ``(kind, branch_index)`` of the branch whose owners are wanted.
+        kind: The kind of that branch; owners come from the other kind.
+
+    Returns:
+        The adjacent targets, sorted and de-duplicated. Empty when the circle
+        has no opposite-kind branch with a target.
+    """
+    n = len(circle)
+    pos = next(
+        (i for i, b in enumerate(circle) if (b.kind, b.branch_index) == self_key),
+        None,
+    )
+    if pos is None or n < 2:
+        return ()
+    owners: set[str] = set()
+    for step in (-1, 1):
+        j = (pos + step) % n
+        for _ in range(n):
+            b = circle[j]
+            if b.kind != kind:
+                owners.add(b.target_id)
+                break
+            j = (j + step) % n
+    return tuple(sorted(owners))
 
 
 def summarize_connection_loops(
