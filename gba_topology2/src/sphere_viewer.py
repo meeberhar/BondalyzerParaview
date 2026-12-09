@@ -901,6 +901,23 @@ def classify_basin_connection(
     }
 
 
+def _format_available_atoms(found: list[tuple[int, str]]) -> str:
+    """Render discovered ``(atom_number, symbol)`` pairs as an ordered list.
+
+    Sorted by atom number, so the list reads ``C4, C8, C9, C10`` and not the
+    alphabetical ``C10, C4, C8, C9`` a string sort would give.
+
+    Args:
+        found: Pairs of atom number and element symbol, duplicates allowed.
+
+    Returns:
+        Comma-separated labels such as ``"C4, C8, H26"``, or ``"none"``.
+    """
+    if not found:
+        return "none"
+    return ", ".join(f"{symbol}{number}" for number, symbol in sorted(set(found)))
+
+
 def _parse_aux_radius(aux: dict[str, Any]) -> float | None:
     """Read an authoritative sphere radius from a zone's auxiliary metadata.
 
@@ -935,6 +952,12 @@ def extract_atom_sphere_mesh(
     and display. An isolated atom centred on the origin yields center ~ 0, so
     the pipeline is unchanged for it.
 
+    A .plt describes the whole molecule but carries sphere data only for the
+    atoms the analysis reached, so ``target_atom_num`` must name one of those.
+    A zone whose ``Aux AtomNumber`` is missing or unparsable is skipped rather
+    than read as atom 1: attributing an unlabelled sphere to the first atom of
+    the molecule analyses the wrong atom in silence.
+
     Args:
         plt_path: Path to the .plt file.
         target_atom_num: Atom number (1-based index).
@@ -945,6 +968,12 @@ def extract_atom_sphere_mesh(
         its distance from the origin, the sphere radius and where that radius
         came from ("metadata" = the zone's Aux SphereRadius, "fitted" = the
         mean centre-relative vertex distance).
+
+    Raises:
+        FileNotFoundError: If the .plt file does not exist.
+        RuntimeError: If the requested atom has no sphere zone. The message
+            lists the atoms the file does carry data for, because "atom 1 is
+            missing" is only actionable once you know what is present.
     """
     abs_plt = os.path.abspath(plt_path)
     if not os.path.exists(abs_plt):
@@ -961,34 +990,48 @@ def extract_atom_sphere_mesh(
     sphere_poly: vtkPolyData | None = None
     atom_symbol = "C"
     atom_aux: dict[str, Any] = {}
+    # Atoms of every sphere zone in the file, collected while matching so a miss
+    # can report what *is* available without a second pass over the file.
+    available: list[tuple[int, str]] = []
 
     for entry in gba_meta:
         ztype = entry.get("zone_type")
         block_idx = entry.get("block_index")
         if block_idx is None:
             continue
+        if ztype != "AtomSphereData":
+            continue
         poly = gba_mb.GetBlock(int(block_idx))
         if not isinstance(poly, vtkPolyData) or poly.GetNumberOfPoints() == 0:
             continue
 
-        atom_nr = entry.get("atom_number", 1)
+        raw_atom_nr = entry.get("atom_number", "")
         try:
-            atom_nr = int(atom_nr)
+            atom_nr = int(str(raw_atom_nr).strip())
         except (ValueError, TypeError):
-            atom_nr = 1
+            # No usable AtomNumber: this sphere belongs to no identified atom.
+            continue
+
+        symbol = str(entry.get("atom_type", "C") or "?")
+        available.append((atom_nr, symbol))
 
         if atom_nr != target_atom_num:
             continue
 
-        if ztype == "AtomSphereData":
-            sphere_poly = poly
-            atom_symbol = entry.get("atom_type", "C")
-            atom_aux = dict(entry.get("aux", {}))
-            break
+        sphere_poly = poly
+        atom_symbol = symbol
+        atom_aux = dict(entry.get("aux", {}))
+        break
 
     if sphere_poly is None:
+        detail = (
+            f"the atoms it does carry data for are: {_format_available_atoms(available)}"
+            if available
+            else "the file carries no AtomSphereData zones at all"
+        )
         raise RuntimeError(
-            f"Could not find AtomSphereData for Atom #{target_atom_num} in {plt_path}"
+            f"Atom #{target_atom_num} has no AtomSphereData in {plt_path}: "
+            f"{detail}. Choose one of those atoms."
         )
 
     # Discover condensed surface fields

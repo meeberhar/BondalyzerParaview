@@ -126,6 +126,13 @@ class FixtureSpec:
     source_name: str
     zone_names: tuple[str, ...]
     description: str
+    extracted_zone_names: tuple[str, ...] | None = None
+    """Zone names the converter is expected to *extract*.
+
+    Defaults to ``zone_names``. Set it when the fixture slices zones the GBA
+    converter deliberately ignores (an ``Atoms`` zone is not a basin surface),
+    so ``verify_fixture`` checks the parse without demanding a block per zone.
+    """
 
 
 #: The fixtures the repository's tests depend on.
@@ -138,6 +145,32 @@ FIXTURES: tuple[FixtureSpec, ...] = (
             "Atom #1 (C1) scalar-field sphere from ethene4.plt: 995 nodes, "
             "1986 FETRIANGLE elements, 15 condensed fields. Drives the "
             "sphere_viewer parameter load/export tests."
+        ),
+    ),
+    FixtureSpec(
+        output=FIXTURE_ROOT / "arwen_atoms4_26_spheres.plt",
+        source_name="arwen.plt",
+        zone_names=("C 4 Sphere", "H 26 Sphere"),
+        description=(
+            "Two atom spheres (C4, H26) from arwen.plt, whose 33-atom molecule "
+            "has only 6 analysed atoms. The pair reproduces the real defect in "
+            "a committed file: a multi-atom dataset with a numbering gap and NO "
+            "atom #1, so a viewer that assumes atom 1 exists fails here exactly "
+            "as it fails on the full dataset. Drives the atom-inventory tests."
+        ),
+    ),
+    FixtureSpec(
+        output=FIXTURE_ROOT / "arwen_atoms_only.plt",
+        source_name="arwen.plt",
+        zone_names=("Atoms (B)", "Atoms (C)", "Atoms (H)"),
+        # The GBA converter deliberately ignores Atoms zones, so the fixture
+        # parses to zero extracted blocks while still declaring 33 atoms.
+        extracted_zone_names=(),
+        description=(
+            "The three Atoms zones of arwen.plt (1 B + 11 C + 21 H = the whole "
+            "33-atom molecule) and no sphere zones: a molecule that has been "
+            "described but never analysed. Drives the 'no AtomSphereData zones "
+            "at all' path of the atom inventory and the sphere lookup."
         ),
     ),
 )
@@ -544,7 +577,12 @@ def generate(
     else:
         spec.output.write_bytes(payload)
 
-    verify_fixture(spec.output, spec.zone_names)
+    expected = (
+        spec.zone_names
+        if spec.extracted_zone_names is None
+        else spec.extracted_zone_names
+    )
+    verify_fixture(spec.output, expected)
     return spec.output, len(payload), spec.output.stat().st_size
 
 

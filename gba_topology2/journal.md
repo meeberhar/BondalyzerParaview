@@ -7556,3 +7556,117 @@ and cross-system. Two known sharp edges, both deliberate:
 * A foreign overlay is accepted on ANY dataset. The warning is the mitigation; a
   hard refusal would block the legitimate stretched-crystal case, which is
   indistinguishable from the nonsense case without knowing the physics.
+
+## The viewer never asked the file which atoms it has
+
+`arwen.plt` killed `sphere_viewer` at launch:
+
+```
+RuntimeError: Could not find AtomSphereData for Atom #1 in .../arwen.plt
+```
+
+`Pd_06_10k_rotated_system.plt` opens fine, so the file looked corrupt. It is not.
+
+### The two numbers the code conflated
+
+A Bondalyzer `.plt` describes the WHOLE molecule and the ANALYSED SUBSET, and
+they are not the same size. Header scan of arwen (917 zones):
+
+```
+   421  CondensedBasinSphere      6  AtomSphereData      <-- analysed
+   411  CondensedBasinSurface     3  Atoms               <-- the molecule
+     1  CriticalPoints Nuclear    (NumCriticalPoints='33')
+
+AtomSphereData: 'C 4'(4) 'B 33'(33) 'C 10'(10) 'C 9'(9) 'H 26'(26) 'C 8'(8)
+Atoms zones:    Atoms (B) 1 + Atoms (C) 11 + Atoms (H) 21 = 33 atoms
+AtomIntegratedTotals: atom:4;atom:33;atom:10;atom:9;atom:26;atom:8   (same six)
+```
+
+33 atoms, 6 analysed. Atom 1 is C1 (`InferredBonds` name it: `C1-H17`, `C1-C7`)
+and was never analysed. `--atom` defaults to the literal `1`, so the viewer asked
+for a sphere that does not exist.
+
+Every dataset in the corpus is single-sphere with the atom numbered 1 -- Pd,
+Pd_06_10K, Pd_20K, the rotated systems, ethene through ethene5 -- so the default
+matched by luck everywhere it had ever been run. arwen is the first partially
+analysed multi-atom file anyone opened.
+
+### The fix is a question, not a fallback
+
+The tempting repair is a better default: pick the first atom that HAS a sphere.
+That leaves the viewer unable to say what is available, and leaves the operator
+guessing atom numbers. So discovery is a real step:
+
+`gba_topology2/src/atom_inventory.py` asks the file what it has, and everything
+downstream -- the CLI default, the error message, the viewer's atom selector --
+answers from that list.
+
+**Discovery is header-only, deliberately.** The obvious implementation,
+`extract_gba_zones_from_plt(..., include_atom_spheres=True)`, parses the data of
+EVERY zone: on arwen that is a 2.1 GB read dominated by 832 basin zones, to learn
+something the header states in six lines. `read_plt_zone_headers` calls
+`parse_tecplot_header` and stops; the whole 2.1 GB inventory takes 3.2 s.
+
+### The silent coercion, found on the same line
+
+The old match loop read:
+
+```python
+atom_nr = entry.get("atom_number", 1)
+try:
+    atom_nr = int(atom_nr)
+except (ValueError, TypeError):
+    atom_nr = 1
+```
+
+`plt_gba_to_vtm` defaults `atom_number` to `""`, and `int("")` raises, so a sphere
+zone with no `Aux AtomNumber` was relabelled **atom 1** and analysed as the first
+atom of the molecule. No dataset in the corpus has an unlabelled sphere zone, so
+this has never fired -- which is exactly why it is worth fixing while the area is
+open. An unlabelled sphere is now skipped: it belongs to no identified atom, and
+a wrong answer delivered silently is worse than no answer.
+
+### Fixtures: the corpus has one multi-atom file, and it is 2.1 GB
+
+`tests/fixtures/plt/arwen_atoms4_26_spheres.plt` (2.5 MB) slices C4 and H26 out of
+arwen: a numbering gap with **no atom 1**, so the arwen failure is reproducible in
+a file git tracks. 2.5 MB, not the 144 KB of the ethene4 fixture, because arwen's
+spheres are 10 080 nodes each and a slice cannot drop variables.
+
+`tests/fixtures/plt/arwen_atoms_only.plt` (18 KB) is the other half: the three
+`Atoms` zones, 33 declared atoms, zero analysed. Without it, "this file has been
+described but never analysed" is a message no test can reach. It needs a new
+`FixtureSpec.extracted_zone_names=()` -- the GBA converter deliberately ignores
+`Atoms` zones, so the fixture parses to zero blocks while declaring a whole
+molecule.
+
+### Files
+
+* `gba_topology2/src/atom_inventory.py` -- new, pure, no VTK: `AnalyzedAtom`,
+  `read_plt_zone_headers`, `atoms_from_zone_headers`, `discover_analyzed_atoms`,
+  `describe_analyzed_atoms`, `format_atom_table`.
+* `gba_topology2/src/sphere_viewer.py` -- `extract_atom_sphere_mesh` skips
+  unlabelled zones and raises with the available atoms; `_format_available_atoms`
+  sorts by atom number, not alphabetically (`C10` before `C4` reads as broken).
+* `tools/make_plt_fixture.py` -- two `FixtureSpec` entries, and
+  `extracted_zone_names` for fixtures whose zones the converter ignores.
+* `tests/test_atom_inventory.py` (20), `tests/test_sphere_viewer_atom_lookup.py` (9).
+
+### Validation
+
+* `uv run pytest tests/test_atom_inventory.py tests/test_sphere_viewer_atom_lookup.py
+  tests/test_make_plt_fixture.py`: 48 passed.
+* `uv run ruff format` / `ruff check gba_topology2 tests tools`: clean.
+* `uv run mypy gba_topology2 tests tools`: no issues in 98 files.
+* Against the real file: `discover_analyzed_atoms("arwen.plt")` returns
+  `C4, C8, C9, C10, H26, B33` in 3.2 s; the old call raises
+  `Atom #1 has no AtomSphereData in ...: the atoms it does carry data for are:
+  C4, H26. Choose one of those atoms.`
+
+### Open
+
+Discovery exists; nothing uses it yet. Next: the CLI (`--atom` resolved against
+the inventory, `--list-atoms`) and the viewer's atom selector as its first
+control. The full 33-atom roster stays out of scope -- the `Atoms` zones carry
+`NumAtoms` per element group and no per-atom index, so numbering the whole
+molecule means reading the `nuclear_cp` point ordering, which is its own unit.
