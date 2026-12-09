@@ -96,7 +96,13 @@ from gba_topology2.src.basin_overlay import (
     LEVEL_GEODESIC,
     LEVEL_REFINED,
     LEVEL_SMOOTHED,
+    BoundaryOverlay,
     default_overlay_path,
+    list_overlays,
+    overlay_from_dict,
+    overlay_summary,
+    overlay_to_dict,
+    read_overlay,
     write_overlay,
 )
 from gba_topology2.src.basin_vertex import (
@@ -589,6 +595,40 @@ def resolve_export_level(l1_on: bool, l2_on: bool) -> int:
     if l1_on and l2_on:
         return LEVEL_SMOOTHED
     return LEVEL_REFINED if l1_on else LEVEL_GEODESIC
+
+
+#: The suffix :func:`~gba_topology2.src.basin_overlay.list_overlays` matches,
+#: minus the ``.json`` the viewer's ``accept`` filter shows.
+OVERLAY_LIBRARY_SUFFIX = ".overlay.json"
+
+
+def overlay_library_rows(plt_path: str, paths: Sequence[str]) -> list[dict[str, str]]:
+    """Turn overlay file paths into the import dropdown's rows.
+
+    A file beside the ``.plt`` is named ``<stem>_<name>.overlay.json``, where
+    ``<name>`` is what the operator typed at export time. The dropdown shows
+    that name and carries the absolute path, because the path is what the
+    import reads and the name is what the operator recognises.
+
+    Args:
+        plt_path: The ``.plt`` whose stem prefixes every companion overlay.
+        paths: Absolute overlay paths, e.g. from
+            :func:`~gba_topology2.src.basin_overlay.list_overlays`.
+
+    Returns:
+        ``{"title": name, "value": path}`` rows, in the order given (which is
+        the library's name-then-mtime order, so the newest of two same-named
+        overlays is last).
+    """
+    stem = os.path.splitext(os.path.basename(str(plt_path)))[0]
+    prefix = f"{stem}_"
+    rows: list[dict[str, str]] = []
+    for path in paths:
+        label = os.path.basename(str(path))
+        if label.startswith(prefix) and label.endswith(OVERLAY_LIBRARY_SUFFIX):
+            label = label[len(prefix) : -len(OVERLAY_LIBRARY_SUFFIX)]
+        rows.append({"title": label, "value": str(path)})
+    return rows
 
 
 # basin v11 -- the two gate constants, one per polarity, and the colour each
@@ -2927,6 +2967,26 @@ def run_sphere_viewer(
     state.overlay_last_exported_path = ""
     state.overlay_export_summary = ""
     state.overlay_export_error = ""
+    # Boundary Overlay IMPORT. `overlay_library` is the dropdown's content: the
+    # overlays that sit beside the open .plt, as {title, value} rows keyed by
+    # absolute path. It is a snapshot of a directory listing, so it is refreshed
+    # on demand (the button) and after an export -- a watcher on the field would
+    # rescan the disk on every slider move. `active_overlay` is the imported
+    # overlay flattened to JSON-safe dicts, which is what the drawer's
+    # provenance line and the renderer both read; None means "nothing loaded".
+    # The path and summary are the confirmation chip, the error a failed read.
+    # None of these feed the Morse pipeline, so none are in DEFAULT_UI_STATE.
+    state.overlay_library = []
+    state.overlay_import_path = None
+    state.active_overlay = None
+    state.overlay_last_imported_path = ""
+    state.overlay_import_summary = ""
+    state.overlay_import_error = ""
+    # The "Import Overlay" dialog, mirroring load_dialog_open /
+    # load_dialog_file: the file is picked in the browser and uploaded, so an
+    # overlay from anywhere can be loaded without the server knowing its path.
+    state.overlay_dialog_open = False
+    state.overlay_dialog_file = None
 
     # Cached in memory for 3D picking ray-cast
     runtime_cps: list[CriticalPoint] = []
@@ -2954,6 +3014,12 @@ def run_sphere_viewer(
     # else, so "export the critical points on screen" has no source without
     # them. Rebuilt with every launch pass, which is where it is assigned.
     runtime_seeds: list[SaddleLaunchSeed] = []
+    # The imported boundary overlay, as the parsed object. `state.active_overlay`
+    # is its JSON-safe twin for the drawer; the renderer needs the dataclasses
+    # (typed rings, per-ring refinement level), and a dataclass cannot live in
+    # trame state. It survives every field change by design -- that is the whole
+    # point of the feature -- and is replaced only by another import or a clear.
+    runtime_overlay: BoundaryOverlay | None = None
     # Basin Step 4: the vertex-target table, kept as objects (not the flattened UI
     # dicts) because _emit_vertex_arcs needs the arc polylines.
     runtime_vertex_targets: list[VertexTarget] = []
@@ -5662,7 +5728,6 @@ def run_sphere_viewer(
             POLARITY_TO_KIND,
             OverlaySources,
             overlay_from_sources,
-            overlay_summary,
             saddle_row,
         )
 
@@ -5738,6 +5803,134 @@ def run_sphere_viewer(
         ) as exc:
             state.overlay_export_error = str(exc)
             print(f"[sphere_viewer] Boundary overlay export failed: {exc}")
+        # A successful write changes the library beside the .plt, so refresh the
+        # dropdown here rather than making the operator re-open it to find the
+        # file they just made.
+        refresh_overlay_library()
+
+    @ctrl.add("refresh_overlay_library")
+    def refresh_overlay_library() -> None:
+        """Rescan the directory beside the .plt for overlay files.
+
+        The result is the import dropdown's content: one row per
+        ``<stem>_*.overlay.json``, labelled by the name the operator gave it at
+        export time and valued by its absolute path. An unreadable file is
+        skipped with a printed warning -- a library entry that cannot be parsed
+        must not hide the entries that can.
+        """
+        try:
+            plt_path = str(session.plt_path or "")
+            paths = list_overlays(plt_path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[sphere_viewer] Overlay library scan failed: {exc}")
+            state.overlay_library = []
+            return
+        state.overlay_library = overlay_library_rows(plt_path, paths)
+
+    @ctrl.add("open_overlay_dialog")
+    def open_overlay_dialog() -> None:
+        """Open the "Import Overlay" dialog.
+
+        The library is rescanned on open, and any earlier error is cleared, so
+        the dialog never shows a stale listing or a stale complaint.
+        """
+        refresh_overlay_library()
+        state.overlay_import_error = ""
+        state.overlay_dialog_open = True
+
+    @ctrl.add("close_overlay_dialog")
+    def close_overlay_dialog() -> None:
+        """Close the "Import Overlay" dialog without importing anything."""
+        state.overlay_dialog_open = False
+        state.overlay_dialog_file = None
+
+    @ctrl.add("import_boundary_overlay")
+    def import_boundary_overlay(path: str = "") -> None:
+        """Load a boundary overlay and make it the layer on screen.
+
+        Two routes, mirroring "Load Parameters": ``path`` names a file from the
+        library beside the .plt, and with no ``path`` the browser-uploaded file
+        from the dialog is used -- which is how an overlay written on one
+        machine lands on another. The parsed overlay replaces any current one;
+        it is NOT merged, because two boundaries drawn in the same colours are
+        not readable and the operator's mental model is "the rho basins", one at
+        a time.
+
+        Args:
+            path: Absolute path of an ``.overlay.json`` from the library, or
+                empty to import the file chosen in the dialog.
+        """
+        nonlocal runtime_overlay
+        try:
+            if path:
+                overlay = read_overlay(str(path))
+                resolved = os.path.abspath(str(path))
+            else:
+                uploaded = _state_dict(state.overlay_dialog_file, "overlay_dialog_file")
+                content = _uploaded_file_content(uploaded)
+                if content is None:
+                    raise ValueError("No overlay file was chosen")
+                overlay = overlay_from_dict(json.loads(content.decode("utf-8")))
+                resolved = str(uploaded.get("name", "") or "(uploaded file)")
+            runtime_overlay = overlay
+            state.active_overlay = overlay_to_dict(overlay)
+            state.overlay_last_imported_path = resolved
+            state.overlay_import_summary = overlay_summary(overlay)
+            state.overlay_import_error = ""
+            state.overlay_dialog_open = False
+            state.overlay_dialog_file = None
+            print(f"[sphere_viewer] Boundary overlay loaded from: {resolved}")
+            print(state.overlay_import_summary)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
+            # The overlay is left as it was: a failed import must not blank the
+            # layer the operator is looking at.
+            state.overlay_import_error = str(exc)
+            print(f"[sphere_viewer] Boundary overlay import failed: {exc}")
+
+    @ctrl.add("import_overlay_from_upload")
+    def import_overlay_from_upload() -> None:
+        """Import the file chosen in the "Import Overlay" dialog.
+
+        The zero-argument form of :func:`import_boundary_overlay` -- the dialog's
+        button must not be able to pass a path.
+        """
+        import_boundary_overlay()
+
+    @ctrl.add("import_overlay_from_library")
+    def import_overlay_from_library() -> None:
+        """Import the overlay chosen in the library dropdown.
+
+        A thin wrapper so the button can pass no arguments: the path lives in
+        ``state.overlay_import_path``, and the dropdown's rows are absolute paths.
+        """
+        selected = str(state.overlay_import_path or "").strip()
+        if not selected:
+            state.overlay_import_error = (
+                "Pick an overlay from the list first, or use "
+                '"Import from File..." to choose one from anywhere'
+            )
+            return
+        import_boundary_overlay(selected)
+
+    @ctrl.add("clear_boundary_overlay")
+    def clear_boundary_overlay() -> None:
+        """Drop the imported overlay and its actors.
+
+        The confirmation chip and summary are kept -- they describe the last
+        import, and "what did I just load?" is a fair question after clearing.
+        """
+        nonlocal runtime_overlay
+        runtime_overlay = None
+        state.active_overlay = None
+        state.overlay_import_error = ""
 
     @ctrl.add("load_parameters")
     def load_parameters(params_path: str = "") -> None:
@@ -8706,6 +8899,108 @@ def run_sphere_viewer(
                             ):
                                 pass
 
+                        # ---- Import ------------------------------------------------
+                        # The mirror of Export, and the mirror of "Load Parameters":
+                        # a file beside the .plt is picked by NAME from the library,
+                        # and a file from anywhere else is uploaded by the browser.
+                        v3.VDivider(classes="mt-4 mb-3")
+                        html.Div(
+                            "Import a boundary that was computed on another field "
+                            "and draw it on top of this one. The overlay is stored "
+                            "as directions from the nucleus, so it lands on the "
+                            "sphere you are looking at; it needs the same crystal "
+                            "ORIENTATION, which a stretch along z preserves.",
+                            classes="text-caption text-medium-emphasis mb-2 font-italic",
+                        )
+                        with html.Div(classes="d-flex align-center ga-1 mb-2"):
+                            v3.VSelect(
+                                label="Overlay library",
+                                items=("overlay_library",),
+                                item_value="value",
+                                item_title="title",
+                                v_model=("overlay_import_path", None),
+                                density="compact",
+                                variant="outlined",
+                                hide_details=True,
+                                classes="flex-grow-1",
+                            )
+                            v3.VBtn(
+                                icon=True,
+                                prepend_icon="mdi-refresh",
+                                size="small",
+                                variant="text",
+                                density="compact",
+                                click=ctrl.refresh_overlay_library,
+                                tooltip=(
+                                    "Rescan the directory beside the .plt for "
+                                    "<stem>_*.overlay.json files"
+                                ),
+                            )
+                        with html.Div(
+                            classes="d-flex align-center ga-1 mb-2",
+                            v_if="overlay_library.length === 0",
+                        ):
+                            html.Span(
+                                "No overlays beside this .plt yet. Export one, "
+                                "or import from a file.",
+                                classes="text-caption text-grey",
+                            )
+                        with html.Div(classes="d-flex align-center ga-1 mb-2"):
+                            v3.VBtn(
+                                "Import",
+                                prepend_icon="mdi-content-import",
+                                click=ctrl.import_overlay_from_library,
+                                variant="tonal",
+                                density="compact",
+                                color="teal",
+                                classes="flex-grow-1",
+                            )
+                            v3.VBtn(
+                                "From File...",
+                                prepend_icon="mdi-file-upload-outline",
+                                click=ctrl.open_overlay_dialog,
+                                variant="tonal",
+                                density="compact",
+                                color="teal",
+                                classes="flex-grow-1",
+                            )
+                            v3.VBtn(
+                                "Clear",
+                                prepend_icon="mdi-close-circle-outline",
+                                click=ctrl.clear_boundary_overlay,
+                                variant="text",
+                                density="compact",
+                                color="grey",
+                                v_if="active_overlay",
+                            )
+
+                        with html.Div(
+                            v_if="overlay_last_imported_path", classes="mt-2"
+                        ):
+                            v3.VChip(
+                                "Loaded: {{ overlay_last_imported_path }}",
+                                size="x-small",
+                                color="teal",
+                                classes="font-mono",
+                            )
+                        with html.Div(v_if="overlay_import_error", classes="mt-2"):
+                            v3.VAlert(
+                                "{{ overlay_import_error }}",
+                                type="error",
+                                variant="tonal",
+                                density="compact",
+                            )
+                        with html.Div(v_if="overlay_import_summary", classes="mt-2"):
+                            with html.Pre(
+                                "{{ overlay_import_summary }}",
+                                classes="text-caption font-mono pa-2",
+                                style=(
+                                    "background: rgba(127,127,127,0.12);"
+                                    " white-space: pre-wrap; border-radius: 4px;"
+                                ),
+                            ):
+                                pass
+
                 # Inspector Card: Selected Catastrophe
                 with v3.VCard(
                     v_if="selected_catastrophe",
@@ -8916,6 +9211,19 @@ def run_sphere_viewer(
                 ),
             )
             v3.VBtn(
+                "Import Overlay",
+                prepend_icon="mdi-layers-import",
+                click=ctrl.open_overlay_dialog,
+                variant="tonal",
+                density="compact",
+                color="teal",
+                tooltip=(
+                    "Draw a saved basin-boundary overlay (boundaries + critical "
+                    "points) on top of the field being displayed, from the "
+                    "library beside the .plt or from any file"
+                ),
+            )
+            v3.VBtn(
                 "Reset Defaults",
                 prepend_icon="mdi-restore",
                 click=ctrl.reset_defaults,
@@ -8994,6 +9302,58 @@ def run_sphere_viewer(
                         density="compact",
                         color="info",
                         click=ctrl.confirm_load_parameters,
+                    )
+
+        # Import Overlay dialog: the browser-side half of the import. The
+        # library dropdown can only name files beside the open .plt; this is how
+        # an overlay written on another machine, or in another directory, gets
+        # here. The bytes are uploaded, so the server never needs the path.
+        with v3.VDialog(v_model=("overlay_dialog_open", False), max_width="640"):
+            with v3.VCard():
+                with v3.VCardTitle(classes="text-subtitle-1 font-weight-bold"):
+                    html.Span("Import Boundary Overlay")
+                v3.VDivider()
+                with v3.VCardText(classes="pt-3"):
+                    html.Div(
+                        'Choose an overlay (.overlay.json) written by "Export '
+                        'Overlay". Its basin boundaries and critical points are '
+                        "drawn on the sphere you are looking at, on whatever "
+                        "field is displayed. The source orientation must match.",
+                        classes="text-caption text-medium-emphasis mb-3",
+                    )
+                    v3.VFileInput(
+                        label="Overlay file",
+                        v_model=("overlay_dialog_file", None),
+                        accept=".json",
+                        prepend_icon="mdi-file-code-outline",
+                        density="compact",
+                        variant="outlined",
+                        show_size=True,
+                        truncate_length=40,
+                        hide_details=True,
+                        __properties=["accept"],
+                    )
+                    with html.Div(v_if="overlay_import_error", classes="mt-3"):
+                        v3.VAlert(
+                            "{{ overlay_import_error }}",
+                            type="error",
+                            variant="tonal",
+                            density="compact",
+                        )
+                with v3.VCardActions():
+                    v3.VSpacer()
+                    v3.VBtn(
+                        "Cancel",
+                        variant="text",
+                        density="compact",
+                        click=ctrl.close_overlay_dialog,
+                    )
+                    v3.VBtn(
+                        "Import",
+                        variant="tonal",
+                        density="compact",
+                        color="teal",
+                        click=ctrl.import_overlay_from_upload,
                     )
 
     # Optional startup restore. The snapshot may name a different file, atom

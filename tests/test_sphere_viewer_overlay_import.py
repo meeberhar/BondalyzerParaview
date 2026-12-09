@@ -1,0 +1,332 @@
+"""Tests for the viewer's boundary-overlay import.
+
+Two halves, for two reasons:
+
+* :func:`gba_topology2.src.sphere_viewer.overlay_library_rows` is a pure
+  function, so it is tested directly -- the label the dropdown shows is the
+  name the operator typed at export time, and getting the prefix/suffix strip
+  wrong produces a library of unreadable filenames.
+* the actions themselves live in a closure that needs a render window, so
+  their wiring is checked structurally against the module source: the state
+  keys the drawer binds to must exist, the import must be reachable from both
+  routes (library path and browser upload), and a failed read must not blank
+  the overlay already on screen.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+from typing import Any
+
+import pytest
+
+from gba_topology2.src.basin_overlay import (
+    BoundaryOverlay,
+    OverlayCP,
+    OverlayRing,
+    overlay_from_dict,
+    overlay_summary,
+    overlay_to_dict,
+    read_overlay,
+    write_overlay,
+)
+from gba_topology2.src.sphere_viewer import overlay_library_rows
+
+_VIEWER_SOURCE = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "gba_topology2"
+    / "src"
+    / "sphere_viewer.py"
+)
+
+
+def _viewer_action(name: str) -> ast.FunctionDef:
+    """The ``def name`` anywhere in the viewer module."""
+    tree = ast.parse(_VIEWER_SOURCE.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"{name} is not defined in the viewer")
+
+
+def _overlay(name: str = "rho_basins") -> BoundaryOverlay:
+    """A one-ring, three-CP overlay: the smallest thing that round-trips."""
+    ring = OverlayRing(
+        enclosed_id="E-MAX_MC1",
+        enclosed_polarity="maximum",
+        node_ids=("E-MAX_MC1", "E-SAD_MS1"),
+        edge_ids=("SAD_1[0]", "SAD_1[1]"),
+        unit_points=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+    )
+    cps = (
+        OverlayCP("E-MAX_MC1", "maximum", (1.0, 0.0, 0.0), value=2.0),
+        OverlayCP("E-MIN_MN1", "minimum", (-1.0, 0.0, 0.0), value=0.1),
+        OverlayCP("E-SAD_MS1", "saddle", (0.0, 0.0, 1.0), net_index=-1),
+    )
+    return BoundaryOverlay(
+        name=name,
+        rings=(ring,),
+        cps=cps,
+        source_center=(0.0, 0.0, 3.0),
+        source_radius=12.5,
+        source_plt_path="/data/Pd.plt",
+        source_atom_number=1,
+        source_atom_symbol="Pd",
+        source_field="Electron Density",
+    )
+
+
+class TestOverlayLibraryRows:
+    """The dropdown's content, built from a directory listing."""
+
+    def test_the_companion_prefix_is_stripped_to_the_operator_name(self) -> None:
+        rows = overlay_library_rows(
+            "/data/Pd_06_10k.plt",
+            ["/data/Pd_06_10k_rho_basins.overlay.json"],
+        )
+
+        assert rows == [
+            {
+                "title": "rho_basins",
+                "value": "/data/Pd_06_10k_rho_basins.overlay.json",
+            }
+        ]
+
+    def test_the_path_is_what_the_import_reads(self) -> None:
+        """The label is for the human; the value must be the full path.
+
+        A row keyed by the bare name would import the wrong file the moment
+        two datasets in one directory have an overlay of the same name.
+        """
+        rows = overlay_library_rows(
+            "/data/Pd.plt",
+            ["/data/Pd_a.overlay.json", "/data/Pd_b.overlay.json"],
+        )
+
+        assert [r["value"] for r in rows] == [
+            "/data/Pd_a.overlay.json",
+            "/data/Pd_b.overlay.json",
+        ]
+
+    def test_the_order_of_the_library_is_preserved(self) -> None:
+        """``list_overlays`` sorts by name then mtime; newest must stay last."""
+        rows = overlay_library_rows(
+            "/data/Pd.plt",
+            ["/data/Pd_old.overlay.json", "/data/Pd_new.overlay.json"],
+        )
+
+        assert [r["title"] for r in rows] == ["old", "new"]
+
+    def test_a_foreign_filename_is_kept_whole(self) -> None:
+        """A file that does not follow the convention still has to be pickable.
+
+        An overlay copied in from another dataset has a stem this ``.plt`` does
+        not share; stripping a prefix it never had would be fine, and renaming
+        it in the list would hide it.
+        """
+        rows = overlay_library_rows("/data/Pd.plt", ["/data/other_rho.overlay.json"])
+
+        assert rows[0]["title"] == "other_rho.overlay.json"
+
+    def test_an_empty_library_is_an_empty_list(self) -> None:
+        """A viewer with no overlays must open normally, not error."""
+        assert overlay_library_rows("/data/Pd.plt", []) == []
+
+
+class TestOverlayStateKeys:
+    """The drawer binds to these; an unset key is a half-drawn card."""
+
+    KEYS = (
+        "overlay_library",
+        "overlay_import_path",
+        "active_overlay",
+        "overlay_last_imported_path",
+        "overlay_import_summary",
+        "overlay_import_error",
+        "overlay_dialog_open",
+        "overlay_dialog_file",
+    )
+
+    def test_every_bound_key_is_initialised(self) -> None:
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+
+        for key in self.KEYS:
+            assert f"state.{key} =" in source, f"{key} is never initialised"
+
+    def test_the_import_keys_are_not_pipeline_controls(self) -> None:
+        """An import is a layer, not a recompute trigger.
+
+        Watching these would rebuild the Morse pipeline when the operator
+        picks a file, and putting them in ``DEFAULT_UI_STATE`` would write the
+        overlay's geometry into the params snapshot -- which is the artifact
+        the overlay feature exists to replace.
+        """
+        from gba_topology2.src.params_schema import DEFAULT_UI_STATE
+
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+        watched = source.split("def on_param_change")[0]
+        trigger_line = [
+            line for line in watched.splitlines() if "state.change(" in line
+        ]
+        joined = "".join(trigger_line)
+
+        for key in self.KEYS:
+            assert key not in DEFAULT_UI_STATE, f"{key} is a pipeline control"
+            assert f'"{key}"' not in joined, f"{key} is a recompute trigger"
+
+
+class TestImportAction:
+    """Both routes, and the failure contract."""
+
+    def test_the_library_route_reads_the_file_from_disk(self) -> None:
+        action = _viewer_action("import_boundary_overlay")
+        names = {
+            call.func.id
+            for call in ast.walk(action)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+
+        assert "read_overlay" in names, "the by-name route is missing"
+        assert "overlay_from_dict" in names, "the upload route is missing"
+
+    def test_the_upload_route_reuses_the_parameter_upload_helper(self) -> None:
+        """One upload implementation, so the chunked-content quirk is handled once."""
+        action = _viewer_action("import_boundary_overlay")
+        names = {
+            call.func.id
+            for call in ast.walk(action)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+
+        assert "_uploaded_file_content" in names
+
+    def test_the_parsed_overlay_is_kept_outside_trame_state(self) -> None:
+        """The renderer needs the dataclasses; the drawer needs JSON-safe dicts.
+
+        ``state.active_overlay`` is the flattened twin. If the object itself
+        were the only copy, the renderer would have to re-parse the document on
+        every field change, and a re-parse is a second validation path -- the
+        drift this feature cannot afford.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+
+        assert "runtime_overlay: BoundaryOverlay | None = None" in source
+        action = _viewer_action("import_boundary_overlay")
+        assigned = {
+            target.attr
+            for stmt in ast.walk(action)
+            if isinstance(stmt, ast.Assign)
+            for target in stmt.targets
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+        }
+        assert "active_overlay" in assigned
+        assert "runtime_overlay" not in assigned, "runtime_overlay is not a state key"
+
+    def test_a_failed_import_leaves_the_current_overlay_in_place(self) -> None:
+        """A bad file must not blank the layer on screen.
+
+        The except block writes only the error string. If it also cleared
+        ``runtime_overlay``, one typo'd upload would destroy the comparison the
+        operator was in the middle of making.
+        """
+        action = _viewer_action("import_boundary_overlay")
+        for handler in ast.walk(action):
+            if not isinstance(handler, ast.ExceptHandler):
+                continue
+            writes = {
+                target.attr
+                for stmt in ast.walk(handler)
+                if isinstance(stmt, ast.Assign)
+                for target in stmt.targets
+                if isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+            }
+            assert writes == {"overlay_import_error"}, writes
+            assert "runtime_overlay" not in {
+                node.id
+                for node in ast.walk(handler)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            }
+
+    def test_the_clear_action_drops_the_layer(self) -> None:
+        action = _viewer_action("clear_boundary_overlay")
+        text = ast.unparse(action)
+
+        assert "runtime_overlay = None" in text
+        assert "state.active_overlay = None" in text
+
+    def test_the_library_is_rescanned_after_an_export(self) -> None:
+        """The file the operator just wrote must appear without a reopen."""
+        action = _viewer_action("export_boundary_overlay")
+        names = {
+            call.func.id
+            for call in ast.walk(action)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+
+        assert "refresh_overlay_library" in names
+
+    def test_the_library_scan_survives_an_unreadable_directory(self) -> None:
+        """An overlay library is optional; a scan failure is not a crash."""
+        action = _viewer_action("refresh_overlay_library")
+        handlers = list(ast.walk(action))
+
+        assert any(isinstance(h, ast.ExceptHandler) for h in handlers)
+
+    def test_the_dialog_button_cannot_smuggle_a_path(self) -> None:
+        """The upload route is the zero-argument form, deliberately.
+
+        ``import_boundary_overlay(path)`` trusts ``path`` completely -- it is
+        the library route, whose values come from a server-side listing. A
+        browser widget bound to it directly would let a crafted payload read
+        any JSON file the server can reach, so the dialog gets the wrapper.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+        dialog = source.split('html.Span("Import Boundary Overlay")')[1]
+
+        assert "ctrl.import_overlay_from_upload" in dialog
+        assert "ctrl.import_boundary_overlay" not in dialog
+        assert "import_overlay_from_upload" in _VIEWER_SOURCE.read_text(
+            encoding="utf-8"
+        )
+
+
+class TestOverlayDocumentRoundTrip:
+    """The document the import parses, exercised without a viewer."""
+
+    def test_a_written_overlay_reads_back_as_the_same_summary(self) -> None:
+        overlay = _overlay()
+        text = json.dumps(overlay_to_dict(overlay))
+        parsed = json.loads(text)
+
+        assert overlay_summary(overlay) == overlay_summary(overlay_from_dict(parsed))
+
+    def test_the_document_is_json_safe(self) -> None:
+        """``state.active_overlay`` is trame state; a tuple of tuples is not."""
+        payload: dict[str, Any] = overlay_to_dict(_overlay())
+        json.dumps(payload)
+
+        assert all(
+            isinstance(ring["unit_points"][0], list) for ring in payload["rings"]
+        )
+
+    def test_a_file_written_by_the_cli_imports(self, tmp_path: pathlib.Path) -> None:
+        """The writer the export uses and the reader the import uses agree."""
+        path = tmp_path / "Pd_rho.overlay.json"
+        write_overlay(_overlay(), path)
+
+        assert read_overlay(path).name == "rho_basins"
+
+    def test_a_non_unit_radial_file_is_rejected(self) -> None:
+        """The one silent failure mode: world coordinates read as directions.
+
+        A ring of world points drawn as radials shrivels onto the sphere and
+        looks like a plausible picture of the wrong geometry.
+        """
+        payload = overlay_to_dict(_overlay())
+        payload["rings"][0]["unit_points"] = [[12.5, 0.0, 0.0], [0.0, 12.5, 0.0]]
+
+        with pytest.raises(ValueError, match="UNIT radials"):
+            overlay_from_dict(payload)

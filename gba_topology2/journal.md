@@ -7089,3 +7089,99 @@ drawn in Step 4.
 * Step 3 is the import: by name from `list_overlays()` beside the `.plt`, and by
   browser upload, with the validation errors surfaced the way
   `params_load_error` is.
+
+---
+
+## Basin boundary overlays, Step 3: the import, and the two routes it needs
+
+**Branch:** `main` · **Files:** `sphere_viewer.py`, `tests/test_sphere_viewer_overlay_import.py`
+
+Export makes a file. This step makes the viewer *read one back and draw it*,
+which is the half the feature exists for: tune the rho basins once, then toggle
+them over Shape Index, over tau, over the stretched crystal.
+
+### Two routes, because "beside the .plt" is not everywhere
+
+The plan named both, and the reason they are both needed is concrete. A file
+beside the open `.plt` is a library entry the operator names --
+`list_overlays()` scans for `<stem>_*.overlay.json`, the dropdown shows the
+`<name>` they typed at export time, the row's *value* is the absolute path.
+That covers "the basins I made this morning on this dataset".
+
+It cannot cover "the basins I made on the laptop, on a copy of the dataset in
+`~/scratch`". For that the dialog uploads the bytes, reusing
+`_uploaded_file_content` -- the same helper "Load Parameters" uses, including
+its chunked-content quirk, so there is one implementation of "a browser handed
+us a file".
+
+### The overlay is not a pipeline control
+
+Every import key (`overlay_library`, `overlay_import_path`, `active_overlay`,
+`overlay_last_imported_path`, `overlay_import_summary`, `overlay_import_error`,
+and the two dialog keys) is absent from `DEFAULT_UI_STATE` and from the
+`@state.change` watched list. Watching them would rebuild the whole Morse
+pipeline when the operator picks a file; putting them in the snapshot would
+write the overlay's geometry into the params file, which is the artifact this
+feature exists to replace. A test pins both absences.
+
+`state.active_overlay` is the overlay flattened by `overlay_to_dict` -- JSON-safe
+for trame, and the drawer's provenance line reads it. The *object* lives in
+`runtime_overlay`, beside the other runtime caches: the renderer needs the
+dataclasses (typed rings, per-ring refinement level), and a dataclass cannot
+live in trame state. Keeping both means the renderer never re-parses a document
+on a field change -- a re-parse would be a second validation path, and a second
+validation path is a place for the two to disagree.
+
+### A failed import must not blank the screen
+
+The `except` block writes `state.overlay_import_error` and nothing else. It does
+not touch `runtime_overlay`: one typo'd upload destroying the comparison in
+progress is a worse failure than a stale layer. A test asserts the handler's
+writes are *exactly* `{overlay_import_error}`, so the contract cannot erode.
+
+### The upload button is a wrapper, on purpose
+
+`import_boundary_overlay(path)` is the library route, and it trusts `path`
+completely -- the value came from a server-side directory listing. Binding that
+action directly to a browser widget would let a crafted payload name any JSON
+file the server can read. The dialog therefore calls
+`import_overlay_from_upload()`, the zero-argument form, which can only read the
+uploaded bytes. A test asserts the dialog's markup names the wrapper and *not*
+the parameterised action.
+
+### The library is refreshed, not watched
+
+`refresh_overlay_library()` runs when the dialog opens and at the end of a
+successful export, so the file just written is immediately pickable. A watcher
+would rescan the disk on every slider move.
+
+### Verified headlessly
+
+Probe: `files/overlay-probe/probe_viewer_import.py`, run against the index -3
+snapshot. The export wrote 12 rings / 128 connections / 66 CPs; the library
+listed `probe_import`; the by-name import loaded it back with the same counts
+and the source field recorded; the chunked upload route loaded the same bytes;
+`{not json` and a file of world coordinates both produced an error *with the
+loaded layer intact*; "no file chosen" said so; clear dropped it to `None`.
+
+### Files
+
+* `gba_topology2/src/sphere_viewer.py` -- `overlay_library_rows()` (module
+  level, so the label stripping is testable without a render window), the
+  import/clear/refresh actions, `runtime_overlay`, the import half of the
+  Boundary Overlay card, the "Import Overlay" toolbar button, and the upload
+  dialog.
+* `tests/test_sphere_viewer_overlay_import.py` -- 19 tests: the library rows,
+  the state-key contract, the actions' wiring (structural, as the param-trigger
+  guard does), and the document round trip including the unit-norm rejection.
+
+### Open
+
+* Nothing is *drawn* yet. Step 4 appends `_emit_boundary_overlay()` to
+  `_refresh_basin_overlays` and adds `show_overlay_max/min/cps` to BOTH
+  `BASIN_ONLY_TOGGLES` and the watched list -- the coarse_ridge_curves lesson
+  says a toggle in one and not the other draws nothing.
+* The active overlay name is still not recorded in the params snapshot. It
+  should be, so a snapshot reproduces the layers on screen; that is a
+  `params_schema` change and belongs with Step 5, where the overlay has to
+  survive a field change.
