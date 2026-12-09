@@ -6843,3 +6843,134 @@ and that is a genuine finding, not a defect of this module: its Step 3 table
 carries 30 `occluded` ascent branches, an occluded branch designates no vertex, and
 a graph with holes in it has open walks. Before this change the same holes were
 being reported as extra rings.
+
+---
+
+## 2026-12-09 — Basin boundary overlays: a layer that is loaded, not computed
+
+### The problem
+
+The viewer computes the ring of connections around every extremum, refines it
+with the field (level 1), smooths it (level 2) -- and throws all of it away the
+moment the field selector changes. Switching from *Electron Density* to *Shape
+Index* re-runs the whole Morse pipeline against the new field, so the
+charge-density basins disappear exactly when the operator wants them: tuned once
+on the field that defines them, then toggled on over every other field of the
+set, and over the same crystal after it has been stretched along z.
+
+The feature is therefore not "export a mesh". It is a new kind of thing in the
+viewer: **a layer that is loaded, not computed**. Step 1 of a six-step plan
+(`plan.md` in the session folder) builds the artifact and a headless CLI; the
+viewer's export/import/draw steps come next.
+
+### The frame contract: unit radials, and nothing else
+
+Every stored coordinate is a **unit radial in the centred atom frame**,
+`(p - centre) / ||p - centre||`. Rendering is always
+
+    world = unit * R_target + centre_target
+
+using the centre and radius of the sphere *being drawn*, never the ones recorded
+in the file. That one choice covers all three use cases at once: same system and
+different field (identical placement, because R and the centre are unchanged),
+stretched crystal (the overlay lands on the new sphere in the same orientation),
+and a different atom offset (the centre comes from the mesh, not the file).
+
+**The contract it rests on: the target sphere is oriented the same way as the
+source.** Directions are stored with no frame attached, so a rotated crystal
+would need a rotation the file does not carry. Deliberate -- a rotation matrix is
+a knob that can be set wrong, and the use case (stretch a cubic cell along z,
+recompute the fields) preserves the axes. The source centre and radius ARE
+recorded, as provenance and as the data a reader needs to verify the radials.
+
+### Why the radials are validated on read
+
+A file of *world* coordinates read as unit radials draws a ring shrivelled onto
+the unit sphere: a plausible picture of the wrong geometry. That is the one
+failure mode of this design that would not announce itself, so
+`overlay_from_dict` and `place_points` both refuse any point whose norm is not 1
+to `UNIT_NORM_TOL = 1e-6`. Cheap check, catastrophic failure prevented.
+
+### The level rule is per ring and all-or-nothing
+
+A ring is level 2 when *every* one of its edges has a smoothed curve, else level
+1 when every edge has a refined path, else level 0 from the ring's own polyline.
+That mirrors the viewer, where level 2 REPLACES level 1 rather than decorating
+it. The level is recorded per ring, not per overlay, because a ring with one
+missing smoothed edge is a level-1 ring living in a level-2 file, and the file
+says so.
+
+### Two CP sources, two frames -- the asymmetry that will bite you
+
+`BasinCenter.position` is a **world** point, so `cp_from_row(row, centre)`
+subtracts the centre. `SaddleLaunchSeed.saddle_position` is **already centred**,
+so `saddle_cp(row)` takes the radial about the origin. Passing either through the
+other's builder silently puts the CPs on the wrong side of the sphere.
+
+Saddles are not in `basin_centers` at all -- that table is extrema only. They come
+from `ctx.seeds + ctx.unverified_seeds`, de-duplicated by id. Their index is
+`1 - fold_order`, which is the convention the Euler sum closes on: fold 2 is -1,
+a monkey saddle -2, and the merged index -3 saddle carries `fold_order = 4`.
+
+### The string that glues the geometry together
+
+`RefinedConnection.label == ConnectionEdge.edge_id == f"{saddle_id}[{branch_index}]"`.
+A ring's `edge_ids` select the refined/smoothed paths that draw it; that shared
+string is the entire join. `SmoothedConnection` carries no identity at all, so
+level 2 is built by zipping it positionally against the refined list, and a
+length mismatch returns `{}` -- i.e. the whole overlay falls back to level 1
+rather than drawing a smoothed curve on the wrong ring.
+
+Ring concatenation drops the shared joints (the saddle one path ends at IS the
+next path's start) and the duplicated closing point, so endpoints are not
+repeated -- the same convention as `node_ids`/`edge_ids`.
+
+### The headless replay contract
+
+`build_context(load_params_from_dict(full_payload), plt_path=..., atom_num=...,
+field_name=..., selection=payload["selection"])` then
+`run_stages(ctx, stop_after="refine")`. Passing `payload["params"]` instead of
+the full payload **silently skips reduction and bridging**: you get 92 fold-2
+saddles, no `E-SAD_MS*` ids, and an overlay of a topology that was never on
+screen. `stage_refine` runs level 1 AND 2 for both polarities unconditionally,
+which is why stopping there fills everything the exporter needs.
+
+A crossed connection matrix refuses the export outright
+(`check_connections(...).loops is None` -> `RuntimeError`) with the viewer's own
+words: a ring on a crossed matrix is the boundary of a field that cannot exist.
+
+### Empirical results
+
+`Pd_06_10k_-3saddle_params.json`, maximum basins: 12 rings, all level 2, 128
+connections, 0 geodesic fallbacks, 66 CPs (12 max / 26 min / 28 saddle). Every
+ring lists the cross saddles where the index -3 fix put them, e.g. `E-SAD_MS25`
+in `MAX_440` and `MAX_446`. `--polarity both` adds the 26 minimum rings;
+`--level 1` and `--level 0` reproduce the same rings with 112 and 240 points per
+10-edge ring, which is the point-density cost of the levels.
+
+`Pd_06_10k_rotated_dissociated_params.json` behaves as the loop work predicted:
+9 rings, 2 geodesic fallbacks, and `HOLES: 3 extremum/extrema own no ring:
+MAX_440, MAX_443, MAX_446` -- the three maxima whose ascent branches are
+occluded in that snapshot. The exporter reports the holes instead of hiding
+them, because an overlay of that system is a picture of a field whose tiling has
+gaps.
+
+### Files
+
+* `gba_topology2/src/basin_overlay.py` -- the format. Pure: numpy and stdlib
+  only, no VTK, no trame, so a headless reader can use it and the contract is
+  testable without a viewer.
+* `gba_topology2/export_overlay.py` -- the CLI, and `overlay_from_context()`, the
+  shared entry the viewer's export button will call so headless and viewer
+  output cannot drift apart.
+* `tests/test_basin_overlay.py` -- 53 tests over the frame contract, the level
+  fallback, the ring assembly, the read-time validation, and the round trip.
+
+### Open
+
+* The active overlay name is deliberately NOT recorded in the params snapshot
+  yet; a snapshot restores fields and toggles, and whether it should also
+  restore "which overlay was on screen" is a Step 4/5 question.
+* Steps 2-6: viewer export, import (by name from `list_overlays()` beside the
+  `.plt`, and by browser upload), the actors, surviving a field change, and the
+  cross-system comparison.

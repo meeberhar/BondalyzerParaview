@@ -88,6 +88,8 @@ The application will start at: **http://localhost:8080/**
 | `BondalyzerParaView/plt_gba_to_vtm.py` | Extract and convert GBA basin patches |
 | `inspect_plt.py`, `inspect_plt2.py` | Tools for examining Tecplot file structure |
 | `gba_topology2/src/data_paths.py` | Resolve where input data lives (`../Data`, `BONDALYZER_PLT_DIR`) and where derived files go (beside the `.plt`) |
+| `gba_topology2/src/basin_overlay.py` | Basin boundary overlay format: boundary rings + effective critical points as unit radials, exportable and re-importable over any field |
+| `gba_topology2/export_overlay.py` | Headless overlay exporter (`--params <snapshot> --name <name> --polarity ...`) that writes the `<stem>_<name>.overlay.json` beside the `.plt` |
 | `tools/make_plt_fixture.py` | Slice committed test fixtures out of the research `.plt` files |
 | `tests/fixtures/` | Committed test inputs — the only data files tracked by git |
 
