@@ -7314,3 +7314,125 @@ Getting the probe to fire the watcher took three tries and is worth recording:
   a saved session restores its layer.
 * Step 6: the stretched crystal, and documenting the orientation contract where
   the operator will read it.
+
+---
+
+## Basin boundary overlays, Step 5: the layer survives every field, and the snapshot records it
+
+**Branch:** `main` · **Files:** `sphere_viewer.py`, `params_schema.py`, `params_loader.py`, `tests/test_sphere_viewer_overlay_import.py`, `tests/test_sphere_viewer_params_export.py`
+
+This is the step the feature was asked for, and it needed almost no new
+geometry: the overlay is not pipeline output, so the work is proving that and
+making a saved session reproduce the layer.
+
+### The overlay is not a pipeline cache
+
+`runtime_overlay` lives beside the runtime caches but is cleared by nothing in
+`update_topology` -- not with `runtime_vertex_targets`, not with
+`runtime_connection_refined`. A test asserts both halves: the overlay is absent
+from the rebuild, and the caches that ARE cleared are still named there (so the
+assertion cannot be satisfied by the rebuild forgetting to clear anything).
+
+### The snapshot records the layer's PATH, not its geometry
+
+`overlay_last_imported_path` joins `PARAM_CONTEXT_STRING_KEYS` next to
+`selected_field` -- data-dependent, supplied at runtime, absent from
+`DEFAULT_UI_STATE`. The split is the whole design:
+
+* **in the snapshot:** which `.overlay.json` was loaded, and which of the three
+  switches were on. That is a record of the picture.
+* **not in the snapshot:** the ring coordinates. They live in the overlay file,
+  which has its own `overlay_schema_version`. A params file that copied them
+  would give one boundary two sources of truth.
+
+`PARAM_OPTIONAL_STRING_KEYS` is new: context strings a snapshot may omit.
+`selected_field` must always be present -- a snapshot that does not name its
+field is not reproducible -- but an overlay is optional, so absence means "no
+layer". Every snapshot written before this feature keeps loading, which the
+probe confirms by reading a hand-made v17 file with the key removed.
+
+### The restore plan carries it, and the order matters
+
+`RestorePlan.overlay_path` is resolved by `resolve_restore_plan`, and the key is
+**popped out of `controls`**. Pushing it through `controls` would set the
+confirmation chip without loading anything -- a snapshot that claims a layer it
+never drew, which is the worst kind of record.
+
+`apply_restore_plan` loads the layer **after** `update_field()`: the rebuild
+re-emits the field's own arcs, so a layer drawn before it is drawn under a scene
+about to be replaced, and the operator sees the basins appear and vanish. A
+snapshot naming no overlay **clears** the current layer -- leaving the previous
+session's basins on screen is a picture of nothing.
+
+`import_boundary_overlay(..., switches_from_file=False)` is the restore path.
+The snapshot's switch values are the record of what was on screen; the file's
+content is not. A session saved showing only minimum rings comes back showing
+only minimum rings, even though the file also contains maximum rings.
+
+### The card names the field that drew the line
+
+The provenance line now prints the source `.plt`, atom, symbol and **field** --
+the fact that matters most, because the overlay is by definition drawn on a
+*different* field. It deliberately does NOT dereference `active_overlay.stats.*`:
+a template reading `stats.levels.level_0` blanks its whole card body on a
+hand-edited file with no stats section, and this drawer has already paid for
+that exact failure once. The counts and the level histogram are printed by the
+summary block, which is a plain string.
+
+### Verified on the real viewer
+
+Probe: `files/overlay-probe/probe_overlay_survive.py`, against the index -3
+snapshot. It fingerprints the overlay geometry (point counts and a weighted
+coordinate sum of the actual VTK points) and walks **all 14 fields**:
+
+```
+WALKING 14 FIELDS
+  Electron Density (condensed)              geometry_identical=True vis=111
+  V (condensed)                             geometry_identical=True vis=111
+  p shape index (condensed)                 geometry_identical=True vis=111
+  tau (condensed)                           geometry_identical=True vis=111
+  ... 14 of 14 identical, all three actors visible
+```
+
+Then the snapshot round trip:
+
+```
+  overlay path in snapshot: .../Pd_06_10k_rotated_system_probe_step5.overlay.json
+  switches: {'show_overlay_cps': True, 'show_overlay_max': True, 'show_overlay_min': False}
+  after clear: active= False
+  after load:  active= True
+  geometry restored identical: True
+  visibility (max,min,cp): 1 0 1   (expect 1 0 1 -- min was saved OFF)
+
+LOAD WITH NO OVERLAY PATH
+  active: False | visibility: 0 0 0
+
+LOAD A v17 SNAPSHOT (no overlay key at all)
+  load error: '' | active: False
+```
+
+The saved switches win over the file's content, the layer is cleared when the
+snapshot names none, and a pre-feature snapshot loads with no error.
+
+### Files
+
+* `gba_topology2/src/params_schema.py` -- `overlay_last_imported_path` in
+  `PARAM_CONTEXT_STRING_KEYS`, new `PARAM_OPTIONAL_STRING_KEYS`, the loader's
+  optional-key default, and `save_params_to_dict` reading context strings with a
+  `hasattr` fallback so a state predating the feature exports "no overlay".
+* `gba_topology2/src/params_loader.py` -- `RestorePlan.overlay_path`, resolved
+  and popped out of `controls`.
+* `gba_topology2/src/sphere_viewer.py` -- `switches_from_file`, the restore
+  hook (load after the rebuild, clear when absent), the full provenance line.
+* `tests/test_sphere_viewer_params_export.py` -- the export-coverage assertion
+  now states the rule from `PARAM_CONTEXT_STRING_KEYS` instead of the literal
+  `{"selected_field"}`, so a new context key does not require editing the test.
+* `tests/test_sphere_viewer_overlay_import.py` -- 9 new tests: the snapshot
+  membership, the optional-key load, the plan's path resolution, the
+  load-after-rebuild order, the saved-switches-win rule, the provenance fields,
+  the no-stats-dereference rule, and the not-a-pipeline-cache invariant.
+
+### Open
+
+Step 6: the stretched crystal, and the orientation contract written down where
+the operator will read it.

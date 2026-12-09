@@ -56,6 +56,11 @@ class RestorePlan:
         field_items: The field list recorded in the snapshot, used to check
             that the requested field actually exists.
         source_path: Absolute path of the snapshot file, for messages.
+        overlay_path: The ``.overlay.json`` the snapshot had loaded, or None
+            when it had none. A PATH, not geometry -- the layer's content stays
+            in its own file. A snapshot of an UPLOADED overlay records the bare
+            filename the browser reported, which this module cannot resolve; it
+            is passed through and the viewer reports that it could not.
     """
 
     plt_path: str | None
@@ -65,6 +70,7 @@ class RestorePlan:
     camera: CameraState | None = None
     field_items: list[dict[str, str]] = field(default_factory=list)
     source_path: str | None = None
+    overlay_path: str | None = None
 
     @property
     def requires_reload(self) -> bool:
@@ -183,6 +189,18 @@ def resolve_restore_plan(
 
     camera = _resolve_camera(params)
 
+    # The overlay is a LAYER, not a control: pushing its path through
+    # ``controls`` would set the confirmation chip without loading anything, so
+    # a snapshot would claim a layer it never drew. It is resolved here and
+    # loaded by the viewer.
+    raw_overlay = params.get("overlay_last_imported_path")
+    overlay_path = (
+        os.path.abspath(raw_overlay)
+        if isinstance(raw_overlay, str) and raw_overlay
+        else None
+    )
+    controls.pop("overlay_last_imported_path", None)
+
     return RestorePlan(
         plt_path=target_plt,
         atom_number=target_atom,
@@ -191,6 +209,7 @@ def resolve_restore_plan(
         camera=camera,
         field_items=field_items,
         source_path=source_path,
+        overlay_path=overlay_path,
     )
 
 

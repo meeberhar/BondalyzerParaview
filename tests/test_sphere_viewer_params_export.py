@@ -27,6 +27,7 @@ import gba_topology2.src.sphere_viewer as sv
 from gba_topology2.src.basin_vertex import summarize_vertex_targets
 from gba_topology2.src.params_schema import (
     ARC_GRADIFY_STAT_KEYS,
+    PARAM_CONTEXT_STRING_KEYS,
     TRACE_CONNECTOR_STAT_KEYS,
     make_arc_gradify_stats,
     make_trace_connector_stats,
@@ -194,7 +195,10 @@ def test_export_covers_every_reactive_control() -> None:
     exported |= set(payload["params"]["strings"])
 
     assert wired <= exported
-    assert exported == set(DEFAULT_UI_STATE) | {"selected_field"}
+    # The context strings are the data-dependent controls (the field, the loaded
+    # overlay), so the rule is stated from the schema's own list rather than from
+    # a literal -- a new context key must not require editing this line.
+    assert exported == set(DEFAULT_UI_STATE) | set(PARAM_CONTEXT_STRING_KEYS)
 
 
 def test_export_types_match_widgets() -> None:

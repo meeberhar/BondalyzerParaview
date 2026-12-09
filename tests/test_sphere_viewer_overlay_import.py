@@ -514,3 +514,159 @@ class TestOverlayDrawing:
         overlay = {sv.OVERLAY_MAX_RGB, sv.OVERLAY_MIN_RGB}
 
         assert overlay.isdisjoint(live), overlay & live
+
+
+class TestOverlaySurvivesThePipeline:
+    """The layer is not pipeline output, and the snapshot records it as a layer."""
+
+    def test_the_loaded_overlay_path_is_a_snapshot_control(self) -> None:
+        """A saved session restores its layer.
+
+        The path is a CONTEXT string (data-dependent, like ``selected_field``),
+        not a control: what travels is which file was loaded, never the ring
+        coordinates, which stay in the overlay's own schema-versioned file.
+        """
+        from gba_topology2.src.params_schema import PARAM_CONTEXT_STRING_KEYS
+
+        assert "overlay_last_imported_path" in PARAM_CONTEXT_STRING_KEYS
+
+    def test_a_snapshot_without_the_key_still_loads(self) -> None:
+        """An overlay is optional, so its absence means "no layer".
+
+        Every snapshot written before this feature -- and every session that
+        never loaded one -- has nothing to say here. Refusing to read those
+        files would destroy the evidence they are, which is exactly what the
+        legacy-version rule in this schema exists to prevent.
+        """
+        from gba_topology2.src.params_schema import (
+            PARAM_OPTIONAL_STRING_KEYS,
+            PARAMS_SCHEMA_VERSION,
+            save_params_to_dict,
+        )
+
+        assert "overlay_last_imported_path" in PARAM_OPTIONAL_STRING_KEYS
+
+        class _State:
+            """A state object with every control EXCEPT the overlay path."""
+
+            def __init__(self, values: dict[str, Any]) -> None:
+                self.__dict__.update(values)
+                self.selected_field = "Electron Density (condensed)"
+
+        state = _State(_default_ui_state())
+        payload = save_params_to_dict(
+            state,
+            plt_path="Pd.plt",
+            atom_info={
+                "atom_name": "Pd1",
+                "atom_symbol": "Pd",
+                "field_items": [],
+            },
+            atom_num=1,
+        )
+
+        assert payload["schema_version"] == PARAMS_SCHEMA_VERSION
+        assert payload["params"]["strings"]["overlay_last_imported_path"] == ""
+
+    def test_the_restore_plan_carries_the_overlay_path(self) -> None:
+        """The plan resolves it; the viewer loads it.
+
+        Pushing the path through ``controls`` would set the confirmation chip
+        without loading anything, so a snapshot would claim a layer it never
+        drew -- the worst kind of record.
+        """
+        from gba_topology2.src.params_loader import resolve_restore_plan
+
+        plan = resolve_restore_plan(
+            {
+                "selected_field": None,
+                "overlay_last_imported_path": "/data/Pd_rho.overlay.json",
+                "show_overlay_max": True,
+            }
+        )
+
+        assert plan.overlay_path == "/data/Pd_rho.overlay.json"
+        assert "overlay_last_imported_path" not in plan.controls
+        assert plan.controls["show_overlay_max"] is True
+
+    def test_a_snapshot_with_no_overlay_resolves_to_none(self) -> None:
+        from gba_topology2.src.params_loader import resolve_restore_plan
+
+        plan = resolve_restore_plan({"overlay_last_imported_path": ""})
+
+        assert plan.overlay_path is None
+
+    def test_the_restore_loads_the_layer_after_the_rebuild(self) -> None:
+        """Order matters: the rebuild re-emits the field's arcs.
+
+        A layer drawn BEFORE ``update_field`` is drawn under a scene about to be
+        replaced, and the operator sees the basins appear and vanish. A snapshot
+        naming no overlay must also CLEAR the current layer -- leaving the
+        previous session's basins on screen is a picture of nothing.
+        """
+        action = _viewer_action("apply_restore_plan")
+        text = ast.unparse(action)
+
+        assert "update_field()" in text
+        assert text.index("update_field()") < text.index("plan.overlay_path")
+        assert "import_boundary_overlay(" in text
+        assert "clear_boundary_overlay()" in text
+
+    def test_a_restored_layer_keeps_the_snapshot_switch_values(self) -> None:
+        """The snapshot's switches are the record; the file's content is not.
+
+        A session saved with only the minimum rings showing must come back with
+        only the minimum rings showing, even though the file also contains
+        maximum rings.
+        """
+        action = _viewer_action("import_boundary_overlay")
+        text = ast.unparse(action)
+
+        assert "switches_from_file" in text
+        restore = _viewer_action("apply_restore_plan")
+        assert "switches_from_file=False" in ast.unparse(restore)
+
+    def test_the_card_names_the_field_that_drew_the_line(self) -> None:
+        """Provenance is the point of the card.
+
+        The overlay is drawn on a DIFFERENT field from the one that produced it;
+        a boundary on screen with no stated origin is a boundary the operator
+        cannot interpret.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+
+        assert "active_overlay.source.field" in source
+        assert "active_overlay.source.plt_path" in source
+        assert "active_overlay.source.atom_number" in source
+
+    def test_the_card_does_not_dereference_the_stats_section(self) -> None:
+        """A nested read on optional data blanks the whole card body.
+
+        The counts are printed by the summary block, which is a plain string.
+        ``stats.levels.level_0`` on a hand-edited file with no stats section
+        takes the card down with it -- the failure this drawer has paid for once.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+
+        assert "active_overlay.stats." not in source
+
+    def test_the_overlay_is_not_a_pipeline_cache(self) -> None:
+        """The layer lives OUTSIDE the caches the rebuild resets.
+
+        ``update_topology`` clears the vertex/refinement caches; if the overlay
+        were stored with them, switching field would drop it, which is the
+        behaviour the whole feature replaces.
+        """
+        topology = _viewer_action("update_topology")
+        text = ast.unparse(topology)
+
+        assert "runtime_overlay" not in text
+        for cleared in ("runtime_vertex_targets", "runtime_connection_refined"):
+            assert cleared in text, f"{cleared} is no longer cleared by a rebuild"
+
+
+def _default_ui_state() -> dict[str, Any]:
+    """The schema's own defaults, imported lazily to keep the module import light."""
+    from gba_topology2.src.params_schema import DEFAULT_UI_STATE
+
+    return dict(DEFAULT_UI_STATE)

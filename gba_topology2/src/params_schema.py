@@ -54,6 +54,7 @@ __all__ = [
     "PARAM_FLOAT_KEYS",
     "PARAM_LEGACY_SCHEMA_VERSIONS",
     "PARAM_METRIC_KEYS",
+    "PARAM_OPTIONAL_STRING_KEYS",
     "PARAM_STRING_KEYS",
     "RIDGE_PROBE_STAT_KEYS",
     "TRACE_CONNECTOR_STAT_KEYS",
@@ -472,7 +473,21 @@ if set(PARAM_BOOL_KEYS | PARAM_FLOAT_KEYS | PARAM_STRING_KEYS) != set(
 
 # Data-dependent string control, supplied at runtime (absent from
 # DEFAULT_UI_STATE), exported under params["strings"].
-PARAM_CONTEXT_STRING_KEYS: tuple[str, ...] = ("selected_field",)
+#
+# ``overlay_last_imported_path`` is the .overlay.json the operator loaded, and it
+# is a PATH, not geometry: the snapshot records which layer was on screen so a
+# saved session restores it, and the ring coordinates stay in the overlay file,
+# which has its own schema version. One boundary, one source of truth.
+PARAM_CONTEXT_STRING_KEYS: tuple[str, ...] = (
+    "selected_field",
+    "overlay_last_imported_path",
+)
+
+# Context strings a snapshot may omit. ``selected_field`` must always be present
+# -- a snapshot that does not name its field is not reproducible -- but an
+# overlay is optional, and a file written before the feature (or a session that
+# never loaded one) has nothing to say. Absent means "no layer", which is "".
+PARAM_OPTIONAL_STRING_KEYS: frozenset[str] = frozenset({"overlay_last_imported_path"})
 
 # Derived metric snapshots copied verbatim into the export. These are
 # pipeline outputs, not inputs: the loader returns them for diagnostics but
@@ -1014,7 +1029,11 @@ def save_params_to_dict(
         k: _coerce_str(k, getattr(state_like, k)) for k in sorted(PARAM_STRING_KEYS)
     }
     for key in PARAM_CONTEXT_STRING_KEYS:
-        strings[key] = _coerce_str(key, getattr(state_like, key))
+        # The optional context keys are read with a default: a state object that
+        # predates the overlay feature (a test double, an older caller) has no
+        # such attribute, and "no overlay loaded" is the honest reading.
+        value = getattr(state_like, key) if hasattr(state_like, key) else ""
+        strings[key] = _coerce_str(key, value)
 
     context: dict[str, Any] = {
         "plt_path": os.path.abspath(plt_path),
@@ -1135,6 +1154,9 @@ def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
                 # old observation reproducible instead of unreadable.
                 if key in DEFAULT_UI_STATE:
                     out[key] = DEFAULT_UI_STATE[key]
+                    continue
+                if key in PARAM_OPTIONAL_STRING_KEYS:
+                    out[key] = ""
                     continue
                 raise ValueError(
                     f"Params section '{name}' is missing '{key}' and no default exists"

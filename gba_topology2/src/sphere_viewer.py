@@ -5754,6 +5754,15 @@ def run_sphere_viewer(
             apply_camera(plan.camera)
 
         update_field()
+        # The overlay LAST, after the rebuild: the rebuild re-emits the field's
+        # own arcs, and a layer drawn before it is drawn under a scene that is
+        # about to be replaced. A snapshot that names no overlay clears the
+        # layer -- the file is a record of the whole picture, and leaving the
+        # previous session's basins on screen would be a picture of nothing.
+        if plan.overlay_path:
+            import_boundary_overlay(plan.overlay_path, switches_from_file=False)
+        elif runtime_overlay is not None:
+            clear_boundary_overlay()
 
     def load_params_from_file(path: str) -> None:
         """Load a parameter snapshot from disk and restore the viewer.
@@ -5998,7 +6007,9 @@ def run_sphere_viewer(
         state.overlay_dialog_file = None
 
     @ctrl.add("import_boundary_overlay")
-    def import_boundary_overlay(path: str = "") -> None:
+    def import_boundary_overlay(
+        path: str = "", switches_from_file: bool = True
+    ) -> None:
         """Load a boundary overlay and make it the layer on screen.
 
         Two routes, mirroring "Load Parameters": ``path`` names a file from the
@@ -6012,6 +6023,12 @@ def run_sphere_viewer(
         Args:
             path: Absolute path of an ``.overlay.json`` from the library, or
                 empty to import the file chosen in the dialog.
+            switches_from_file: Set the three display switches from what the file
+                contains. True for an operator-initiated import -- loading a
+                layer and seeing nothing is the inverse of "toggle draws
+                nothing". False when a params snapshot restores the layer,
+                because the snapshot's own switch values record what was on
+                screen and must win.
         """
         nonlocal runtime_overlay
         try:
@@ -6037,9 +6054,10 @@ def run_sphere_viewer(
             # maximum rings if it has them, minimum rings if it has them, the CP
             # glyphs always. The operator turns pieces off from there, and the
             # switches land in the next params snapshot.
-            state.show_overlay_max = bool(overlay.rings_of("maximum"))
-            state.show_overlay_min = bool(overlay.rings_of("minimum"))
-            state.show_overlay_cps = bool(overlay.cps)
+            if switches_from_file:
+                state.show_overlay_max = bool(overlay.rings_of("maximum"))
+                state.show_overlay_min = bool(overlay.rings_of("minimum"))
+                state.show_overlay_cps = bool(overlay.cps)
             _emit_boundary_overlay()
             request_view_update()
             print(f"[sphere_viewer] Boundary overlay loaded from: {resolved}")
@@ -9178,12 +9196,26 @@ def run_sphere_viewer(
                                 hide_details=True,
                                 classes="mb-1",
                             )
+                            # Provenance, in full: which file, which atom, WHICH
+                            # FIELD drew the line you are looking at, and which
+                            # refinement level the rings carry. The field is the
+                            # fact that matters most -- the overlay is drawn on a
+                            # DIFFERENT field, and a boundary on screen with no
+                            # stated origin is a boundary you cannot interpret.
                             html.Div(
                                 "Source: {{ active_overlay.source.atom_symbol }} "
-                                "atom {{ active_overlay.source.atom_number }} on "
+                                "atom {{ active_overlay.source.atom_number }} of "
+                                "{{ active_overlay.source.plt_path }} on field "
                                 "{{ active_overlay.source.field }}",
-                                classes="text-caption text-medium-emphasis",
+                                classes="text-caption text-medium-emphasis font-mono",
                             )
+                            # The counts and the refinement-level histogram are
+                            # printed by the summary block below, NOT dereferenced
+                            # here: a template that reads `stats.levels.level_0`
+                            # blanks its whole card body when a hand-edited file
+                            # has no stats section, which is a failure this drawer
+                            # has already paid for once. Only the guaranteed scalar
+                            # source fields are read above.
                         with html.Div(v_if="overlay_import_error", classes="mt-2"):
                             v3.VAlert(
                                 "{{ overlay_import_error }}",
