@@ -7720,3 +7720,98 @@ H26, B33. Choose one with --atom N, or run --list-atoms for the full table.
 
 `uv run pytest tests/test_sphere_viewer_atom_lookup.py`: 17 passed.
 `ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+
+## The atom selector is the first control, and one swap does all reloads
+
+The operator's requirement: "in the sphere viewer window the first option is to
+select the atom to view and analyze. This first option should list all the
+available atoms and allow the user to pick the one they want to work with."
+
+### The selector's list is the file's, not a constant
+
+`ViewerSession` gains `atom_items` (Vuetify `{title, value}` pairs, `C4 -> 4`)
+and `analyzed_atoms`. `build_viewer_session` fills them from
+`discover_analyzed_atoms`, so the dropdown on arwen reads
+`C4, C8, C9, C10, H26, B33` -- six entries for a 33-atom molecule, which is the
+truth. Values are **ints, not strings**: a string compares unequal to
+`session.atom_number`, so every selection -- including re-picking the current
+atom -- looks like a change and pays for a full file re-parse.
+
+Labels are `C4`, not `4`. An atom number alone is not a chemical identity, and
+the operator picks bonds and basins by element.
+
+### One swap, two entry points
+
+`apply_restore_plan` already knew how to swap a session: 14 field assignments
+plus re-pointing three mappers. That block is now `adopt_session(new_session)`,
+and the params-file path calls it.
+
+The duplication was the risk, not the work. The params path gained
+`state.plt_file_full` in the overlay work; an atom switch written as a second
+copy would not have got it, and the overlay card's cross-system warning would
+have flagged every overlay as foreign -- silently, on the new code path only.
+`test_apply_restore_plan_uses_the_shared_swap` pins the collapse.
+
+`adopt_session` writes `selected_atom`, which is the key the switch watches, so
+the write is suppression-guarded. Without the guard the handler re-enters itself
+and rebuilds the session a second time on the atom already loaded.
+
+### Why the switch is NOT routed through `on_param_change`
+
+`on_param_change` -> `update_field()` rebuilds the pipeline from the CURRENT
+mesh. On an atom switch the current mesh is the mesh being replaced: the
+watcher would redraw the old atom under the new atom's labels. The switch is its
+own `@state.change("selected_atom")` handler that builds a session, adopts it,
+then rebuilds.
+
+### Clearing: the ids, not just the actors
+
+`clear_analysis_visuals()` is shared by "Reset to Defaults" and the switch. It
+hides every overlay AND nulls `selected_cp`, `selected_cluster`,
+`selected_catastrophe`, `selected_basin_center`, `selected_saddle_id`.
+
+The ids matter more than the actors. They index the MESH that produced them; on
+a new sphere the same id names a different vertex, so a surviving selection
+highlights an unrelated feature and reads as a correct result about the wrong
+atom. Hiding an actor while its id stays live is worse than doing nothing -- the
+next toggle re-reveals it.
+
+The imported boundary overlay's LAYER survives (it is data the operator loaded,
+not a computed result); only its switches go off screen, matching
+`reset_defaults`.
+
+### A failed switch puts the dropdown back
+
+If `build_viewer_session` rejects the atom, the handler restores
+`state.selected_atom = session.atom_number` and logs. A dropdown showing an atom
+the viewer refused to load is a control that lies.
+
+### Verified on the real file
+
+`build_viewer_session("arwen.plt", 9)` builds in 8.7 s: atom `C9`, 14 condensed
+fields, selector `['C4', 'C8', 'C9', 'C10', 'H26', 'B33']`. The near-zero
+`center` is pre-existing (identical on `main`), not a regression.
+
+The viewer cannot be launched in this environment -- VTK's Cocoa render window
+throws in a headless session -- so the closure wiring is guarded at source level
+in the idiom the existing viewer suite already uses (`test_sphere_viewer_basin_groups`,
+`test_sphere_viewer_param_triggers`). The pure half (the inventory on the
+session) is tested by running it.
+
+### Files
+
+* `gba_topology2/src/sphere_viewer.py` -- `ViewerSession.atom_items` /
+  `.analyzed_atoms`, `adopt_session`, `clear_analysis_visuals`,
+  `on_atom_change`, the selector card as the first card.
+* `tests/test_sphere_viewer_atom_switch.py` -- 22 tests.
+
+### Validation
+
+`uv run pytest`: 1716 passed, 7 skipped.
+`ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+
+### Open
+
+Switching atoms re-parses the file (8.7 s on arwen, minutes on the 1.2 GB Pd
+sets). Acceptable for now -- it is the same cost as a params-file load, which
+has worked this way since it shipped. A per-file zone cache is its own unit.

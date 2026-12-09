@@ -76,6 +76,7 @@ if workspace_root not in sys.path:
 from BondalyzerParaView.plt_gba_to_vtm import extract_gba_zones_from_plt
 from BondalyzerParaView.trame_viewer import get_display_title, get_robust_scalar_bounds
 from gba_topology2.src.atom_inventory import (
+    AnalyzedAtom,
     describe_analyzed_atoms,
     discover_analyzed_atoms,
     format_atom_table,
@@ -1757,6 +1758,10 @@ class ViewerSession:
         geom_info: Mesh geometry metrics (radius, pitch, counts).
         sphere_radius: Sphere radius R, in Angstrom.
         delta_theta_rad: Intrinsic angular mesh pitch, in radians.
+        atom_items: Every atom the file carries data for, as Vuetify
+            ``{title, value}`` pairs, for the viewer's atom selector.
+        analyzed_atoms: The same inventory as :class:`AnalyzedAtom` records, for
+            code that needs the radii and zone names rather than the labels.
     """
 
     plt_path: str
@@ -1772,6 +1777,10 @@ class ViewerSession:
     geom_info: dict[str, Any]
     sphere_radius: float
     delta_theta_rad: float
+    # ``object``, not ``str``: a field item's value is a field name, an atom
+    # item's value is an atom NUMBER, and the selector must hand back an int.
+    atom_items: list[dict[str, object]]
+    analyzed_atoms: list[AnalyzedAtom]
 
 
 def build_viewer_session(plt_path: str, atom_number: int) -> ViewerSession:
@@ -1832,11 +1841,19 @@ def build_viewer_session(plt_path: str, atom_number: int) -> ViewerSession:
     # frame every algorithm in the pipeline works in.
     locator = make_kdtree_nearest_finder(sphere_poly)
 
+    # The inventory is read from the header, so the viewer can offer every
+    # analysable atom rather than only the one it was launched with.
+    analyzed_atoms = discover_analyzed_atoms(abs_plt)
+
     return ViewerSession(
         plt_path=abs_plt,
         atom_number=atom_number,
         sphere_poly=sphere_poly,
         field_items=field_items,
+        atom_items=[
+            {"title": atom.label, "value": atom.atom_number} for atom in analyzed_atoms
+        ],
+        analyzed_atoms=analyzed_atoms,
         atom_info=atom_info,
         center=center,
         pts_np=pts_np,
@@ -2917,6 +2934,11 @@ def run_sphere_viewer(
     state.geom_info = _geom_info_for_state(session)
     state.field_items = session.field_items
     state.selected_field = default_field
+    # The atom selector is the first control in the panel: the operator picks
+    # which atom to work with, from the ones the file carries data for.
+    state.atom_items = session.atom_items
+    state.selected_atom = session.atom_number
+    state.analyzed_atom_count = len(session.analyzed_atoms)
     # Seed every interactive control from the single canonical defaults table so
     # the initial state and the "Reset to Defaults" action cannot drift apart.
     state.update(DEFAULT_UI_STATE)
@@ -5665,32 +5687,31 @@ def run_sphere_viewer(
         update_field()
         _refresh_basin_overlays()
 
-    @ctrl.add("reset_defaults")
-    def reset_defaults() -> None:
-        """Restore every analysis control to its canonical baseline.
+    def clear_analysis_visuals() -> None:
+        """Hide every analysis overlay and drop the selections that index them.
 
-        Re-seeds all sliders, switches and reduction toggles from
-        ``DEFAULT_UI_STATE`` and clears any active selection. The selected
-        condensed field is deliberately preserved: switching fields is a data
-        choice, not an analysis parameter, and resetting it would discard the
-        operator's context.
+        Shared by "Reset to Defaults" and an atom switch. Both discard a
+        computed analysis, and the ids in the selection state (critical point,
+        cluster, basin centre, saddle) index the MESH that produced them: on a
+        new sphere those ids name different vertices, so a surviving selection
+        highlights an unrelated feature. The imported boundary overlay is data
+        the operator loaded, not an analysis result, so its layer survives --
+        only its switches go off screen, which is why its actors are here.
 
-        The whole write is performed with ``suppress_param_change`` raised so
-        the batched state update rebuilds the pipeline exactly once instead of
-        once per changed key.
+        Does not rebuild the pipeline; the caller decides when, so a switch can
+        batch this with the rest of its state writes.
         """
-        nonlocal suppress_param_change
-        suppress_param_change = True
-        try:
-            state.update(dict(DEFAULT_UI_STATE))
-            state.selected_cp = None
-            state.selected_cluster = None
-            state.selected_catastrophe = None
-            state.selected_basin_center = None
-            state.highlighted_cluster_id = None
-        finally:
-            suppress_param_change = False
-
+        global _minimum_basins_cache, _maximum_basins_cache, _connection_graph
+        _minimum_basins_cache = None
+        _maximum_basins_cache = None
+        _connection_graph = None
+        state.minimum_basins = None
+        state.maximum_basins = None
+        state.selected_cp = None
+        state.selected_cluster = None
+        state.selected_catastrophe = None
+        state.selected_basin_center = None
+        state.highlighted_cluster_id = None
         highlight_actor.SetVisibility(False)
         basin_center_actor.SetVisibility(False)
         launch_ascent_actor.SetVisibility(False)
@@ -5721,6 +5742,28 @@ def run_sphere_viewer(
         cluster_members_poly.SetPoints(cluster_members_pts)
         cluster_members_poly.Modified()
         cluster_members_actor.SetVisibility(False)
+
+    @ctrl.add("reset_defaults")
+    def reset_defaults() -> None:
+        """Restore every analysis control to its canonical baseline.
+
+        Re-seeds all sliders, switches and reduction toggles from
+        ``DEFAULT_UI_STATE`` and clears any active selection. The selected
+        condensed field is deliberately preserved: switching fields is a data
+        choice, not an analysis parameter, and resetting it would discard the
+        operator's context.
+
+        The whole write is performed with ``suppress_param_change`` raised so
+        the batched state update rebuilds the pipeline exactly once instead of
+        once per changed key.
+        """
+        nonlocal suppress_param_change
+        suppress_param_change = True
+        try:
+            state.update(dict(DEFAULT_UI_STATE))
+            clear_analysis_visuals()
+        finally:
+            suppress_param_change = False
 
         update_field()
 
@@ -5761,6 +5804,117 @@ def run_sphere_viewer(
         render_window.Render()
         request_view_update()
 
+    def adopt_session(new_session: ViewerSession) -> None:
+        """Point the live viewer at a freshly built session.
+
+        The swap is in place, not a rebinding: every closure in
+        ``run_sphere_viewer`` reads through ``session``, so replacing the
+        object would leave them drawing the previous mesh. The three mappers
+        are the only places the mesh is referenced by identity, so they are
+        re-pointed explicitly.
+
+        Args:
+            new_session: The session to adopt, from :func:`build_viewer_session`.
+        """
+        nonlocal suppress_param_change
+
+        session.plt_path = new_session.plt_path
+        session.atom_number = new_session.atom_number
+        session.sphere_poly = new_session.sphere_poly
+        session.field_items = new_session.field_items
+        session.atom_items = new_session.atom_items
+        session.analyzed_atoms = new_session.analyzed_atoms
+        session.atom_info = new_session.atom_info
+        session.center = new_session.center
+        session.pts_np = new_session.pts_np
+        session.triangles_np = new_session.triangles_np
+        session.render_poly = new_session.render_poly
+        # Indexed over the old mesh, so it must be swapped with the points
+        # it indexes: a stale tree returns neighbours of a discarded sphere.
+        session.locator = new_session.locator
+        session.geom_info = new_session.geom_info
+        session.sphere_radius = new_session.sphere_radius
+        session.delta_theta_rad = new_session.delta_theta_rad
+
+        # Re-point the drawing pipeline at the new mesh.
+        flood_mapper.SetInputData(session.render_poly)
+        contour_filter.SetInputData(session.render_poly)
+        sphere_wire_mapper.SetInputData(session.render_poly)
+        # ``selected_atom`` is watched, and the atom-switch handler is what
+        # calls this: writing it unsuppressed would re-enter the switch and
+        # rebuild the session a second time.
+        suppress_param_change = True
+        try:
+            state.plt_file = os.path.basename(session.plt_path)
+            state.plt_file_full = os.path.abspath(session.plt_path)
+            state.atom_info = session.atom_info
+            state.geom_info = _geom_info_for_state(session)
+            state.field_items = session.field_items
+            state.atom_items = session.atom_items
+            state.selected_atom = session.atom_number
+            state.analyzed_atom_count = len(session.analyzed_atoms)
+        finally:
+            suppress_param_change = False
+        render_window.SetWindowName(
+            f"gba_topology2 - Sphere Viewer: {session.atom_info['atom_name']}"
+        )
+
+    @state.change("selected_atom")
+    def on_atom_change(**kwargs: Any) -> None:
+        """Load the atom the operator picked in the selector.
+
+        A switch to a new atom is a new dataset as far as the analysis is
+        concerned: the mesh, its fields, its radius and its mesh pitch all
+        change, and every critical-point id computed on the old sphere names a
+        different vertex on the new one. So the session is rebuilt, the analysis
+        visuals are cleared, and the field is re-resolved against the new mesh.
+
+        The switch is deliberately NOT routed through ``on_param_change``: that
+        watcher rebuilds the pipeline from the CURRENT mesh, which is the mesh
+        being replaced.
+        """
+        nonlocal suppress_param_change
+
+        if suppress_param_change:
+            return
+        requested = state.selected_atom
+        if requested is None:
+            return
+        try:
+            target_atom = int(requested)
+        except (TypeError, ValueError):
+            return
+        if target_atom == session.atom_number:
+            return
+
+        try:
+            adopt_session(build_viewer_session(session.plt_path, target_atom))
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Keep the selector on the atom that is actually loaded, so the
+            # control cannot claim to be showing an atom the viewer rejected.
+            print(f"[sphere_viewer] Atom switch to #{target_atom} failed: {exc}")
+            suppress_param_change = True
+            try:
+                state.selected_atom = session.atom_number
+            finally:
+                suppress_param_change = False
+            return
+
+        suppress_param_change = True
+        try:
+            clear_analysis_visuals()
+            available = [f["value"] for f in session.field_items]
+            if state.selected_field not in available and available:
+                state.selected_field = available[0]
+        finally:
+            suppress_param_change = False
+
+        update_field()
+        renderer.ResetCamera()
+        renderer.ResetCameraClippingRange()
+        render_window.Render()
+        request_view_update()
+
     def apply_restore_plan(plan: RestorePlan) -> None:
         """Apply a resolved restore plan to the live viewer.
 
@@ -5785,37 +5939,7 @@ def run_sphere_viewer(
             )
             if not os.path.exists(target_plt):
                 raise FileNotFoundError(f"PLT file not found: {target_plt}")
-            new_session = build_viewer_session(target_plt, target_atom)
-            # Swap the mesh-bound state in place so every closure that reads
-            # from ``session`` picks up the new mesh.
-            session.plt_path = new_session.plt_path
-            session.atom_number = new_session.atom_number
-            session.sphere_poly = new_session.sphere_poly
-            session.field_items = new_session.field_items
-            session.atom_info = new_session.atom_info
-            session.center = new_session.center
-            session.pts_np = new_session.pts_np
-            session.triangles_np = new_session.triangles_np
-            session.render_poly = new_session.render_poly
-            # Indexed over the old mesh, so it must be swapped with the points
-            # it indexes: a stale tree returns neighbours of a discarded sphere.
-            session.locator = new_session.locator
-            session.geom_info = new_session.geom_info
-            session.sphere_radius = new_session.sphere_radius
-            session.delta_theta_rad = new_session.delta_theta_rad
-
-            # Re-point the drawing pipeline at the new mesh.
-            flood_mapper.SetInputData(session.render_poly)
-            contour_filter.SetInputData(session.render_poly)
-            sphere_wire_mapper.SetInputData(session.render_poly)
-            state.plt_file = os.path.basename(session.plt_path)
-            state.plt_file_full = os.path.abspath(session.plt_path)
-            state.atom_info = session.atom_info
-            state.geom_info = _geom_info_for_state(session)
-            state.field_items = session.field_items
-            render_window.SetWindowName(
-                f"gba_topology2 - Sphere Viewer: {session.atom_info['atom_name']}"
-            )
+            adopt_session(build_viewer_session(target_plt, target_atom))
 
         suppress_param_change = True
         try:
@@ -6814,6 +6938,36 @@ def run_sphere_viewer(
                         color="error",
                         classes="font-mono",
                     )
+
+                # Atom Selector -- the FIRST control, because which atom to
+                # work with is the operator's first decision. The list is the
+                # atoms the .plt carries AtomSphereData for, which on a
+                # partially analysed molecule is a subset of the molecule:
+                # arwen.plt has 33 atoms and data for 6.
+                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center"
+                        ):
+                            v3.VIcon("mdi-target", classes="mr-2", color="primary")
+                            html.Span("Atom Under Analysis")
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-3 pb-2"):
+                        v3.VSelect(
+                            label="Select Atom",
+                            items=("atom_items",),
+                            v_model=("selected_atom",),
+                            density="compact",
+                            variant="outlined",
+                            classes="mb-1",
+                        )
+                        html.Div(
+                            "{{ analyzed_atom_count }} atom(s) in "
+                            "{{ plt_file }} carry sphere data. Choosing one "
+                            "rebuilds the analysis on that atom.",
+                            classes="text-caption text-medium-emphasis",
+                        )
 
                 # Atom & Mesh Geometry Card (Step 1 metrics)
                 with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
