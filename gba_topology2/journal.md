@@ -7815,3 +7815,137 @@ session) is tested by running it.
 Switching atoms re-parses the file (8.7 s on arwen, minutes on the 1.2 GB Pd
 sets). Acceptable for now -- it is the same cost as a params-file load, which
 has worked this way since it shipped. A per-file zone cache is its own unit.
+
+## A crossing is a claim about the matrix, not about the drawing
+
+The atom selector shipped, the operator opened `arwen.plt` atom 8, and reported:
+
+> the toggles in step three do not produce an image. The toggle that lets you
+> pick vertex targets works but not the others that show all max and min basin
+> connectors ... However, everything works fine when we show the boundaries in
+> step 4.
+
+The snapshot (`arwen_atom8_20261209T184907Z_params.json`) answered it in one
+field:
+
+```json
+"connection_loop_stats": { "descent": { "blocked": true, ... }, "ascent": null }
+```
+
+`blocked: true` means `check_connections` refused to run loop discovery, so
+`_emit_connection_loops` had `report.loops is None` and drew nothing. The card
+printed the reason, in the drawer, under the switches:
+
+```
+1 crossing(s) in the descent connections: 0 connection(s) involved, angles
+86.1-86.1 deg. A crossed connection matrix cannot be tiled into loops, so loop
+discovery was stopped. Adjust the topology parameters.
+```
+
+Read that number: **0 connection(s) involved**. The gate fired on a finding the
+detector itself classified as involving no arc.
+
+### The gate was wider than the theorem
+
+`arc_crossings.py` defines three categories and states, in its own module
+docstring, which are statements about planarity:
+
+* `crossing` -- "evidence that at least one of the two edges is not a separatrix
+  of the field the reduction describes". This is the planarity violation.
+* `grazing` -- "more likely that artifact than a topological statement", counted
+  separately *because* it is not a topological statement.
+* `through_vertex` -- "**not a crossing of two edges**, it is an occlusion
+  failure ... It is a real finding, and it is a different finding, so it is a
+  different category."
+
+`check_connections` gated on all three. `summarize_crossings` even computed
+`n_arcs_involved` over `c.is_crossing` only, which is why the message said
+`0 connection(s) involved` -- the summary knew, the gate did not.
+
+### The second half: a tiling is a proof
+
+Fixing the category split unblocked descent (4 rings for 4 maxima) and left
+ascent blocked on a genuine `crossing`-category meeting: `SAD_6338[1] x
+SAD_9217[1]` at 14.0 deg, 62% and 54% along the two polylines, 2.0 deg from
+either endpoint. Not an endpoint artifact.
+
+So I asked what the graph said, ignoring the polylines:
+
+```
+descent: 4 loops / 4 maxima   open walks 0   odd nodes 0   unassigned 0
+ascent:  4 loops / 4 minima   open walks 0   odd nodes 0   unassigned 0
+```
+
+That is a **proof**, and it beats the geometric test. A graph whose every node
+has even degree decomposes into edge-disjoint circuits; when the circuits number
+exactly the extrema, with nothing open, odd, or unassigned, each extremum is
+ringed by exactly one circuit and the circuits tile S^2. A tiling *exhibits the
+faces*, so the matrix is planar. No polyline meeting can contradict that. It can
+only mean the polylines are not the separatrices -- which is exactly what they
+are: `basin_vertex._vertex_arc` samples the **shortest geodesic** between a
+saddle and its target, while a separatrix bows along the field. Two geodesics
+crossing at 14 deg in the middle of a 3 deg arc is `arc_crossings`' own grazing
+artifact, drawn at full width.
+
+Euler closes it: 4 minima - 6 saddles + 4 maxima = 2, and 12 edges over 14
+vertices give F = 12 faces. The field is a valid Morse-Smale complex and the
+rings are its basins.
+
+### What shipped
+
+`ConnectionReport` splits its findings:
+
+* `crossings` -- the planarity violations that **gated**. Non-empty implies
+  `loops is None`.
+* `observations` -- the findings that were seen, judged, and did not stop the
+  search.
+
+`check_connections` gates on `c.is_crossing` only, and runs loop discovery
+first: if `_is_tiling(loops, cp_ids)` proves the tiling, every meeting --
+including a `crossing`-category one -- moves to `observations`. The bar is
+deliberately total: a short count, an open walk, an odd node, an unassigned
+edge, an empty `cp_ids`, or `cp_ids=None` each means "not proven", and the
+crossing keeps its veto. `export_overlay.py` and `inspect_connection_matrix.py`
+consume the same report and needed no change.
+
+The warnings tell the truth now. The old text ("loop discovery was stopped.
+Adjust the topology parameters") was emitted for findings that stopped nothing,
+which is what sent the operator tuning parameters on a planar matrix. A
+non-gating finding now reads:
+
+```
+3 connection meeting(s) in the ascent connections were reported and NOT gated
+(1 crossing, 2 through_vertex, angles 11.0-56.4 deg): the connections tile the
+sphere, so the matrix is planar and these meetings belong to the geodesic
+polylines the arcs are drawn as, not to the field. The rings were chained
+anyway.
+```
+
+`summarize_connections` also concatenates the loop summary's `warnings` instead
+of letting `update()` clobber the findings -- findings and loops coexist for the
+first time, which the original never produced.
+
+### Files
+
+* `gba_topology2/src/connection_loops.py` -- `ConnectionReport.observations`,
+  `_is_tiling`, the category split in `check_connections`, the merged warnings
+  in `summarize_connections`.
+* `tests/fixtures/params/arwen_atom8_basin_vertex_targets.json` -- the 24-row
+  vertex-target table from the snapshot, 74 KB.
+* `tests/test_connection_loops.py` -- `TestCrossingsGateOnlyWhatTheyProve`,
+  `TestSummarizeConnectionsWithFindings`, `TestArwenAtom8Regression`.
+
+### Validation
+
+`inspect_connection_matrix.py --loops --polarity both` on the operator's
+snapshot: `maxima with a loop: 4/4 <-- TILING` and `minima with a loop: 4/4 <--
+TILING`, with the meetings listed under each.
+
+### Open
+
+The gate is a proof about the COMBINATORIAL graph; the polylines that get drawn
+are still geodesics, so the rings on screen are geodesic approximations of the
+basin boundaries. Step 4's refinement is what traces the field's own path, and
+it was never blocked -- which is exactly why the operator saw Step 4 work and
+Step 3 fail.
+

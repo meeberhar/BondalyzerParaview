@@ -14,6 +14,7 @@ tests read the files in this directory instead.
 | `plt/arwen_atoms4_26_spheres.plt` | 2.5 MB | Two atom spheres (C4, H26) sliced from `arwen.plt`: a multi-atom dataset with a numbering gap and **no atom #1**. |
 | `plt/arwen_atoms_only.plt` | 18 KB | The three `Atoms` zones of `arwen.plt` (1 B + 11 C + 21 H = 33 atoms) and no sphere zones: a molecule described but never analysed. |
 | `params/ethene3_atom1_params1.json` | 6.5 KB | A real `sphere_viewer` parameter snapshot (schema 6, curvedness, C1) used by the loader tests. |
+| `params/arwen_atom8_basin_vertex_targets.json` | 74 KB | The basin vertex-target table (24 rows) and enclosed CP ids from `arwen.plt` atom 8 (C8), Electron Density. Reproduces the Step 3 connection-loop defect: both matrices tile 4 rings for 4 extrema, and both drew nothing. |
 
 ## Provenance
 

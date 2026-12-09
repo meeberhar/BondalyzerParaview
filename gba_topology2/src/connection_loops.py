@@ -954,19 +954,45 @@ class ConnectionReport:
     reporting the topology of a field that cannot exist, so the loops are left
     empty and the crossings are the finding.
 
+    Two things lift that gate, and both are judgements about what the meeting
+    PROVES rather than exceptions to the rule:
+
+    * Only the ``"crossing"`` category gates. :mod:`arc_crossings` defines three
+      categories and says in its own module docstring which are statements about
+      planarity: ``grazing`` is counted separately as the likely artifact of
+      geodesic approximation, and ``through_vertex`` is explicitly "not a
+      crossing of two edges, it is an occlusion failure -- a real finding, and a
+      different finding".
+    * A connection graph that TILES the sphere is planar by construction -- the
+      tiling exhibits the faces -- so no polyline meeting can contradict it. See
+      :func:`_is_tiling`.
+
+    Gating on everything the detector returned made one meeting switch off every
+    ring on the screen: on ``arwen.plt`` atom 8 the descent matrix carries a
+    single 86-degree ``through_vertex`` meeting and the ascent matrix one 14-degree
+    geodesic crossing, and in both cases the four rings chained are exactly the
+    four extrema of a field whose Euler characteristic is 2. The rings are the
+    answer to the operator's question, so they are drawn and the findings travel
+    in :attr:`observations`.
+
     Repairing a crossed matrix is deliberately out of scope: the operator reviews
     the flagged crossings and adjusts the topology parameters.
 
     Attributes:
         kind: ``"descent"`` or ``"ascent"``.
-        crossings: Every crossing among the RESOLVED arcs. Crossings that involve
-            only unresolved arcs are counted separately, not reported as findings.
+        crossings: The planarity violations that GATED discovery -- the
+            ``"crossing"`` category, empty when a tiling proved the matrix
+            planar. Non-empty means :attr:`loops` is None.
+        observations: Findings among the RESOLVED arcs that did not gate: the
+            non-planarity categories, and every meeting when a tiling proved the
+            matrix planar. Reported with the crossings, never gating.
         n_crossings_unresolved: Crossings whose arcs are all unresolved stubs.
         loops: The :class:`LoopReport`, or None when crossings stopped discovery.
     """
 
     kind: str
     crossings: tuple[Crossing, ...] = ()
+    observations: tuple[Crossing, ...] = ()
     n_crossings_unresolved: int = 0
     loops: LoopReport | None = None
 
@@ -1021,6 +1047,45 @@ def vertex_arcs(targets: Sequence[Any], kind: str) -> tuple[list[Arc], int]:
 _MAX_ARC_POINTS = 120
 
 
+def _is_tiling(loops: LoopReport, cp_ids: Sequence[str] | None) -> bool:
+    """True when the connection graph is a proven tiling of the sphere.
+
+    The proof is combinatorial, and it is the reason a geometric crossing cannot
+    veto the rings. A graph in which every node has even degree decomposes into
+    edge-disjoint circuits, and when those circuits number exactly the CPs of the
+    enclosed polarity -- with no open walk, no odd node, and no edge left
+    unassigned -- each CP is ringed by exactly one circuit and the circuits tile
+    S^2. A tiling IS a planar embedding: it exhibits the faces. So the matrix is
+    planar, and a meeting between two drawn polylines cannot contradict that. It
+    can only mean the polylines are not the separatrices, which is exactly what
+    they are: :func:`basin_vertex._vertex_arc` samples the SHORTEST GEODESIC
+    between a saddle and its target, while a separatrix bows along the field.
+    Two geodesics crossing at 14 degrees in the middle of a 3-degree arc is the
+    artifact the module docstring warns about, drawn at full width.
+
+    The bar is deliberately total. A short count, an open walk, an odd node, an
+    unassigned edge, or a CP with no ring each says "this is not a tiling", and
+    then the crossing check keeps its veto.
+
+    Args:
+        loops: The loop report to judge.
+        cp_ids: CP ids of the enclosed polarity; None means the count cannot be
+            checked, so nothing is proven.
+
+    Returns:
+        True when the graph is proven to tile the sphere.
+    """
+    if cp_ids is None or not cp_ids:
+        return False
+    return (
+        len(loops.loops) == len(cp_ids)
+        and not loops.open_walks
+        and loops.n_odd == 0
+        and loops.n_unassigned == 0
+        and not loops.cp_ids_without_loop
+    )
+
+
 def check_connections(
     targets: Sequence[Any],
     kind: str,
@@ -1031,12 +1096,22 @@ def check_connections(
 ) -> ConnectionReport:
     """Check one kind's connections: crossings first, then loops.
 
+    A crossing among the RESOLVED arcs gates loop discovery, with one exception
+    that is a proof rather than a relaxation: when the connections tile the
+    sphere -- every CP of the enclosed polarity ringed, nothing left open, odd,
+    or unassigned (:func:`_is_tiling`) -- the matrix is planar by construction,
+    and every meeting the polyline test found is a property of the geodesic
+    approximation, not of the field. The findings are still reported; they just
+    stop vetoing the answer.
+
     Args:
         targets: The WHOLE vertex-target table, both kinds. The crossing check
             uses ``kind``'s rows; the loop check needs the opposite kind's rows to
             name the enclosed CP.
         kind: ``"descent"`` rings maxima; ``"ascent"`` rings minima.
-        cp_ids: CP ids of the enclosed polarity, for the count check.
+        cp_ids: CP ids of the enclosed polarity, for the count check. Passing
+            them is what makes the tiling proof available; omitting them leaves
+            the crossing check with its full veto.
         endpoint_tol_deg: Crossing tolerance around a shared vertex.
         min_angle_deg: Below this, a meeting is grazing, not crossing.
 
@@ -1056,20 +1131,40 @@ def check_connections(
     # the pipeline refused to commit to. A crossing that involves a RESOLVED arc
     # is a claim about the committed matrix, and that is the finding.
     resolved_ids = {a.arc_id for a in arcs if a.resolved}
-    real = [c for c in found if c.a_id in resolved_ids or c.b_id in resolved_ids]
-    unresolved = len(found) - len(real)
+    among_resolved = [
+        c for c in found if c.a_id in resolved_ids or c.b_id in resolved_ids
+    ]
+    unresolved = len(found) - len(among_resolved)
+    # Split the findings by what they PROVE. Only the "crossing" category is a
+    # planarity violation; `through_vertex` is an occlusion failure and
+    # `grazing` is the module's own named artifact, so neither may trade away
+    # the rings. See ConnectionReport.
+    real = [c for c in among_resolved if c.is_crossing]
+    observations = [c for c in among_resolved if not c.is_crossing]
+    loops = find_connection_loops(targets, kind, cp_ids=cp_ids)
+    if _is_tiling(loops, cp_ids):
+        # Proven planar: nothing is gating, everything is reported.
+        return ConnectionReport(
+            kind=kind,
+            crossings=(),
+            observations=tuple(among_resolved),
+            n_crossings_unresolved=unresolved,
+            loops=loops,
+        )
     if real:
         return ConnectionReport(
             kind=kind,
             crossings=tuple(real),
+            observations=tuple(observations),
             n_crossings_unresolved=unresolved,
             loops=None,
         )
     return ConnectionReport(
         kind=kind,
         crossings=(),
+        observations=tuple(observations),
         n_crossings_unresolved=unresolved,
-        loops=find_connection_loops(targets, kind, cp_ids=cp_ids),
+        loops=loops,
     )
 
 
@@ -1081,7 +1176,11 @@ def summarize_connections(
     """Summarise a :class:`ConnectionReport` with the warnings to display.
 
     Crossing warnings come first and are the only warnings when the matrix is
-    crossed, because the loop findings do not exist in that case.
+    crossed, because the loop findings do not exist in that case. A matrix that
+    is NOT crossed still reports its :attr:`ConnectionReport.observations` --
+    the findings that were seen, judged, and did not stop the search -- so the
+    operator is never shown rings and nothing about the one meeting the detector
+    disliked.
 
     Args:
         report: The report to summarise.
@@ -1089,14 +1188,17 @@ def summarize_connections(
 
     Returns:
         JSON-safe dict with ``kind``, ``enclosed_polarity``, ``blocked``,
-        ``n_crossings``, ``crossings``, the loop keys when loops ran, and
-        ``warnings``.
+        ``n_crossings`` (planarity violations only), ``n_observations``,
+        ``crossings`` (every finding, gating and non-gating, each tagged with
+        its ``category``), the loop keys when loops ran, and ``warnings``.
     """
+    findings = [*report.crossings, *report.observations]
     out: dict[str, Any] = {
         "kind": report.kind,
         "enclosed_polarity": KINDS[report.kind],
         "blocked": report.blocked,
         "n_crossings": len(report.crossings),
+        "n_observations": len(report.observations),
         "n_crossings_unresolved": report.n_crossings_unresolved,
         "crossings": [
             {
@@ -1109,7 +1211,7 @@ def summarize_connections(
                 "b_target": c.b_target,
                 "angle_deg": round(c.angle_deg, 3),
             }
-            for c in report.crossings
+            for c in findings
         ],
         "warnings": [],
     }
@@ -1131,8 +1233,53 @@ def summarize_connections(
             )
         if len(report.crossings) > 20:
             warnings.append(f"... and {len(report.crossings) - 20} more crossings")
-    out["warnings"] = warnings
+    elif report.observations:
+        # Named, counted, and explicitly NOT a reason for the rings to be
+        # missing. The old wording ("loop discovery was stopped") was emitted for
+        # these too, which is what sent operators hunting for a topology
+        # parameter to fix when the matrix was planar all along.
+        summary = summarize_crossings(report.observations)
+        angles = [c.angle_deg for c in report.observations]
+        kinds = ", ".join(
+            f"{n} {cat}"
+            for cat, n in (
+                ("crossing", summary["n_crossing"]),
+                ("grazing", summary["n_grazing"]),
+                ("through_vertex", summary["n_through_vertex"]),
+            )
+            if n
+        )
+        reason = (
+            "the connections tile the sphere, so the matrix is planar and these "
+            "meetings belong to the geodesic polylines the arcs are drawn as, "
+            "not to the field"
+            if summary["n_crossing"]
+            else "these are edges running into a critical point they do not "
+            "claim, not crossings of two edges"
+        )
+        warnings.append(
+            f"{len(report.observations)} connection meeting(s) in the "
+            f"{report.kind} connections were reported and NOT gated ({kinds}, "
+            f"angles {min(angles):.1f}-{max(angles):.1f} deg): {reason}. "
+            "The rings were chained anyway."
+        )
+        for c in report.observations[:20]:
+            warnings.append(
+                f"{c.category}: {c.a_id} ({c.a_source} -> {c.a_target}) x "
+                f"{c.b_id} ({c.b_source} -> {c.b_target}) at {c.angle_deg:.1f} deg"
+            )
+        if len(report.observations) > 20:
+            warnings.append(
+                f"... and {len(report.observations) - 20} more reported meetings"
+            )
     if report.loops is not None:
         loop_summary = summarize_connection_loops(report.loops, n_cps=n_cps)
+        # The loop summary carries its own ``warnings`` key, and the two sets now
+        # coexist: a report can hold non-gating findings AND loops, which the
+        # original never produced (findings meant no loops). Update() would drop
+        # the findings, so the lists are concatenated -- crossings and reported
+        # meetings first, then the open walks and the extrema with no ring.
         out.update(loop_summary)
+        warnings.extend(loop_summary.get("warnings", []))
+    out["warnings"] = warnings
     return out

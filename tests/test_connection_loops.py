@@ -7,7 +7,9 @@ odd node opens a walk, and the enclosed CP comes from the OTHER kind's targets.
 
 from __future__ import annotations
 
+import json
 import math
+import pathlib
 from collections.abc import Sequence
 from typing import Any
 
@@ -536,6 +538,16 @@ class TestTilingTheorem:
         assert summarize_connection_loops(report, n_cps=1)["count_matches"] is True
 
 
+def _sph(az_deg: float, el_deg: float) -> list[float]:
+    """Unit vector at azimuth/elevation, for building arc polylines by hand."""
+    az, el = math.radians(az_deg), math.radians(el_deg)
+    x = math.cos(el) * math.cos(az)
+    y = math.cos(el) * math.sin(az)
+    z = math.sin(el)
+    n = math.sqrt(x * x + y * y + z * z)
+    return [x / n, y / n, z / n]
+
+
 def _arc_row(
     saddle: str,
     target: str,
@@ -939,3 +951,218 @@ class TestVirtualBridgeNodes:
         assert len(set(loop.node_ids)) == len(loop.node_ids)
         assert len(report.open_walks) == 1
         assert report.open_walks[0].node_ids == ("MIN_3", "S3", "MIN_4")
+
+
+# --------------------------------------------------------------------------
+# What a crossing may veto.
+#
+# The crossing check gates loop discovery, and for a release it gated on
+# EVERYTHING the detector returned. On arwen.plt atom 8 that switched off every
+# ring on the screen: the descent matrix carries one 86-degree through_vertex
+# meeting, the ascent matrix one 14-degree geodesic crossing, and in both cases
+# the four rings chained are exactly the four extrema of a field whose Euler
+# characteristic is 2. The tests below pin the two rules that lifted the gate --
+# only the "crossing" category gates, and a proven tiling overrides even that.
+# --------------------------------------------------------------------------
+
+_R3 = 1.0 / math.sqrt(3.0)
+# Two arcs on distinct great circles that cross at (0, 1, 0), interior to both.
+_CROSS_A: list[list[float]] = [
+    [1, 0, 0],
+    [0.7071, 0.7071, 0],
+    [0, 1, 0],
+    [-0.7071, 0.7071, 0],
+]
+_CROSS_B: list[list[float]] = [[_R3, _R3, _R3], [0, 1, 0], [-_R3, _R3, -_R3]]
+
+
+def _tiling_with_crossing() -> list[dict[str, Any]]:
+    """The two-maximum tiling, with two of its arcs drawn crossing.
+
+    The graph is untouched -- every node even, both maxima ringed -- so the
+    tiling is proven. Only the polylines cross, which is the state a real
+    dataset lands in when the geodesic approximation bows off the separatrix.
+    """
+    rows = _tiling()
+    for r in rows:
+        r["arc_points"] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    rows[0]["arc_points"] = [list(p) for p in _CROSS_A]
+    rows[2]["arc_points"] = [list(p) for p in _CROSS_B]
+    return rows
+
+
+class TestCrossingsGateOnlyWhatTheyProve:
+    def test_tiling_overrides_a_crossing_category_meeting(self) -> None:
+        """A proven tiling is a planar embedding, so a crossing cannot veto it.
+
+        The graph tiles the sphere -- both maxima ringed, no open walk, no odd
+        node, no unassigned edge -- and two of the drawn polylines cross. The
+        tiling exhibits the faces, so the matrix is planar and the meeting is a
+        property of the geodesic drawing. The rings are the answer; the meeting
+        is reported, not obeyed.
+        """
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B"])
+        assert not report.blocked
+        assert report.loops is not None
+        assert len(report.loops.loops) == 2
+        # The meeting is not hidden: it is a finding, just not a gating one.
+        assert report.crossings == ()
+        assert report.observations
+        assert any(c.is_crossing for c in report.observations)
+
+    def test_crossing_still_gates_when_the_tiling_is_incomplete(self) -> None:
+        """No tiling, no proof: the crossing keeps its veto.
+
+        The same two crossing arcs, with cp_ids omitted, so the count cannot be
+        checked and nothing is proven about planarity.
+        """
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent")
+        assert report.blocked
+        assert report.loops is None
+        assert report.crossings
+        assert all(c.is_crossing for c in report.crossings)
+
+    def test_crossing_still_gates_when_a_cp_has_no_ring(self) -> None:
+        """A short count is not a tiling, so the proof does not apply."""
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B", "MAX_C"])
+        assert report.blocked
+        assert report.loops is None
+
+    def test_empty_cp_ids_never_counts_as_a_tiling(self) -> None:
+        """Zero CPs and zero rings is a vacuous match, not a proof."""
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent", cp_ids=[])
+        assert report.blocked
+        assert report.loops is None
+
+    def test_through_vertex_never_gates(self) -> None:
+        """An occlusion failure is a finding, not a planarity violation.
+
+        ``arc_crossings`` says so in its own docstring: a through_vertex meeting
+        is "not a crossing of two edges, it is an occlusion failure -- a real
+        finding, and a different finding". This is the arwen descent case: one
+        such meeting, no tiling claimed, and the rings must still be chained.
+        """
+        rows = _tiling()
+        for r in rows:
+            r["arc_points"] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        # The az=90 meridian meets the equator at az=90; starting it 1 deg up
+        # that meridian puts the meeting 1 deg from its own endpoint, which is
+        # the through_vertex geometry.
+        rows[0]["arc_points"] = [_sph(20, 0), _sph(160, 0)]
+        rows[2]["arc_points"] = [_sph(90, 1.0), _sph(90, -30)]
+        report = check_connections(rows, "descent", endpoint_tol_deg=1.0)
+        assert report.observations
+        assert all(not c.is_crossing for c in report.observations)
+        assert not report.blocked
+        assert report.crossings == ()
+        assert report.loops is not None
+
+
+class TestSummarizeConnectionsWithFindings:
+    def test_non_gating_findings_are_named_and_explained(self) -> None:
+        """The summary must not say "loop discovery was stopped" about a ring it drew."""
+        rows = _tiling()
+        for r in rows:
+            r["arc_points"] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        rows[0]["arc_points"] = [_sph(20, 0), _sph(160, 0)]
+        rows[2]["arc_points"] = [_sph(90, 1.0), _sph(90, -30)]
+        report = check_connections(
+            rows, "descent", cp_ids=["MAX_A", "MAX_B"], endpoint_tol_deg=1.0
+        )
+        summary = summarize_connections(report, n_cps=2)
+        assert summary["blocked"] is False
+        assert summary["n_crossings"] == 0
+        assert summary["n_observations"] == len(report.observations)
+        assert summary["n_loops"] == 2
+        text = " ".join(summary["warnings"])
+        assert "loop discovery was stopped" not in text
+        assert "NOT gated" in text
+
+    def test_findings_and_loop_warnings_are_both_kept(self) -> None:
+        """The loop summary carries its own warnings key; neither set is dropped."""
+        rows = _tiling()
+        for r in rows:
+            r["arc_points"] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        rows[0]["arc_points"] = [_sph(20, 0), _sph(160, 0)]
+        rows[2]["arc_points"] = [_sph(90, 1.0), _sph(90, -30)]
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B", "MAX_C"])
+        summary = summarize_connections(report, n_cps=3)
+        text = " ".join(summary["warnings"])
+        # The finding (non-gating: MAX_C has no ring, so no tiling is claimed,
+        # and a through_vertex never gates) and the short count are both present.
+        assert "NOT gated" in text
+        assert "connection loop(s) for 3 maximum CPs" in text
+
+    def test_crossings_key_lists_every_finding_with_its_category(self) -> None:
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B"])
+        summary = summarize_connections(report, n_cps=2)
+        assert len(summary["crossings"]) == len(report.observations)
+        # Every finding carries its category, gating or not, so the drawer can
+        # tell an occlusion artifact from a planarity violation.
+        assert "crossing" in {c["category"] for c in summary["crossings"]}
+        assert all(
+            c["category"] in ("crossing", "grazing", "through_vertex")
+            for c in summary["crossings"]
+        )
+
+
+#: The vertex-target table from the arwen atom 8 snapshot, loaded once.
+_ARWEN_SNAPSHOT: dict[str, Any] | None = None
+
+
+def _arwen_snapshot() -> dict[str, Any]:
+    """The committed arwen atom 8 basin-vertex-target snapshot."""
+    global _ARWEN_SNAPSHOT
+    if _ARWEN_SNAPSHOT is None:
+        path = (
+            pathlib.Path(__file__).resolve().parents[1]
+            / "tests"
+            / "fixtures"
+            / "params"
+            / "arwen_atom8_basin_vertex_targets.json"
+        )
+        _ARWEN_SNAPSHOT = json.loads(path.read_text())
+    return _ARWEN_SNAPSHOT
+
+
+class TestArwenAtom8Regression:
+    """The reported defect, on the data that produced it.
+
+    ``arwen.plt`` atom 8 (C8) is the snapshot the operator saved when the Step 3
+    connection-loop switches "did not produce an image". Both matrices tiled
+    perfectly -- four rings for four extrema, no open walk, no odd node, no
+    unassigned edge -- and both drew nothing, because a polyline meeting vetoed
+    loop discovery. The fixture is the vertex-target table from that snapshot.
+    """
+
+    @pytest.mark.parametrize(
+        "kind,id_key",
+        [("descent", "maximum_basin_ids"), ("ascent", "minimum_basin_ids")],
+    )
+    def test_rings_number_the_extrema_they_ring(self, kind: str, id_key: str) -> None:
+        snapshot = _arwen_snapshot()
+        cp_ids = list(snapshot[id_key])
+        report = check_connections(snapshot["basin_vertex_list"], kind, cp_ids=cp_ids)
+        assert not report.blocked
+        assert report.loops is not None
+        assert len(report.loops.loops) == len(cp_ids) == 4
+        assert {loop.enclosed_id for loop in report.loops.loops} == set(cp_ids)
+
+    @pytest.mark.parametrize(
+        "kind,id_key",
+        [("descent", "maximum_basin_ids"), ("ascent", "minimum_basin_ids")],
+    )
+    def test_the_meetings_are_still_reported(self, kind: str, id_key: str) -> None:
+        """Nothing was hidden to make the rings appear."""
+        snapshot = _arwen_snapshot()
+        cp_ids = list(snapshot[id_key])
+        report = check_connections(snapshot["basin_vertex_list"], kind, cp_ids=cp_ids)
+        summary = summarize_connections(report, n_cps=len(cp_ids))
+        assert summary["n_observations"] > 0
+        assert summary["n_loops"] == 4
+        assert "loop discovery was stopped" not in " ".join(summary["warnings"])
