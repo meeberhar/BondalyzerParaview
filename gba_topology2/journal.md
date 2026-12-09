@@ -7670,3 +7670,53 @@ the inventory, `--list-atoms`) and the viewer's atom selector as its first
 control. The full 33-atom roster stays out of scope -- the `Atoms` zones carry
 `NumAtoms` per element group and no per-atom index, so numbering the whole
 molecule means reading the `nuclear_cp` point ordering, which is its own unit.
+
+## The CLI asks the file, too
+
+Discovery existed; the launch path ignored it. `--atom` was still `default=1`.
+
+`resolve_atom_number(plt_path, requested)` is the seam: `None` (flag omitted)
+means "the lowest atom the file has data for", an explicit number is honoured
+if the file has it, and an unanalysed number fails **at launch** with the list
+to choose from. On a fully analysed dataset the lowest analysed atom IS atom 1,
+so every dataset that worked before is untouched -- verified against the
+ethene4 fixture.
+
+Why resolve before `run_sphere_viewer`: the viewer's first act is
+`build_viewer_session`, which parses the file. Failing inside it means the
+operator pays a multi-gigabyte read to be told the atom number was wrong. The
+arwen inventory takes 3.2 s; the full parse takes minutes.
+
+`--list-atoms` prints the table and exits 0 without launching, which is the
+question the operator actually has when a file refuses to open: *what is in
+this thing?*
+
+```
+$ uv run python -m gba_topology2.src.sphere_viewer arwen.plt --list-atoms
+  Atom  Label     Z   Radius (A)  Zone
+     4  C4        6     0.415968  C 4 Sphere
+     8  C8        6     0.416122  C 8 Sphere
+     9  C9        6     0.410009  C 9 Sphere
+    10  C10       6     0.411322  C 10 Sphere
+    26  H26       1     0.232484  H 26 Sphere
+    33  B33       5     0.464969  B 33 Sphere
+```
+
+An unanalysed atom exits 1 with a message, not a traceback:
+
+```
+error: Atom #1 has no data in .../arwen.plt. Analysed atoms: C4, C8, C9, C10,
+H26, B33. Choose one with --atom N, or run --list-atoms for the full table.
+```
+
+### Files
+
+* `gba_topology2/src/sphere_viewer.py` -- `resolve_atom_number` (module level,
+  so it is testable without trame), `--atom` default `None`, `--list-atoms`.
+* `tests/test_sphere_viewer_atom_lookup.py` -- 8 more (17 total): the default,
+  the honoured request, both failure messages, and the CLI as a subprocess.
+
+### Validation
+
+`uv run pytest tests/test_sphere_viewer_atom_lookup.py`: 17 passed.
+`ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.

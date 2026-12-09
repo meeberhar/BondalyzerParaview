@@ -13,6 +13,7 @@ has atoms 4 and 26 and deliberately no atom 1.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,10 +27,13 @@ from gba_topology2.src.data_paths import fixture_path, require_fixture
 from gba_topology2.src.sphere_viewer import (
     _format_available_atoms,
     extract_atom_sphere_mesh,
+    resolve_atom_number,
 )
 
 GAP_FIXTURE = fixture_path("plt", "arwen_atoms4_26_spheres.plt")
 ATOMS_ONLY_FIXTURE = fixture_path("plt", "arwen_atoms_only.plt")
+SINGLE_FIXTURE = fixture_path("plt", "ethene4_atom1_sphere.plt")
+VIEWER_SCRIPT = REPO_ROOT / "gba_topology2" / "src" / "sphere_viewer.py"
 
 
 # ---------------------------------------------------------------------------
@@ -129,3 +133,104 @@ def test_extraction_from_an_unanalysed_molecule_says_so() -> None:
         extract_atom_sphere_mesh(str(ATOMS_ONLY_FIXTURE), target_atom_num=1)
 
     assert "no AtomSphereData zones at all" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Launch-time atom resolution
+# ---------------------------------------------------------------------------
+
+
+def test_no_atom_flag_picks_the_lowest_analyzed_atom() -> None:
+    """The default is "the first atom that has data", not the literal 1.
+
+    On the gap fixture that is atom 4. On a fully analysed dataset it is still
+    atom 1, so the change is invisible to every dataset that worked before.
+    """
+    require_fixture("plt", "arwen_atoms4_26_spheres.plt")
+    require_fixture("plt", "ethene4_atom1_sphere.plt")
+
+    assert resolve_atom_number(str(GAP_FIXTURE), None) == 4
+    assert resolve_atom_number(str(SINGLE_FIXTURE), None) == 1
+
+
+def test_an_requested_analyzed_atom_is_honoured() -> None:
+    """An explicit, valid --atom is passed through untouched."""
+    assert resolve_atom_number(str(GAP_FIXTURE), 26) == 26
+
+
+def test_requesting_an_unanalyzed_atom_names_the_alternatives() -> None:
+    """Fail at launch, in seconds, with the list to choose from.
+
+    The old behaviour parsed the whole file and then raised a message naming
+    nothing; on a 2 GB dataset that is a slow dead end.
+    """
+    with pytest.raises(RuntimeError) as excinfo:
+        resolve_atom_number(str(GAP_FIXTURE), 1)
+
+    message = str(excinfo.value)
+    assert "Atom #1 has no data" in message
+    assert "C4, H26" in message
+    assert "--list-atoms" in message
+
+
+def test_an_unanalysed_file_says_there_is_nothing_to_show() -> None:
+    """No sphere zones is a different problem from a bad atom number."""
+    require_fixture("plt", "arwen_atoms_only.plt")
+
+    with pytest.raises(RuntimeError, match="no analysed atoms"):
+        resolve_atom_number(str(ATOMS_ONLY_FIXTURE), None)
+
+
+def test_missing_file_raises_file_not_found(tmp_path: Path) -> None:
+    """A typo in the path is reported as a missing file."""
+    with pytest.raises(FileNotFoundError, match="PLT file not found"):
+        resolve_atom_number(str(tmp_path / "absent.plt"), None)
+
+
+# ---------------------------------------------------------------------------
+# The CLI
+# ---------------------------------------------------------------------------
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run the viewer script as the operator runs it."""
+    return subprocess.run(
+        [sys.executable, str(VIEWER_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        timeout=300,
+        check=False,
+    )
+
+
+def test_cli_lists_atoms_and_exits_without_launching() -> None:
+    """--list-atoms answers the operator's first question: what is in here?"""
+    require_fixture("plt", "arwen_atoms4_26_spheres.plt")
+
+    result = _run_cli(str(GAP_FIXTURE), "--list-atoms")
+
+    assert result.returncode == 0, result.stderr
+    assert "C4" in result.stdout and "H26" in result.stdout
+    assert "Starting Sphere Viewer" not in result.stdout
+
+
+def test_cli_rejects_an_unanalyzed_atom_before_launching() -> None:
+    """The failure is a clean exit with guidance, not a traceback."""
+    require_fixture("plt", "arwen_atoms4_26_spheres.plt")
+
+    result = _run_cli(str(GAP_FIXTURE), "--atom", "1")
+
+    assert result.returncode == 1
+    assert "Atom #1 has no data" in result.stderr
+    assert "C4, H26" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_cli_documents_the_atom_flag_and_the_list_flag() -> None:
+    """--help is how the operator learns the default is no longer 1."""
+    result = _run_cli("--help")
+
+    assert result.returncode == 0, result.stderr
+    assert "--list-atoms" in result.stdout
+    assert "--atom" in result.stdout

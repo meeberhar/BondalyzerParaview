@@ -75,6 +75,11 @@ if workspace_root not in sys.path:
 
 from BondalyzerParaView.plt_gba_to_vtm import extract_gba_zones_from_plt
 from BondalyzerParaView.trame_viewer import get_display_title, get_robust_scalar_bounds
+from gba_topology2.src.atom_inventory import (
+    describe_analyzed_atoms,
+    discover_analyzed_atoms,
+    format_atom_table,
+)
 from gba_topology2.src.basin_boundary import (
     MaximumBasin,
     MinimumBasin,
@@ -256,6 +261,7 @@ __all__ = [
     "fusable_catastrophes",
     "load_params_from_dict",
     "macro_string_to_cluster",
+    "resolve_atom_number",
     "run_sphere_viewer",
     "saddle_seed_id_for_cluster",
     "saddle_seed_id_for_cp",
@@ -899,6 +905,44 @@ def classify_basin_connection(
         "min_sep_text": "n/a" if min_sep is None else f"{min_sep:.3f}°",
         "gate_text": "none" if gate_deg is None else f"{gate_deg:.2f}°",
     }
+
+
+def resolve_atom_number(plt_path: str, requested: int | None) -> int:
+    """Pick the atom to isolate, from what the file actually carries.
+
+    The atom used to be a bare default of ``1``, which is only correct when the
+    dataset happens to have analysed atom 1. On a partially analysed molecule
+    (``arwen.plt``: 33 atoms, 6 analysed) it names an atom with no data and the
+    viewer dies inside the extraction.
+
+    Args:
+        plt_path: Path to the .plt file.
+        requested: The ``--atom`` value, or ``None`` when the flag was omitted.
+
+    Returns:
+        ``requested`` when the file has data for it, otherwise the lowest
+        analysed atom number.
+
+    Raises:
+        FileNotFoundError: If the .plt file does not exist.
+        RuntimeError: If the file carries no analysed atoms at all, so there is
+            nothing the viewer could show.
+    """
+    atoms = discover_analyzed_atoms(plt_path)
+    if not atoms:
+        raise RuntimeError(
+            f"{plt_path} has no analysed atoms: it carries no AtomSphereData "
+            "zones. Run the Bondalyzer analysis on it before launching the viewer."
+        )
+    if requested is None:
+        return atoms[0].atom_number
+    if requested not in {atom.atom_number for atom in atoms}:
+        raise RuntimeError(
+            f"Atom #{requested} has no data in {plt_path}. Analysed atoms: "
+            f"{describe_analyzed_atoms(atoms)}. Choose one with --atom N, or "
+            "run --list-atoms for the full table."
+        )
+    return requested
 
 
 def _format_available_atoms(found: list[tuple[int, str]]) -> str:
@@ -9670,7 +9714,16 @@ def run_sphere_viewer(
 
 
 def main() -> None:
-    """CLI entrypoint for sphere_viewer."""
+    """CLI entrypoint for sphere_viewer.
+
+    The target atom is resolved against the file's inventory before the viewer
+    starts, so an unanalysed atom fails in seconds with the list of analysed
+    atoms rather than after a multi-gigabyte parse.
+
+    Raises:
+        SystemExit: If ``--list-atoms`` is given (after printing), or if the
+            requested atom has no data in the file.
+    """
     parser = argparse.ArgumentParser(
         prog="sphere_viewer.py",
         description="gba_topology2 Step 2: Isolated Atom Sphere & Micro-Cluster Interactive Viewer",
@@ -9685,8 +9738,16 @@ def main() -> None:
         "-a",
         "--atom",
         type=int,
-        default=1,
-        help="Target atom number to isolate (default: 1 for Pd1)",
+        default=None,
+        help=(
+            "Target atom number to isolate. Default: the lowest atom the file "
+            "carries data for, which is atom 1 on a fully analysed dataset."
+        ),
+    )
+    parser.add_argument(
+        "--list-atoms",
+        action="store_true",
+        help="List the atoms the file carries data for and exit",
     )
     parser.add_argument(
         "-p", "--port", type=int, default=None, help="Trame web server port"
@@ -9705,10 +9766,25 @@ def main() -> None:
     )
     args, unknown = parser.parse_known_args()
 
+    if args.list_atoms:
+        try:
+            atoms = discover_analyzed_atoms(args.plt_file)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(format_atom_table(atoms, os.path.basename(args.plt_file)))
+        raise SystemExit(0)
+
+    try:
+        atom_num = resolve_atom_number(args.plt_file, args.atom)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
     sys.argv = [sys.argv[0], args.plt_file] + unknown
     run_sphere_viewer(
         args.plt_file,
-        atom_num=args.atom,
+        atom_num=atom_num,
         port=args.port,
         open_browser=not args.server,
         params_path=args.params,
