@@ -71,8 +71,17 @@ trame viewer work. Standards: root `/AGENTS.md`.
   4 MB wslink message cap) and the rewrite exceeds the request; server-side per-atom
   actors mirror the existing Basin Patches pattern (421 actors on arwen).
 
+### Consolidation record (2026-12-09)
+
+- Branch `pendant/trame-viewer-multi-atom-contours` (Pendant worktree
+  `.pendant/worktrees/trame-viewer-multi-atom-contours`), branched from `main` at
+  `8359531`. Leg (linear, 4 commits): `10ad1d4` fix (multi-atom contours +
+  wireframe default + wedge apex + registry), `7beabf1` test
+  (`tests/test_trame_viewer_gba_spheres.py`), `f4f2d46` docs (this journal +
+  `.plans/`), this consolidation note. Tagged `consolidation/gba-multi-atom-contours`
+  at the tip; merged into `main` `--ff-only` after manual smoke test of the viewer
+  on arwen (operator-confirmed).
+
 ### Open
 
-- Manual smoke in a browser (`python BondalyzerParaView/trame_viewer.py <arwen .plt>`)
-  to confirm the interaction feel on real data.
 - Optional follow-ups (not requested): debounced contour sliders, shared-range toggle.
