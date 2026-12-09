@@ -90,6 +90,30 @@ launch directory is irrelevant. `tests/test_sphere_viewer_params_export.py`
 pins that, because a snapshot that silently landed in the checkout is a snapshot
 the operator cannot find.
 
+### 3.1.1 Choosing the atom
+
+A `.plt` describes the **whole molecule** and the **analysed subset**, and they
+are not the same size: only analysed atoms get an `AtomSphereData` zone.
+`arwen.plt` has 33 atoms and data for 6 (4, 8, 9, 10, 26, 33). So:
+
+```bash
+uv run python gba_topology2/src/sphere_viewer.py <file>.plt --list-atoms  # what is here?
+uv run python gba_topology2/src/sphere_viewer.py <file>.plt               # lowest analysed atom
+uv run python gba_topology2/src/sphere_viewer.py <file>.plt --atom 9      # a specific one
+```
+
+With no `--atom` the viewer opens the **lowest atom the file has data for**
+(atom 1 on a fully analysed dataset). The first control in the drawer is a
+**Select Atom** dropdown listing every analysed atom; switching rebuilds the
+analysis on that atom. An unanalysed atom is rejected at launch, in seconds,
+with the list to choose from — not after a multi-gigabyte parse.
+
+To ask the file what it has from a script, use
+`gba_topology2/src/atom_inventory.py` (`discover_analyzed_atoms`). It reads the
+Tecplot **header only**; do not use `extract_gba_zones_from_plt` for this, which
+parses the data of every zone (2.1 GB on `arwen.plt`, dominated by 832 basin
+zones) to learn what the header states in six lines.
+
 ### 3.2 Using `diagnose_params.py`
 
 ```bash
