@@ -21,7 +21,7 @@ import shutil
 import argparse
 import subprocess
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Callable, Optional, Dict, Any, List, Tuple
 import numpy as np
 
 # VTK Imports
@@ -850,6 +850,150 @@ def matches_field(source_name: str, target_name: str) -> bool:
     return norm_tgt in norm_src or norm_src in norm_tgt
 
 
+def resolve_sphere_field_array(poly: Any, sel_field: str) -> Optional[str]:
+    """Resolve which point-data array on a GBA atom-sphere mesh carries ``sel_field``.
+
+    Mirrors the historical single-sphere resolution order: exact name, then
+    normalized equality, then canonical-alias match (``matches_field``). The two
+    fuzzy passes are parity filtered: a "(condensed)" selection only matches
+    "(condensed)" arrays, and a plain selection only matches plain arrays.
+
+    Args:
+        poly: The sphere's ``vtkPolyData`` whose point data is scanned.
+        sel_field: Selected field display name from the dropdown.
+
+    Returns:
+        The matching array name on the sphere, or ``None`` if absent.
+    """
+    if poly is None or not sel_field:
+        return None
+    pd = poly.GetPointData()
+    if pd is None:
+        return None
+    sel_is_condensed = "(condensed)" in sel_field.lower()
+
+    def condensed_parity(arr_name: str) -> bool:
+        return ("(condensed)" in arr_name.lower()) == sel_is_condensed
+
+    for arr_i in range(pd.GetNumberOfArrays()):
+        arr_name = pd.GetArrayName(arr_i)
+        if arr_name and arr_name == sel_field:
+            return arr_name
+    sel_norm = normalize_field_name(sel_field)
+    for arr_i in range(pd.GetNumberOfArrays()):
+        arr_name = pd.GetArrayName(arr_i)
+        if arr_name and condensed_parity(arr_name) and normalize_field_name(arr_name) == sel_norm:
+            return arr_name
+    for arr_i in range(pd.GetNumberOfArrays()):
+        arr_name = pd.GetArrayName(arr_i)
+        if arr_name and condensed_parity(arr_name) and matches_field(arr_name, sel_field):
+            return arr_name
+    return None
+
+
+def compute_contour_levels(f_min: float, f_max: float, n_levels: int, is_log: bool) -> List[float]:
+    """Iso-values for ``n_levels`` across ``[f_min, f_max]``.
+
+    Log scale uses geometric spacing with the historical floors (min clamped to
+    1e-4, max to at least 10x the min); linear scale uses equal steps.
+
+    Args:
+        f_min: Lower bound of the field range.
+        f_max: Upper bound of the field range.
+        n_levels: Number of iso-values (clamped to >= 2).
+        is_log: True for logarithmic spacing.
+
+    Returns:
+        List of iso-values, length ``max(2, n_levels)``.
+    """
+    n = max(2, int(n_levels))
+    if is_log:
+        pos_min = max(f_min, 1e-4)
+        pos_max = max(f_max, pos_min * 10.0)
+        log_span = math.log10(pos_max) - math.log10(pos_min)
+        return [float(10 ** (math.log10(pos_min) + i * log_span / (n - 1))) for i in range(n)]
+    step_lin = (f_max - f_min) / (n - 1)
+    return [float(f_min + i * step_lin) for i in range(n)]
+
+
+def configure_atom_sphere_contours(
+    sphere: Dict[str, Any],
+    sel_field: str,
+    n_levels: int,
+    is_log: bool,
+    show_flood: bool,
+    show_contours: bool,
+    show_wireframe: bool,
+    colormap_builder: Callable[[int, float, float, bool], Any],
+) -> bool:
+    """Configure one registered GBA atom sphere for Atom Contours mode.
+
+    Resolves ``sel_field`` on this sphere's own mesh, takes the robust 2-98%
+    bounds of that array, applies a stepped flood LUT to the sphere's flood
+    mapper, sets the contour filter iso-values, and applies visibility: solid
+    always on; flood/contour/wireframe per the flags. A sphere whose mesh lacks
+    the field keeps solid (+ optional wireframe) only.
+
+    Args:
+        sphere: Registry entry from ``pipeline_data["gba_atom_spheres"]``.
+        sel_field: Selected field display name.
+        n_levels: Number of contour levels (>= 2 enforced).
+        is_log: Logarithmic level spacing.
+        show_flood: Show the flood (colormap) sphere surface.
+        show_contours: Show the iso-line contours.
+        show_wireframe: Show the sphere wireframe overlay.
+        colormap_builder: ``(n, f_min, f_max, is_log) -> vtkColorTransferFunction``.
+
+    Returns:
+        True when the field resolved on this sphere.
+    """
+    poly = sphere.get("poly")
+    flood_mapper = sphere.get("flood_mapper")
+    flood_actor = sphere.get("flood_actor")
+    contour_filter = sphere.get("contour_filter")
+    contour_actor = sphere.get("contour_actor")
+    solid_actor = sphere.get("solid_actor")
+    wireframe_actor = sphere.get("wireframe_actor")
+
+    if solid_actor is not None:
+        solid_actor.SetVisibility(True)
+    if wireframe_actor is not None:
+        wireframe_actor.SetVisibility(bool(show_wireframe))
+
+    target_field = resolve_sphere_field_array(poly, sel_field)
+    if target_field is None:
+        if flood_actor is not None:
+            flood_actor.SetVisibility(False)
+        if contour_actor is not None:
+            contour_actor.SetVisibility(False)
+        return False
+
+    arr = poly.GetPointData().GetArray(target_field)
+    f_min, f_max = get_robust_scalar_bounds(arr, lower_pct=2.0, upper_pct=98.0)
+    n = max(2, int(n_levels))
+
+    if show_flood and flood_mapper is not None and flood_actor is not None:
+        stepped_ctf = colormap_builder(n, f_min, f_max, is_log)
+        flood_mapper.SelectColorArray(target_field)
+        flood_mapper.SetLookupTable(stepped_ctf)
+        flood_mapper.SetScalarRange(f_min, f_max)
+        flood_actor.SetVisibility(True)
+    elif flood_actor is not None:
+        flood_actor.SetVisibility(False)
+
+    if show_contours and contour_filter is not None and contour_actor is not None:
+        contour_filter.SetInputArrayToProcess(0, 0, 0, 0, target_field)
+        levels = compute_contour_levels(f_min, f_max, n, is_log)
+        contour_filter.SetNumberOfContours(len(levels))
+        for i, val in enumerate(levels):
+            contour_filter.SetValue(i, val)
+        contour_filter.Update()
+        contour_actor.SetVisibility(True)
+    elif contour_actor is not None:
+        contour_actor.SetVisibility(False)
+    return True
+
+
 # Rich discrete palette of maximally distinct colors for neighboring basin coloring
 GBA_DISTINCT_PALETTE: List[Tuple[float, float, float]] = [
     (0.89, 0.10, 0.11),  # Red
@@ -1542,6 +1686,15 @@ def clear_pipeline_dataset(pipeline_data: Dict[str, Any], renderer: vtkRenderer)
             renderer.RemoveActor(p["actor"])
     pipeline_data["gba_patch_actors"] = []
 
+    # Per-atom GBA sphere actors live in the registry (legacy single-sphere keys
+    # alias the first entry, so nulling them after the registry removal is enough).
+    for sphere in pipeline_data.get("gba_atom_spheres", []):
+        for actor_key in ("wireframe_actor", "solid_actor", "nucleus_actor", "flood_actor", "contour_actor"):
+            sphere_actor = sphere.get(actor_key)
+            if sphere_actor:
+                renderer.RemoveActor(sphere_actor)
+    pipeline_data["gba_atom_spheres"] = []
+
     for key in (
         "gba_sphere_actor",
         "gba_sphere_solid_actor",
@@ -1552,9 +1705,7 @@ def clear_pipeline_dataset(pipeline_data: Dict[str, Any], renderer: vtkRenderer)
         "gba_wedge_actor",
         "gba_wedge_edge_actor",
     ):
-        if pipeline_data.get(key):
-            renderer.RemoveActor(pipeline_data[key])
-            pipeline_data[key] = None
+        pipeline_data[key] = None
 
     pipeline_data["gba_surface_blocks"] = []
     pipeline_data["atoms"] = []
@@ -2076,14 +2227,21 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     gba_surface_blocks.append({"poly": poly_b, "meta": entry})
 
                 elif ztype == "AtomSphereData":
-                    pipeline_data["gba_sphere_poly"] = poly_b
+                    # One registry entry per GBA atom sphere: flood/contours render on
+                    # ALL atoms (selection-independent, mirroring Basin Patches). The
+                    # legacy single-sphere keys stay pinned to the FIRST sphere zone so
+                    # existing consumers (cleanup, wedge fallback, camera focus) keep a
+                    # deterministic reference.
+                    is_first_sphere = not pipeline_data.get("gba_atom_spheres")
+                    sphere_atom_type = str(entry.get("atom_type", "")).strip()
+                    sphere_atom_number = str(entry.get("atom_number", "")).strip()
 
                     # Extract SphereRadius from zone aux metadata
+                    sr_val = float(pipeline_data.get("gba_sphere_radius", 1.0))
                     sr_aux = entry.get("aux", {}).get("SphereRadius")
                     if sr_aux:
                         try:
                             sr_val = float(sr_aux)
-                            pipeline_data["gba_sphere_radius"] = sr_val
                         except ValueError:
                             pass
 
@@ -2091,15 +2249,14 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     mapper.SetInputData(poly_b)
                     mapper.ScalarVisibilityOff()
 
-                    actor = vtkActor()
-                    actor.SetMapper(mapper)
-                    actor.GetProperty().SetRepresentationToWireframe()
-                    actor.GetProperty().SetColor(0.85, 0.85, 0.85)
-                    actor.GetProperty().SetOpacity(0.35)
-                    actor.GetProperty().SetLineWidth(1.2)
-                    actor.SetVisibility(False)
-                    renderer.AddActor(actor)
-                    pipeline_data["gba_sphere_actor"] = actor
+                    wireframe_actor = vtkActor()
+                    wireframe_actor.SetMapper(mapper)
+                    wireframe_actor.GetProperty().SetRepresentationToWireframe()
+                    wireframe_actor.GetProperty().SetColor(0.85, 0.85, 0.85)
+                    wireframe_actor.GetProperty().SetOpacity(0.35)
+                    wireframe_actor.GetProperty().SetLineWidth(1.2)
+                    wireframe_actor.SetVisibility(False)
+                    renderer.AddActor(wireframe_actor)
 
                     # Solid GBA Sphere Base Actor (substitutes for the ball-and-stick sphere in GBA tools)
                     solid_mapper = vtkPolyDataMapper()
@@ -2115,7 +2272,6 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     solid_actor.GetProperty().SetSpecularPower(30)
                     solid_actor.SetVisibility(False)
                     renderer.AddActor(solid_actor)
-                    pipeline_data["gba_sphere_solid_actor"] = solid_actor
 
                     # Small nucleus sphere marker at the center
                     nucleus_src = vtkSphereSource()
@@ -2124,7 +2280,6 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     nucleus_src.SetPhiResolution(16)
                     nucleus_bnds = poly_b.GetBounds()
                     nucleus_center = [(nucleus_bnds[0] + nucleus_bnds[1]) * 0.5, (nucleus_bnds[2] + nucleus_bnds[3]) * 0.5, (nucleus_bnds[4] + nucleus_bnds[5]) * 0.5]
-                    pipeline_data["gba_nucleus_center"] = nucleus_center
                     nucleus_src.SetCenter(nucleus_center[0], nucleus_center[1], nucleus_center[2])
                     nucleus_src.Update()
 
@@ -2139,7 +2294,6 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     nucleus_actor.GetProperty().SetDiffuse(0.7)
                     nucleus_actor.SetVisibility(False)
                     renderer.AddActor(nucleus_actor)
-                    pipeline_data["gba_nucleus_actor"] = nucleus_actor
 
                     # Atom Surface Flood
                     gba_atom_flood_mapper = vtkPolyDataMapper()
@@ -2155,8 +2309,6 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     gba_atom_flood_actor.GetProperty().SetSpecularPower(30)
                     gba_atom_flood_actor.SetVisibility(False)
                     renderer.AddActor(gba_atom_flood_actor)
-                    pipeline_data["gba_atom_flood_mapper"] = gba_atom_flood_mapper
-                    pipeline_data["gba_atom_flood_actor"] = gba_atom_flood_actor
 
                     # Atom Surface Contours
                     gba_atom_contour_filter = vtkContourFilter()
@@ -2173,8 +2325,33 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
                     gba_atom_contour_actor.GetProperty().SetLighting(False)
                     gba_atom_contour_actor.SetVisibility(False)
                     renderer.AddActor(gba_atom_contour_actor)
-                    pipeline_data["gba_atom_contour_filter"] = gba_atom_contour_filter
-                    pipeline_data["gba_atom_contour_actor"] = gba_atom_contour_actor
+
+                    pipeline_data.setdefault("gba_atom_spheres", []).append({
+                        "atom_id": f"{sphere_atom_type}{sphere_atom_number}",
+                        "atom_type": sphere_atom_type,
+                        "atom_number": sphere_atom_number,
+                        "radius": sr_val,
+                        "center": nucleus_center,
+                        "poly": poly_b,
+                        "wireframe_actor": wireframe_actor,
+                        "solid_actor": solid_actor,
+                        "nucleus_actor": nucleus_actor,
+                        "flood_mapper": gba_atom_flood_mapper,
+                        "flood_actor": gba_atom_flood_actor,
+                        "contour_filter": gba_atom_contour_filter,
+                        "contour_actor": gba_atom_contour_actor,
+                    })
+                    if is_first_sphere:
+                        pipeline_data["gba_sphere_poly"] = poly_b
+                        pipeline_data["gba_sphere_radius"] = sr_val
+                        pipeline_data["gba_sphere_actor"] = wireframe_actor
+                        pipeline_data["gba_sphere_solid_actor"] = solid_actor
+                        pipeline_data["gba_nucleus_center"] = nucleus_center
+                        pipeline_data["gba_nucleus_actor"] = nucleus_actor
+                        pipeline_data["gba_atom_flood_mapper"] = gba_atom_flood_mapper
+                        pipeline_data["gba_atom_flood_actor"] = gba_atom_flood_actor
+                        pipeline_data["gba_atom_contour_filter"] = gba_atom_contour_filter
+                        pipeline_data["gba_atom_contour_actor"] = gba_atom_contour_actor
 
                 elif ztype == "CondensedBasinSphere":
                     mapper = vtkPolyDataMapper()
@@ -2424,7 +2601,7 @@ def run_trame_app(vtm_path: Optional[str] = None, server_name: str = "bondalyzer
     state.gba_wedge_opacity = 0.55
     state.gba_show_wedge_edges = True
     state.gba_visualization_mode = "basins"
-    state.gba_show_sphere_boundary = True
+    state.gba_show_sphere_boundary = False
     state.gba_show_min_basins = True
     state.gba_show_max_basins = False
     state.gba_active_basins_count = 0
@@ -2707,30 +2884,18 @@ def run_trame_app(vtm_path: Optional[str] = None, server_name: str = "bondalyzer
 
     def update_gba_patches():
         is_gba = (state.active_nav_mode == "gba")
-        gba_sphere_actor = pipeline_data.get("gba_sphere_actor")
-        gba_sphere_solid_actor = pipeline_data.get("gba_sphere_solid_actor")
-        gba_nucleus_actor = pipeline_data.get("gba_nucleus_actor")
-        gba_atom_flood_actor = pipeline_data.get("gba_atom_flood_actor")
-        gba_atom_flood_mapper = pipeline_data.get("gba_atom_flood_mapper")
-        gba_atom_contour_actor = pipeline_data.get("gba_atom_contour_actor")
-        gba_atom_contour_filter = pipeline_data.get("gba_atom_contour_filter")
         gba_highlight_actor = pipeline_data.get("gba_highlight_actor")
         gba_wedge_actor = pipeline_data.get("gba_wedge_actor")
         gba_wedge_edge_actor = pipeline_data.get("gba_wedge_edge_actor")
         gba_patch_actors = pipeline_data.get("gba_patch_actors", [])
-        gba_sphere_poly = pipeline_data.get("gba_sphere_poly")
+        gba_atom_spheres = pipeline_data.get("gba_atom_spheres", [])
 
         if not is_gba:
-            if gba_sphere_actor is not None:
-                gba_sphere_actor.SetVisibility(False)
-            if gba_sphere_solid_actor is not None:
-                gba_sphere_solid_actor.SetVisibility(False)
-            if gba_nucleus_actor is not None:
-                gba_nucleus_actor.SetVisibility(False)
-            if gba_atom_flood_actor is not None:
-                gba_atom_flood_actor.SetVisibility(False)
-            if gba_atom_contour_actor is not None:
-                gba_atom_contour_actor.SetVisibility(False)
+            for sp in gba_atom_spheres:
+                for actor_key in ("wireframe_actor", "solid_actor", "nucleus_actor", "flood_actor", "contour_actor"):
+                    sp_actor = sp.get(actor_key)
+                    if sp_actor is not None:
+                        sp_actor.SetVisibility(False)
             if gba_highlight_actor is not None:
                 gba_highlight_actor.SetVisibility(False)
             if gba_wedge_actor is not None:
@@ -2743,105 +2908,52 @@ def run_trame_app(vtm_path: Optional[str] = None, server_name: str = "bondalyzer
             request_view_update()
             return
 
-        if gba_nucleus_actor is not None:
-            gba_nucleus_actor.SetVisibility(True)
+        for sp in gba_atom_spheres:
+            if sp.get("nucleus_actor") is not None:
+                sp["nucleus_actor"].SetVisibility(True)
 
         vis_mode = state.gba_visualization_mode
 
         if vis_mode == "contours":
             for p in gba_patch_actors:
                 p["actor"].SetVisibility(False)
-            if gba_sphere_solid_actor is not None:
-                gba_sphere_solid_actor.SetVisibility(False)
 
-            if gba_sphere_actor is not None:
-                gba_sphere_actor.SetVisibility(bool(state.gba_show_sphere_boundary))
-
-            if gba_sphere_poly is not None and gba_atom_flood_actor is not None and gba_atom_contour_actor is not None:
-                pd = gba_sphere_poly.GetPointData()
-                sel_field = state.selected_condensed_field
-                sel_is_condensed = "(condensed)" in (sel_field or "").lower()
-
-                def condensed_parity(arr_name: str) -> bool:
-                    return ("(condensed)" in arr_name.lower()) == sel_is_condensed
-
-                target_field = None
-                for arr_i in range(pd.GetNumberOfArrays()):
-                    arr_name = pd.GetArrayName(arr_i)
-                    if arr_name and arr_name == sel_field:
-                        target_field = arr_name
-                        break
-
-                if target_field is None:
-                    sel_norm = normalize_field_name(sel_field)
-                    for arr_i in range(pd.GetNumberOfArrays()):
-                        arr_name = pd.GetArrayName(arr_i)
-                        if arr_name and condensed_parity(arr_name) and normalize_field_name(arr_name) == sel_norm:
-                            target_field = arr_name
-                            break
-
-                if target_field is None:
-                    for arr_i in range(pd.GetNumberOfArrays()):
-                        arr_name = pd.GetArrayName(arr_i)
-                        if arr_name and condensed_parity(arr_name) and matches_field(arr_name, sel_field):
-                            target_field = arr_name
-                            break
-
-                if target_field is not None:
-                    arr = pd.GetArray(target_field)
-                    f_min, f_max = get_robust_scalar_bounds(arr, lower_pct=2.0, upper_pct=98.0)
-                    n_levels = max(2, int(state.gba_num_contours))
-                    is_log = (state.gba_scale_type == "log")
-
-                    if state.gba_show_flood:
-                        stepped_ctf = build_discrete_colormap(n_levels, f_min, f_max, is_log)
-                        gba_atom_flood_mapper.SelectColorArray(target_field)
-                        gba_atom_flood_mapper.SetLookupTable(stepped_ctf)
-                        gba_atom_flood_mapper.SetScalarRange(f_min, f_max)
-                        gba_atom_flood_actor.SetVisibility(True)
-                    else:
-                        gba_atom_flood_actor.SetVisibility(False)
-
-                    if state.gba_show_contours:
-                        gba_atom_contour_filter.SetInputArrayToProcess(0, 0, 0, 0, target_field)
-                        if is_log:
-                            pos_min = max(f_min, 1e-4)
-                            pos_max = max(f_max, pos_min * 10.0)
-                            log_vals = [
-                                float(10 ** (math.log10(pos_min) + i * (math.log10(pos_max) - math.log10(pos_min)) / (n_levels - 1)))
-                                for i in range(n_levels)
-                            ]
-                            gba_atom_contour_filter.SetNumberOfContours(n_levels)
-                            for i, val in enumerate(log_vals):
-                                gba_atom_contour_filter.SetValue(i, val)
-                        else:
-                            step_lin = (f_max - f_min) / (n_levels - 1)
-                            gba_atom_contour_filter.SetNumberOfContours(n_levels)
-                            for i in range(n_levels):
-                                gba_atom_contour_filter.SetValue(i, f_min + i * step_lin)
-
-                        gba_atom_contour_filter.Update()
-                        gba_atom_contour_actor.SetVisibility(True)
-                    else:
-                        gba_atom_contour_actor.SetVisibility(False)
-                else:
-                    gba_atom_flood_actor.SetVisibility(False)
-                    gba_atom_contour_actor.SetVisibility(False)
+            # Contours render on every GBA atom sphere, independent of the atom
+            # dropdown selection; each sphere uses its own field array and its own
+            # robust 2-98% range (atoms differ widely, e.g. H vs C basins).
+            sel_field = state.selected_condensed_field
+            n_levels = max(2, int(state.gba_num_contours))
+            is_log = state.gba_scale_type == "log"
+            resolved_count = 0
+            for sp in gba_atom_spheres:
+                if configure_atom_sphere_contours(
+                    sp,
+                    sel_field,
+                    n_levels,
+                    is_log,
+                    show_flood=bool(state.gba_show_flood),
+                    show_contours=bool(state.gba_show_contours),
+                    show_wireframe=bool(state.gba_show_sphere_boundary),
+                    colormap_builder=build_discrete_colormap,
+                ):
+                    resolved_count += 1
+            if gba_atom_spheres and resolved_count == 0:
+                print(f"[Bondalyzer] Warning: field '{sel_field}' not found on any GBA atom sphere.")
 
             state.gba_active_basins_count = 0
             render_window.Render()
             request_view_update()
             return
 
-        if gba_atom_flood_actor is not None:
-            gba_atom_flood_actor.SetVisibility(False)
-        if gba_atom_contour_actor is not None:
-            gba_atom_contour_actor.SetVisibility(False)
-
-        if gba_sphere_actor is not None:
-            gba_sphere_actor.SetVisibility(bool(state.gba_show_sphere_boundary))
-        if gba_sphere_solid_actor is not None:
-            gba_sphere_solid_actor.SetVisibility(True)
+        for sp in gba_atom_spheres:
+            if sp.get("flood_actor") is not None:
+                sp["flood_actor"].SetVisibility(False)
+            if sp.get("contour_actor") is not None:
+                sp["contour_actor"].SetVisibility(False)
+            if sp.get("solid_actor") is not None:
+                sp["solid_actor"].SetVisibility(True)
+            if sp.get("wireframe_actor") is not None:
+                sp["wireframe_actor"].SetVisibility(bool(state.gba_show_sphere_boundary))
 
         sel_field = state.selected_condensed_field
         show_min = bool(state.gba_show_min_basins)
@@ -2935,13 +3047,22 @@ def run_trame_app(vtm_path: Optional[str] = None, server_name: str = "bondalyzer
         atom_type = basin_entry.get("atom_type", "")
         basin_idx = basin_entry.get("basin_index", 0)
 
-        # 1. Prefer true geometric center of the GBA sphere mesh if available
-        if "gba_nucleus_center" in pipeline_data and pipeline_data["gba_nucleus_center"] is not None:
+        # 1. Prefer the registered sphere nucleus center of the basin's OWN atom, so
+        # wedges on multi-atom datasets apex at the correct nucleus (the legacy
+        # single-sphere key is just the first sphere and would misplace every other).
+        nucleus_pos = None
+        for sp in pipeline_data.get("gba_atom_spheres", []):
+            if str(sp.get("atom_number", "")) == str(atom_num) and (
+                not atom_type or str(sp.get("atom_type", "")) == str(atom_type).strip()
+            ):
+                nucleus_pos = list(sp["center"])
+                break
+        if nucleus_pos is None and pipeline_data.get("gba_nucleus_center") is not None:
             nucleus_pos = list(pipeline_data["gba_nucleus_center"])
-        elif "gba_sphere_poly" in pipeline_data and pipeline_data["gba_sphere_poly"] is not None:
+        elif nucleus_pos is None and pipeline_data.get("gba_sphere_poly") is not None:
             bnds = pipeline_data["gba_sphere_poly"].GetBounds()
             nucleus_pos = [(bnds[0] + bnds[1]) * 0.5, (bnds[2] + bnds[3]) * 0.5, (bnds[4] + bnds[5]) * 0.5]
-        else:
+        elif nucleus_pos is None:
             nucleus_pos = [0.0, 0.0, 0.0]
             # Match atom by ID or element name (e.g. C1, Pd1, etc.)
             matched = False
