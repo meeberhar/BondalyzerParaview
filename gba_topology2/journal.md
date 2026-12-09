@@ -7436,3 +7436,123 @@ snapshot names none, and a pre-feature snapshot loads with no error.
 
 Step 6: the stretched crystal, and the orientation contract written down where
 the operator will read it.
+
+## Basin boundary overlays, Step 6: the library sees the whole directory, and says so
+
+Step 6 was the cross-system case: export the basins of the UNDISTORTED crystal
+and draw them on the stretched one. The frame contract already made the geometry
+work -- unit radials, placed with the target sphere's centre and radius -- so the
+gap was not mathematical. It was that the operator could not SELECT the file.
+
+### The bug was a scope, not a formula
+
+`list_overlays(plt)` matches `<stem>_*.overlay.json`, which is the derived-file
+naming rule and the right scope for "the basins I made on this dataset". It is
+the wrong scope for the comparison: an overlay is named after the dataset it came
+FROM, so `Pd_rho.overlay.json` beside an open `Pd_stretched.plt` is invisible to
+the dropdown. The feature's headline use case could not be reached from the UI.
+
+`list_directory_overlays(plt)` scans the whole directory and orders it "yours,
+then the neighbourhood": this dataset's companions first (stem prefix), then every
+other overlay by name and mtime. `list_overlays` stays -- it is the companion-only
+scan the CLI and the staleness checks want, and the two scopes answer different
+questions.
+
+### The label rule, and why it is not `origin/name`
+
+Labelled `rho`, a foreign `Pd_rho.overlay.json` is indistinguishable in the
+dropdown from `Pd_stretched_rho.overlay.json`. Choosing the wrong one draws the
+comparison's CONTROL as its result, which is the one mistake this experiment
+cannot survive. So a foreign overlay is labelled with its FULL stem+name
+(`Pd_rho`), and only this dataset's own files are stripped to the bare name.
+
+The nicer `origin / name` label was considered and rejected: `slugify_overlay_name`
+KEEPS underscores, so `Pd_rho_max` + name `basins` and `Pd_rho` + name `max_basins`
+are the same filename. No rule can tell where the stem ends without opening the
+file, and the file's own `source.plt_path` -- the only authority -- is something a
+directory scan must not read. The rationale is in the `overlay_label` docstring so
+the next reader does not "improve" it.
+
+### The orientation contract, where the operator reads it
+
+The file carries directions with no frame attached. Placing them in the target
+sphere's orientation is exactly right for a cell stretched along its axes and
+exactly wrong for a rotated cell -- and nothing fails loudly, the picture is just
+not the boundary. The card now shows a warning whenever
+`active_overlay.source.plt_path !== plt_file_full`. The comparison must use the
+ABSOLUTE path: overlays record their source absolutely, so comparing against
+`state.plt_file` (a bare basename) would flag every overlay as foreign. Hence the
+new `state.plt_file_full`, set at launch and on every mesh reload.
+
+### Verified on the real viewer
+
+Probe: `files/overlay-probe/probe_cross_system.py`, two runs -- export from
+`Pd_06_10k_rotated_system.plt` with the index -3 snapshot, then import the file
+while a DIFFERENT dataset is open.
+
+```
+library rows=1  foreign file listed=True
+label: 'Pd_06_10k_rotated_system_xsys_shape_index'
+imported: True | error: ''
+  rings: 38 (max 12, min 26)  connections: 256  fallbacks: 0
+  cps: 66 (max 12, min 26, saddle 28)
+```
+
+On `Pd_5k_rotated_system.plt` (same radius, different dataset):
+
+```
+B sphere: center=(-6.9e-06, 2.9e-05, -2.6e-06) R=1.0385   (A recorded R=1.0385)
+  max pts= 3084 r_min=1.053011 r_max=1.053011 expected=1.053011
+  min pts= 3098 r_min=1.053011 r_max=1.053011 expected=1.053011
+  cp  pts=   66 r_min=1.038472 r_max=1.038472
+visibility: 1 1 1
+cross-system notice condition: True
+after field switch to 'V (condensed)': identical=True visible=1
+after clear: visible=0 active=None
+```
+
+Every ring point sits at exactly `R_target x OVERLAY_LIFT`, and the CP glyphs at
+exactly `R_target` -- the placement used B's centre and B's radius, not the file's
+(`A source_center (-0.0, 0.0, 0.0)` vs `B centre used (-0.0, 0.0, -0.0)`).
+
+To prove the radius is really taken from the target, the same file was imported on
+`ethene.plt`, whose sphere is a quarter the size:
+
+```
+B sphere: center=(-0.0014, 0.0000, 1.2609) R=0.4127   (A recorded R=1.0385)
+  max pts= 3084 r_min=0.418497 r_max=0.418497 expected=0.418497
+  min pts= 3098 r_min=0.418497 r_max=0.418497 expected=0.418497
+  cp  pts=   66 r_min=0.412719 r_max=0.412719
+```
+
+The Pd basins land on the ethene sphere's surface, scaled and re-centred, with the
+warning up. That is the frame contract doing its job -- and the reason the warning
+exists: a Pd basin ring on an ethene sphere is geometrically perfect and
+physically meaningless, and the operator is the one who has to know the difference.
+
+### Files
+
+* `gba_topology2/src/basin_overlay.py` -- `list_directory_overlays`,
+  `overlay_label`, both exported; the module docstring now points at the card's
+  warning as the place the orientation contract is stated to the operator.
+* `gba_topology2/src/sphere_viewer.py` -- the library scan and the row labels use
+  them; `OVERLAY_LIBRARY_SUFFIX` is gone (the label rule lives in one place);
+  `state.plt_file_full` at launch and on mesh reload; the cross-system `VAlert`.
+* `tests/test_basin_overlay.py` -- 6 new tests: the sibling file is listed, own
+  dataset sorts first, missing directory, and the label rule (own stripped,
+  foreign whole, non-overlay unchanged).
+* `tests/test_sphere_viewer_overlay_import.py` -- the row tests rewritten for the
+  cross-system labels, plus the card's warning and the absolute-path comparison.
+
+### Open
+
+The overlay feature is complete end to end: export (viewer + CLI), import (library
++ upload), draw (three actors, three switches), survive (all fields, snapshots),
+and cross-system. Two known sharp edges, both deliberate:
+
+* Export overwrites a same-named file without asking. The name is operator-typed
+  and the timestamp is in the file, not the name; a confirm dialog in trame is a
+  round trip for a case the operator controls.
+* A foreign overlay is accepted on ANY dataset. The warning is the mitigation; a
+  hard refusal would block the legitimate stretched-crystal case, which is
+  indistinguishable from the nonsense case without knowing the physics.

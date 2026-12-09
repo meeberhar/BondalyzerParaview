@@ -37,7 +37,9 @@ source.** Directions are stored with no frame attached, so a rotated crystal
 would need a rotation the file does not carry. That is deliberate -- a rotation
 matrix is a knob that can be set wrong, and the use case (stretch a cubic cell
 along z, recompute the fields) preserves the axes. The contract is restated on
-:func:`place_overlay`, where violating it is visible.
+:func:`place_overlay`, where violating it is visible, and the viewer's overlay
+card shows it as a warning the moment the imported file names a different
+``.plt`` than the one on screen.
 
 The source centre and radius ARE recorded, as provenance: they say what the
 overlay was measured on, and they let a reader verify the unit radials.
@@ -82,8 +84,10 @@ __all__ = [
     "compute_overlay_stats",
     "cp_from_row",
     "default_overlay_path",
+    "list_directory_overlays",
     "list_overlays",
     "overlay_from_dict",
+    "overlay_label",
     "overlay_summary",
     "overlay_to_dict",
     "place_overlay",
@@ -1181,6 +1185,79 @@ def list_overlays(plt_path: str | os.PathLike[str]) -> list[str]:
         if e.startswith(prefix) and e.endswith(OVERLAY_SUFFIX)
     ]
     return sorted(found, key=lambda p: (os.path.basename(p), _mtime(p)))
+
+
+def list_directory_overlays(plt_path: str | os.PathLike[str]) -> list[str]:
+    """Every overlay in the directory of a ``.plt``, this dataset's first.
+
+    The cross-system library. :func:`list_overlays` returns the overlays NAMED
+    AFTER this ``.plt`` (``<stem>_*.overlay.json``), which is the derived-file
+    rule; that is the right scope for "the basins I made on this dataset" and
+    the wrong scope for the comparison the feature exists for -- drawing the
+    UNDISTORTED crystal's basins on the stretched one, where the file is named
+    after the dataset it came from and so does not match the open stem.
+
+    Ordering puts this dataset's overlays first, then every other overlay in the
+    directory by name, so the dropdown reads "yours, then the neighbourhood".
+
+    Args:
+        plt_path: The ``.plt`` whose directory to scan.
+
+    Returns:
+        Absolute paths. Empty when the directory does not exist.
+    """
+    abs_plt = os.path.abspath(str(plt_path))
+    directory = os.path.dirname(abs_plt)
+    stem = os.path.splitext(os.path.basename(abs_plt))[0]
+    prefix = f"{stem}_"
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return []
+    found = [os.path.join(directory, e) for e in entries if e.endswith(OVERLAY_SUFFIX)]
+    return sorted(
+        found,
+        key=lambda p: (
+            0 if os.path.basename(p).startswith(prefix) else 1,
+            os.path.basename(p),
+            _mtime(p),
+        ),
+    )
+
+
+def overlay_label(plt_path: str | os.PathLike[str], overlay_path: str) -> str:
+    """The dropdown label for one overlay: its name, or its whole stem+name.
+
+    An overlay's filename is ``<source_stem>_<name>.overlay.json`` -- named after
+    the dataset it came FROM. So beside a stretched crystal,
+    ``Pd_rho.overlay.json`` holds the UNDISTORTED basins, and a dropdown that
+    labels it ``rho`` -- the same word it uses for
+    ``Pd_stretched_rho.overlay.json`` -- invites the exact mix-up the comparison
+    cannot survive: choosing the wrong one draws the control as the result.
+
+    A foreign overlay is therefore labelled with its FULL stem-plus-name, which
+    is unambiguous and needs no guess. Splitting it into ``origin/name`` would
+    look nicer, and would be a lie: the name is slugified and may itself contain
+    underscores (``rho_max_basins``), so no rule can tell where the stem ends
+    without opening the file -- and the file's own ``source.plt_path`` is the
+    only authority, which a directory scan must not read.
+
+    Args:
+        plt_path: The ``.plt`` currently open.
+        overlay_path: The overlay file found beside it.
+
+    Returns:
+        ``"rho"`` for this dataset's own ``<stem>_rho.overlay.json``;
+        ``"Pd_rho"`` for a sibling dataset's overlay, stem and all; and the
+        filename unchanged for a file that is not an overlay at all.
+    """
+    stem = os.path.splitext(os.path.basename(str(plt_path)))[0]
+    name = os.path.basename(str(overlay_path))
+    if not name.endswith(OVERLAY_SUFFIX):
+        return name
+    base = name[: -len(OVERLAY_SUFFIX)]
+    prefix = f"{stem}_"
+    return base[len(prefix) :] if name.startswith(prefix) else base
 
 
 def write_overlay(overlay: BoundaryOverlay, path: str | os.PathLike[str]) -> str:

@@ -98,8 +98,9 @@ from gba_topology2.src.basin_overlay import (
     LEVEL_SMOOTHED,
     BoundaryOverlay,
     default_overlay_path,
-    list_overlays,
+    list_directory_overlays,
     overlay_from_dict,
+    overlay_label,
     overlay_summary,
     overlay_to_dict,
     place_points,
@@ -604,38 +605,30 @@ def resolve_export_level(l1_on: bool, l2_on: bool) -> int:
     return LEVEL_REFINED if l1_on else LEVEL_GEODESIC
 
 
-#: The suffix :func:`~gba_topology2.src.basin_overlay.list_overlays` matches,
-#: minus the ``.json`` the viewer's ``accept`` filter shows.
-OVERLAY_LIBRARY_SUFFIX = ".overlay.json"
-
-
 def overlay_library_rows(plt_path: str, paths: Sequence[str]) -> list[dict[str, str]]:
     """Turn overlay file paths into the import dropdown's rows.
 
-    A file beside the ``.plt`` is named ``<stem>_<name>.overlay.json``, where
-    ``<name>`` is what the operator typed at export time. The dropdown shows
-    that name and carries the absolute path, because the path is what the
-    import reads and the name is what the operator recognises.
+    The label is what the operator recognises and the value is what the import
+    reads, so a row carries both. Labels come from
+    :func:`~gba_topology2.src.basin_overlay.overlay_label`: this dataset's own
+    ``<stem>_rho.overlay.json`` is ``rho``, and a sibling dataset's
+    ``Pd_rho.overlay.json`` is ``Pd_rho``, stem and all -- the cross-system case,
+    where that distinction IS the experiment.
 
     Args:
-        plt_path: The ``.plt`` whose stem prefixes every companion overlay.
+        plt_path: The ``.plt`` currently open.
         paths: Absolute overlay paths, e.g. from
-            :func:`~gba_topology2.src.basin_overlay.list_overlays`.
+            :func:`~gba_topology2.src.basin_overlay.list_directory_overlays`.
 
     Returns:
-        ``{"title": name, "value": path}`` rows, in the order given (which is
-        the library's name-then-mtime order, so the newest of two same-named
-        overlays is last).
+        ``{"title": label, "value": path}`` rows, in the order given (which is
+        the library's own-scan order: this dataset first, then the rest by name
+        and mtime).
     """
-    stem = os.path.splitext(os.path.basename(str(plt_path)))[0]
-    prefix = f"{stem}_"
-    rows: list[dict[str, str]] = []
-    for path in paths:
-        label = os.path.basename(str(path))
-        if label.startswith(prefix) and label.endswith(OVERLAY_LIBRARY_SUFFIX):
-            label = label[len(prefix) : -len(OVERLAY_LIBRARY_SUFFIX)]
-        rows.append({"title": label, "value": str(path)})
-    return rows
+    return [
+        {"title": overlay_label(plt_path, str(path)), "value": str(path)}
+        for path in paths
+    ]
 
 
 # basin v11 -- the two gate constants, one per polarity, and the colour each
@@ -2829,6 +2822,10 @@ def run_sphere_viewer(
     # through ``vuetify_config=`` on the layout below.
     default_field = field_items[0]["value"] if field_items else "Electron Density"
     state.plt_file = os.path.basename(session.plt_path)
+    # The absolute path, for the overlay card's cross-system notice: an overlay
+    # records its source as an absolute path, so comparing against a bare
+    # filename would flag every overlay as foreign.
+    state.plt_file_full = os.path.abspath(session.plt_path)
     state.atom_info = session.atom_info
     state.geom_info = _geom_info_for_state(session)
     state.field_items = session.field_items
@@ -5725,6 +5722,7 @@ def run_sphere_viewer(
             contour_filter.SetInputData(session.render_poly)
             sphere_wire_mapper.SetInputData(session.render_poly)
             state.plt_file = os.path.basename(session.plt_path)
+            state.plt_file_full = os.path.abspath(session.plt_path)
             state.atom_info = session.atom_info
             state.geom_info = _geom_info_for_state(session)
             state.field_items = session.field_items
@@ -5974,15 +5972,16 @@ def run_sphere_viewer(
     def refresh_overlay_library() -> None:
         """Rescan the directory beside the .plt for overlay files.
 
-        The result is the import dropdown's content: one row per
-        ``<stem>_*.overlay.json``, labelled by the name the operator gave it at
-        export time and valued by its absolute path. An unreadable file is
-        skipped with a printed warning -- a library entry that cannot be parsed
-        must not hide the entries that can.
+        The whole directory, not only this dataset's companions: the
+        cross-system comparison -- the undistorted basins drawn on the stretched
+        crystal -- has a file named after the dataset it came FROM, which does
+        not match the open stem. This dataset's overlays are listed first and
+        the rest are labelled with their full stem+name, so the two are never
+        confused.
         """
         try:
             plt_path = str(session.plt_path or "")
-            paths = list_overlays(plt_path)
+            paths = list_directory_overlays(plt_path)
         except (OSError, ValueError, TypeError) as exc:
             print(f"[sphere_viewer] Overlay library scan failed: {exc}")
             state.overlay_library = []
@@ -9208,6 +9207,26 @@ def run_sphere_viewer(
                                 "{{ active_overlay.source.plt_path }} on field "
                                 "{{ active_overlay.source.field }}",
                                 classes="text-caption text-medium-emphasis font-mono",
+                            )
+                            # Shown when the overlay came from a DIFFERENT .plt:
+                            # the cross-system case, and the one assumption the
+                            # comparison rests on. The file stores directions with
+                            # no frame attached, so a rotated source would draw a
+                            # rotated picture of the wrong sphere and nothing here
+                            # would complain. Stretching a cell along its axes
+                            # preserves the axes, which is the use case; a rotated
+                            # cell is not, and the operator has to know that.
+                            v3.VAlert(
+                                "From another dataset: the overlay carries "
+                                "directions, not a frame. It is placed in the "
+                                "orientation of the sphere being drawn, so the "
+                                "two crystals must share an orientation -- a "
+                                "stretch along the cell axes does, a rotated "
+                                "cell does not.",
+                                type="warning",
+                                variant="tonal",
+                                density="compact",
+                                v_if="active_overlay.source.plt_path !== plt_file_full",
                             )
                             # The counts and the refinement-level histogram are
                             # printed by the summary block below, NOT dereferenced

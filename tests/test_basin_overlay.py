@@ -38,8 +38,10 @@ from gba_topology2.src.basin_overlay import (
     compute_overlay_stats,
     cp_from_row,
     default_overlay_path,
+    list_directory_overlays,
     list_overlays,
     overlay_from_dict,
+    overlay_label,
     overlay_summary,
     overlay_to_dict,
     place_overlay,
@@ -715,6 +717,60 @@ class TestFiles:
 
         with pytest.raises(TypeError, match="not a JSON object"):
             read_overlay(str(path))
+
+    def test_list_directory_overlays_includes_a_siblings_file(
+        self, tmp_path: Any
+    ) -> None:
+        """The cross-system library: the file is named after where it came FROM.
+
+        Drawing the undistorted crystal's basins on the stretched one is the
+        whole point of the feature, and that file is ``Pd_rho.overlay.json``
+        beside ``Pd_stretched.plt`` -- invisible to the companion-only scan.
+        """
+        (tmp_path / "Pd_stretched.plt").write_text("x")
+        (tmp_path / f"Pd_stretched_rho{OVERLAY_SUFFIX}").write_text("{}")
+        (tmp_path / f"Pd_rho{OVERLAY_SUFFIX}").write_text("{}")
+        (tmp_path / "Pd_stretched_params.json").write_text("{}")
+
+        found = list_directory_overlays(str(tmp_path / "Pd_stretched.plt"))
+
+        assert [os.path.basename(p) for p in found] == [
+            "Pd_stretched_rho.overlay.json",
+            "Pd_rho.overlay.json",
+        ]
+
+    def test_list_directory_overlays_puts_this_dataset_first(
+        self, tmp_path: Any
+    ) -> None:
+        """ "Yours, then the neighbourhood": the stem prefix sorts, not the name."""
+        (tmp_path / "Zz.plt").write_text("x")
+        (tmp_path / f"Aaa_rho{OVERLAY_SUFFIX}").write_text("{}")
+        (tmp_path / f"Zz_rho{OVERLAY_SUFFIX}").write_text("{}")
+
+        found = list_directory_overlays(str(tmp_path / "Zz.plt"))
+
+        assert [os.path.basename(p) for p in found] == [
+            "Zz_rho.overlay.json",
+            "Aaa_rho.overlay.json",
+        ]
+
+    def test_list_directory_overlays_is_empty_for_a_missing_directory(
+        self, tmp_path: Any
+    ) -> None:
+        assert list_directory_overlays(str(tmp_path / "nope" / "Pd.plt")) == []
+
+    def test_the_label_strips_the_stem_only_for_this_dataset(self) -> None:
+        assert (
+            overlay_label("/data/Pd.plt", "/data/Pd_rho_max_basins.overlay.json")
+            == "rho_max_basins"
+        )
+        assert (
+            overlay_label("/data/Pd_stretched.plt", "/data/Pd_rho.overlay.json")
+            == "Pd_rho"
+        )
+
+    def test_the_label_of_a_non_overlay_is_its_filename(self) -> None:
+        assert overlay_label("/data/Pd.plt", "/data/notes.txt") == "notes.txt"
 
 
 class TestReporting:

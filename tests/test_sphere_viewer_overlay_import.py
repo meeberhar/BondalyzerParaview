@@ -119,16 +119,46 @@ class TestOverlayLibraryRows:
 
         assert [r["title"] for r in rows] == ["old", "new"]
 
-    def test_a_foreign_filename_is_kept_whole(self) -> None:
-        """A file that does not follow the convention still has to be pickable.
+    def test_a_foreign_overlay_is_labelled_with_its_origin(self) -> None:
+        """The cross-system case, and the mix-up this label rule prevents.
 
-        An overlay copied in from another dataset has a stem this ``.plt`` does
-        not share; stripping a prefix it never had would be fine, and renaming
-        it in the list would hide it.
+        ``Pd_rho.overlay.json`` beside ``Pd_stretched.plt`` holds the
+        UNDISTORTED basins. Labelled ``rho`` it is indistinguishable from
+        ``Pd_stretched_rho.overlay.json`` in the same dropdown, and choosing the
+        wrong one draws the comparison's control as its result.
         """
-        rows = overlay_library_rows("/data/Pd.plt", ["/data/other_rho.overlay.json"])
+        rows = overlay_library_rows(
+            "/data/Pd_stretched.plt",
+            [
+                "/data/Pd_stretched_rho.overlay.json",
+                "/data/Pd_rho.overlay.json",
+            ],
+        )
 
-        assert rows[0]["title"] == "other_rho.overlay.json"
+        assert [r["title"] for r in rows] == ["rho", "Pd_rho"]
+
+    def test_a_foreign_name_with_underscores_is_not_split(self) -> None:
+        """No rule can tell where the stem ends, so none is invented.
+
+        ``slugify_overlay_name`` keeps underscores, so
+        ``Pd_rho_max_basins`` is stem ``Pd`` + name ``rho_max_basins`` and
+        ``Pd_rho_max`` + ``basins`` is the same string. Splitting on the last
+        underscore labels one of the two wrongly; the full stem+name is always
+        right, and the file's own ``source.plt_path`` -- which a directory scan
+        must not open -- is the only authority.
+        """
+        rows = overlay_library_rows(
+            "/data/Pd_06_10k_stretched.plt",
+            [
+                "/data/Pd_06_10k_rotated_system_rho_max_basins.overlay.json",
+                "/data/stray.overlay.json",
+            ],
+        )
+
+        assert [r["title"] for r in rows] == [
+            "Pd_06_10k_rotated_system_rho_max_basins",
+            "stray",
+        ]
 
     def test_an_empty_library_is_an_empty_list(self) -> None:
         """A viewer with no overlays must open normally, not error."""
@@ -638,6 +668,23 @@ class TestOverlaySurvivesThePipeline:
         assert "active_overlay.source.field" in source
         assert "active_overlay.source.plt_path" in source
         assert "active_overlay.source.atom_number" in source
+
+    def test_the_card_warns_when_the_overlay_came_from_another_dataset(self) -> None:
+        """The cross-system case is the one place the format makes an assumption.
+
+        The file stores unit radials with no frame attached, so the viewer places
+        them in the orientation of the sphere on screen. That is exactly right for
+        a crystal stretched along its cell axes and exactly wrong for a rotated
+        cell -- and nothing fails loudly, the picture just is not the boundary.
+        The card has to say so, and the comparison must be against the ABSOLUTE
+        path: an overlay records its source absolutely, so comparing with
+        ``state.plt_file`` (a bare filename) would flag every overlay as foreign.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+
+        assert "state.plt_file_full = os.path.abspath(session.plt_path)" in source
+        assert "active_overlay.source.plt_path !== plt_file_full" in source
+        assert "orientation" in source
 
     def test_the_card_does_not_dereference_the_stats_section(self) -> None:
         """A nested read on optional data blanks the whole card body.
