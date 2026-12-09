@@ -102,6 +102,7 @@ from gba_topology2.src.basin_overlay import (
     overlay_from_dict,
     overlay_summary,
     overlay_to_dict,
+    place_points,
     read_overlay,
     write_overlay,
 )
@@ -526,6 +527,12 @@ BASIN_ONLY_TOGGLES: frozenset[str] = frozenset(
         "show_refined_for_selected_maximum",
         "show_refined_for_selected_minimum",
         "show_refined_geodesic_fallbacks",
+        # The IMPORTED overlay: its geometry comes from a file, not from the
+        # pipeline, so showing it is the purest overlay of all -- and rebuilding
+        # for it would clear the layer the operator just loaded.
+        "show_overlay_max",
+        "show_overlay_min",
+        "show_overlay_cps",
     }
 )
 
@@ -2113,6 +2120,25 @@ RIDGE_PROBE_RGB = (1.0, 1.0, 1.0)
 # "the field does not define a ridge here" from "the probe is broken".
 RIDGE_REFUSE_RGB = (0.45, 0.45, 0.45)
 
+#: The IMPORTED boundary overlay, drawn in its own pair of hues. They must not
+#: collide with the live boundary: the whole point of the feature is to see a
+#: rho basin lying on top of a Shape Index surface, and a ring drawn in the
+#: gold the live maximum ring uses is unreadable. Indigo and teal are the two
+#: hues this drawer does not use for geometry, and the CPs are white -- the
+#: colour the ridge probe already uses for "this is a marker, not a feature".
+OVERLAY_MAX_RGB = (0.30, 0.30, 1.00)
+OVERLAY_MIN_RGB = (0.00, 0.75, 0.65)
+OVERLAY_CP_RGB = (1.00, 1.00, 1.00)
+#: Slightly inside the live rings' 1.020 shell. Two overlays at the same radius
+#: z-fight, and the imported boundary is the one that should sit behind.
+OVERLAY_LIFT = 1.014
+OVERLAY_OPACITY = 1.0
+#: Base glyph radius for an overlay's critical points, Angstrom. A touch under
+#: the drawer's own extrema (0.045) so an imported CP reads as a marker beside
+#: the live one, not as a duplicate of it; the ``cp_glyph_scale`` slider is
+#: applied on top, in :func:`_emit_boundary_overlay`.
+OVERLAY_CP_RADIUS = 0.038
+
 # Sidebar row highlight. Clicking a glyph in the scene selects a CP, a cluster,
 # or a basin center; the matching table row must light up so the operator can
 # read the designation. Vue strips <style> from templates, so there is no custom
@@ -2214,12 +2240,17 @@ def _make_glyph_actor(
     renderer: Any,
     rgb: tuple[float, float, float],
     radius: float,
-) -> tuple[vtkPolyData, vtkActor]:
+) -> tuple[vtkPolyData, vtkActor, vtkSphereSource]:
     """Build a sphere-glyph pipeline over a point set and register its actor.
 
     The point-set analogue of :func:`_make_seed_actor`: the caller fills the
     returned polydata's points and the glyphs appear at them. Scaling is off so
     every glyph is the same size regardless of the field's value at its position.
+
+    The sphere source is returned as well, because the glyph size is a property
+    of the SOURCE, not of the actor: an overlay's critical points follow the
+    drawer's ``cp_glyph_scale`` slider, and a caller given only the polydata and
+    the actor has no way to change the radius.
 
     Args:
         renderer: The renderer to add the actor to.
@@ -2227,7 +2258,8 @@ def _make_glyph_actor(
         radius: Glyph radius in Angstrom.
 
     Returns:
-        Tuple of the (empty) polydata to fill with points and the actor.
+        Tuple of the (empty) polydata to fill with points, the actor, and the
+        sphere source whose radius sets the glyph size.
     """
     poly = vtkPolyData()
     poly.SetPoints(vtkPoints())
@@ -2253,7 +2285,7 @@ def _make_glyph_actor(
     actor.GetProperty().SetDiffuse(0.35)
     actor.SetVisibility(False)
     renderer.AddActor(actor)
-    return poly, actor
+    return poly, actor, src
 
 
 def run_sphere_viewer(
@@ -2716,15 +2748,33 @@ def run_sphere_viewer(
         renderer, REFINE_MIN_RGB, opacity=REFINE_OPACITY
     )
 
+    # 10e. IMPORTED BOUNDARY OVERLAY
+    # A boundary computed on ANOTHER field and loaded from a file, drawn on the
+    # sphere being displayed. Three actors: one per enclosed polarity (so a
+    # maximum's rings and a minimum's rings can be told apart and switched
+    # independently, exactly like the live loops) and one for the overlay's
+    # critical points. Filled by _emit_boundary_overlay, which is pure overlay --
+    # the geometry comes from the file, not from the pipeline, which is why the
+    # layer survives every field change.
+    overlay_max_poly, overlay_max_actor = _make_seed_actor(
+        renderer, OVERLAY_MAX_RGB, opacity=OVERLAY_OPACITY
+    )
+    overlay_min_poly, overlay_min_actor = _make_seed_actor(
+        renderer, OVERLAY_MIN_RGB, opacity=OVERLAY_OPACITY
+    )
+    overlay_cp_poly, overlay_cp_actor, overlay_cp_src = _make_glyph_actor(
+        renderer, OVERLAY_CP_RGB, radius=OVERLAY_CP_RADIUS
+    )
+
     # The ridge probe overlay: black circles at the sharp continuous bends of a
     # traced connector, white circles at the ridge the field puts beside it. Filled
     # by _emit_max_arcs, so it is scoped to the SELECTION like the arcs and costs
     # nothing on a field with no gradient connectors (Pd_20K: 928 branches, 0
     # gradient). The traced path is NOT moved by this -- see ridge_refiner.
-    ridge_knot_poly, ridge_knot_actor = _make_glyph_actor(
+    ridge_knot_poly, ridge_knot_actor, _ridge_knot_src = _make_glyph_actor(
         renderer, RIDGE_KNOT_RGB, radius=0.012
     )
-    ridge_probe_poly, ridge_probe_actor = _make_glyph_actor(
+    ridge_probe_poly, ridge_probe_actor, _ridge_probe_src = _make_glyph_actor(
         renderer, RIDGE_PROBE_RGB, radius=0.005
     )
     # The measured displacement is ~0.0063 A on ethene3 (0.39 pitch at R=0.413 A):
@@ -2738,7 +2788,7 @@ def run_sphere_viewer(
     )
     # Refused samples: a dim grey mark on the path, so the sampling is visible along
     # the whole leg and the accepted ones stand out of it.
-    ridge_refuse_poly, ridge_refuse_actor = _make_glyph_actor(
+    ridge_refuse_poly, ridge_refuse_actor, _ridge_refuse_src = _make_glyph_actor(
         renderer, RIDGE_REFUSE_RGB, radius=0.004
     )
 
@@ -2987,6 +3037,13 @@ def run_sphere_viewer(
     # overlay from anywhere can be loaded without the server knowing its path.
     state.overlay_dialog_open = False
     state.overlay_dialog_file = None
+    # The three overlay switches. These three ARE pipeline controls in the sense
+    # that the params snapshot records them -- a snapshot is a record of what was
+    # on screen, and an imported layer on screen is part of that record. The
+    # geometry itself is not: it lives in the .overlay.json.
+    state.show_overlay_max = False
+    state.show_overlay_min = False
+    state.show_overlay_cps = False
 
     # Cached in memory for 3D picking ray-cast
     runtime_cps: list[CriticalPoint] = []
@@ -5320,6 +5377,84 @@ def run_sphere_viewer(
         except (ValueError, TypeError, RuntimeError) as e:
             print(f"[sphere_viewer] Picking error: {e}")
 
+    def _emit_boundary_overlay() -> None:
+        """Draw the imported boundary overlay on the sphere being displayed.
+
+        The geometry is the file's unit radials placed with the TARGET sphere's
+        centre and radius, which is the frame contract in
+        :mod:`gba_topology2.src.basin_overlay`: the same system on a different
+        field reproduces the boundary exactly, and a crystal stretched along its
+        axes (same orientation, new radius) gets the boundary on its new surface.
+        Nothing here reads the pipeline, which is why the layer survives every
+        field change -- the overlay is not derived from the field on screen.
+
+        Three switches, three actors. Rings are drawn in the hue of the CP they
+        ENCLOSE (indigo for a maximum, teal for a minimum), matching the way the
+        live loops use hue; the CPs are one white glyph set. A ring's polyline is
+        closed by repeating its first point -- the file stores the ring open, the
+        same convention as ``node_ids``, and VTK polylines do not close
+        themselves, so an unclosed ring would show a gap on one side of every
+        basin.
+
+        A ring that cannot be placed (a hand-edited file whose radials are not
+        unit) draws nothing and prints the reason. A shrivelled ring drawn from
+        world coordinates is the one silent failure this format has, and the
+        guard in :func:`place_points` is what turns it into a message.
+        """
+        pts_by_polarity: dict[str, tuple[vtkPoints, vtkCellArray]] = {
+            "maximum": (vtkPoints(), vtkCellArray()),
+            "minimum": (vtkPoints(), vtkCellArray()),
+        }
+        cp_pts = vtkPoints()
+        overlay = runtime_overlay
+        radius = float(session.sphere_radius)
+        center = session.center
+
+        if overlay is not None:
+            try:
+                if bool(state.show_overlay_max):
+                    for ring in overlay.rings_of("maximum"):
+                        world = place_points(ring.unit_points, center, radius)
+                        _append_lifted_arc(
+                            *pts_by_polarity["maximum"],
+                            [*world, world[0]],
+                            center,
+                            lift=OVERLAY_LIFT,
+                        )
+                if bool(state.show_overlay_min):
+                    for ring in overlay.rings_of("minimum"):
+                        world = place_points(ring.unit_points, center, radius)
+                        _append_lifted_arc(
+                            *pts_by_polarity["minimum"],
+                            [*world, world[0]],
+                            center,
+                            lift=OVERLAY_LIFT,
+                        )
+                if bool(state.show_overlay_cps):
+                    scale = _state_number(state.cp_glyph_scale, "cp_glyph_scale")
+                    overlay_cp_src.SetRadius(OVERLAY_CP_RADIUS * scale)
+                    overlay_cp_src.Update()
+                    for cp in overlay.cps:
+                        p = place_points((cp.unit_position,), center, radius)[0]
+                        cp_pts.InsertNextPoint(p[0], p[1], p[2])
+            except ValueError as exc:
+                # Draw what placed cleanly, and say what was rejected.
+                print(f"[sphere_viewer] Overlay geometry rejected: {exc}")
+                state.overlay_import_error = f"Overlay geometry rejected: {exc}"
+
+        for poly, actor, (pts, cells) in (
+            (overlay_max_poly, overlay_max_actor, pts_by_polarity["maximum"]),
+            (overlay_min_poly, overlay_min_actor, pts_by_polarity["minimum"]),
+        ):
+            actor.SetVisibility(cells.GetNumberOfCells() > 0)
+            if cells.GetNumberOfCells() > 0:
+                poly.SetPoints(pts)
+                poly.SetLines(cells)
+                poly.Modified()
+        overlay_cp_poly.SetPoints(cp_pts)
+        overlay_cp_poly.Modified()
+        overlay_cp_actor.SetVisibility(cp_pts.GetNumberOfPoints() > 0)
+
     def _refresh_basin_overlays() -> None:
         """Redraw both basin groups from the current tables and toggles.
 
@@ -5347,6 +5482,12 @@ def run_sphere_viewer(
         # basin Step 4: the refined connections are the fifth basin overlay, with
         # the same dependency on the vertex table and the selection.
         _emit_refined_connections()
+        # The IMPORTED overlay is the sixth, and the only one that does not read
+        # the pipeline at all -- its geometry came from a file. It is refreshed
+        # here for the reason every other overlay is: a rebuild that leaves the
+        # previous field's overlay off screen is the failure this pattern exists
+        # to prevent, and "the rho basins over Shape Index" is the whole feature.
+        _emit_boundary_overlay()
 
     @state.change(
         "selected_field",
@@ -5415,6 +5556,12 @@ def run_sphere_viewer(
         "show_refined_for_selected_maximum",
         "show_refined_for_selected_minimum",
         "show_refined_geodesic_fallbacks",
+        # The imported overlay's three switches, watched for the same reason:
+        # they are in BASIN_ONLY_TOGGLES, so an unwatched key means the switch
+        # draws nothing at all.
+        "show_overlay_max",
+        "show_overlay_min",
+        "show_overlay_cps",
     )
     def on_param_change(**kwargs: Any) -> None:
         if suppress_param_change:
@@ -5477,6 +5624,12 @@ def run_sphere_viewer(
         vertex_ambig_actor.SetVisibility(False)
         loop_max_actor.SetVisibility(False)
         loop_min_actor.SetVisibility(False)
+        # The imported layer is not reset -- it is data the operator loaded, not
+        # an analysis control -- but its switches are, so the layer goes off
+        # screen with the rest of the overlays.
+        overlay_max_actor.SetVisibility(False)
+        overlay_min_actor.SetVisibility(False)
+        overlay_cp_actor.SetVisibility(False)
         state.max_arcs_list = []
         state.basin_vertex_arcs_list = []
         state.selected_saddle_id = None
@@ -5879,6 +6032,16 @@ def run_sphere_viewer(
             state.overlay_import_error = ""
             state.overlay_dialog_open = False
             state.overlay_dialog_file = None
+            # Importing a layer and seeing nothing is the inverse of the
+            # "toggle draws nothing" failure, so the switches follow the file:
+            # maximum rings if it has them, minimum rings if it has them, the CP
+            # glyphs always. The operator turns pieces off from there, and the
+            # switches land in the next params snapshot.
+            state.show_overlay_max = bool(overlay.rings_of("maximum"))
+            state.show_overlay_min = bool(overlay.rings_of("minimum"))
+            state.show_overlay_cps = bool(overlay.cps)
+            _emit_boundary_overlay()
+            request_view_update()
             print(f"[sphere_viewer] Boundary overlay loaded from: {resolved}")
             print(state.overlay_import_summary)
         except (
@@ -5931,6 +6094,8 @@ def run_sphere_viewer(
         runtime_overlay = None
         state.active_overlay = None
         state.overlay_import_error = ""
+        _emit_boundary_overlay()
+        request_view_update()
 
     @ctrl.add("load_parameters")
     def load_parameters(params_path: str = "") -> None:
@@ -8982,6 +9147,42 @@ def run_sphere_viewer(
                                 size="x-small",
                                 color="teal",
                                 classes="font-mono",
+                            )
+
+                        # The three layer switches, shown only once something is
+                        # loaded: a switch that can only draw nothing is noise.
+                        # They are in BASIN_ONLY_TOGGLES, so flipping one re-draws
+                        # the layer without touching the field on screen.
+                        with html.Div(v_if="active_overlay", classes="mt-3"):
+                            v3.VSwitch(
+                                label="Overlay: maximum basins",
+                                v_model=("show_overlay_max",),
+                                density="compact",
+                                color="indigo",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            v3.VSwitch(
+                                label="Overlay: minimum basins",
+                                v_model=("show_overlay_min",),
+                                density="compact",
+                                color="teal",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            v3.VSwitch(
+                                label="Overlay: critical points",
+                                v_model=("show_overlay_cps",),
+                                density="compact",
+                                color="grey",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            html.Div(
+                                "Source: {{ active_overlay.source.atom_symbol }} "
+                                "atom {{ active_overlay.source.atom_number }} on "
+                                "{{ active_overlay.source.field }}",
+                                classes="text-caption text-medium-emphasis",
                             )
                         with html.Div(v_if="overlay_import_error", classes="mt-2"):
                             v3.VAlert(

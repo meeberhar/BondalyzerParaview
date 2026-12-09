@@ -84,6 +84,16 @@ REFINE_KEYS = frozenset(
         "show_refined_geodesic_fallbacks",
     }
 )
+# The IMPORTED boundary overlay: three switches whose geometry comes from an
+# .overlay.json, not from the pipeline. Purest overlay in the drawer -- a rebuild
+# would not just be wasted work, it would clear the layer the operator loaded.
+OVERLAY_KEYS = frozenset(
+    {
+        "show_overlay_max",
+        "show_overlay_min",
+        "show_overlay_cps",
+    }
+)
 
 
 def _ring(
@@ -522,6 +532,7 @@ class TestToggleRouting:
             }
             | LOOP_KEYS
             | REFINE_KEYS
+            | OVERLAY_KEYS
         )
         for key in BASIN_ONLY_TOGGLES:
             assert is_basin_only_change({key}), key

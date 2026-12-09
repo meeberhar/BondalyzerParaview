@@ -330,3 +330,187 @@ class TestOverlayDocumentRoundTrip:
 
         with pytest.raises(ValueError, match="UNIT radials"):
             overlay_from_dict(payload)
+
+
+class TestOverlayDrawing:
+    """The layer is DRAWN, and it survives the field change that is the point."""
+
+    TOGGLES = ("show_overlay_max", "show_overlay_min", "show_overlay_cps")
+
+    def test_the_overlay_switches_are_pure_overlay(self) -> None:
+        """An imported boundary is not derived from the field on screen.
+
+        Toggling it must not rebuild the pipeline: the rebuild re-emits the
+        current field's arcs, which is the mechanism that erased the basin rings
+        in v10. Here it would erase the layer the operator just loaded.
+        """
+        from gba_topology2.src.sphere_viewer import (
+            BASIN_ONLY_TOGGLES,
+            is_basin_only_change,
+        )
+
+        for key in self.TOGGLES:
+            assert key in BASIN_ONLY_TOGGLES, f"{key} rebuilds the pipeline"
+        assert is_basin_only_change(set(self.TOGGLES))
+
+    def test_the_overlay_switches_are_watched(self) -> None:
+        """The pair BASIN_ONLY_TOGGLES needs: a watched key.
+
+        A toggle in the set and not in the decorator never reaches
+        ``on_param_change``, so the switch draws nothing at all -- the
+        coarse_ridge_curves lesson, which is why this is asserted from the
+        decorator's own argument list.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+        decorator = source.split("def on_param_change")[0]
+        watched = decorator.split("@state.change")[-1]
+
+        for key in self.TOGGLES:
+            assert f'"{key}"' in watched, f"{key} is not a watched key"
+
+    def test_the_overlay_is_refreshed_by_the_funnel(self) -> None:
+        """Every overlay entry point funnels through ``_refresh_basin_overlays``.
+
+        A rebuild that does not re-emit the overlay leaves the previous field's
+        layer off screen -- "the basins appeared, then vanished when I switched
+        field", the failure this pattern exists to prevent.
+        """
+        action = _viewer_action("_refresh_basin_overlays")
+        names = {
+            call.func.id
+            for call in ast.walk(action)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+
+        assert "_emit_boundary_overlay" in names, sorted(names)
+
+    def test_the_emitter_places_the_geometry_on_the_target_sphere(self) -> None:
+        """The frame contract, in one assertion.
+
+        ``place_points`` takes the TARGET centre and radius, never the source's;
+        a call that passed ``overlay.source_center`` would draw the source
+        sphere's radius on the target, which is the silent half of the bug the
+        unit-radial format exists to prevent.
+        """
+        action = _viewer_action("_emit_boundary_overlay")
+        text = ast.unparse(action)
+
+        assert "place_points(" in text
+        assert "session.sphere_radius" in text
+        assert "session.center" in text
+        assert "source_center" not in text
+        assert "source_radius" not in text
+
+    def test_the_rings_are_closed_for_drawing(self) -> None:
+        """The file stores a ring OPEN; a VTK polyline does not close itself.
+
+        An unclosed ring shows a gap on one side of every basin, which reads as
+        a boundary that does not close -- the exact thing the operator is
+        checking for.
+        """
+        action = _viewer_action("_emit_boundary_overlay")
+        text = ast.unparse(action)
+
+        assert "*world, world[0]" in text
+
+    def test_the_overlay_sits_inside_the_live_rings(self) -> None:
+        """Two overlays at the same radius z-fight.
+
+        The imported boundary is the one that should sit behind, so its lift is
+        strictly smaller than the 1.020 the live arcs use.
+        """
+        from gba_topology2.src.sphere_viewer import OVERLAY_LIFT
+
+        assert OVERLAY_LIFT < 1.020
+        assert OVERLAY_LIFT > 1.0
+
+    def test_the_cp_glyphs_follow_the_glyph_scale_slider(self) -> None:
+        """A CP the operator has enlarged must not stay tiny.
+
+        The glyph radius is a property of the sphere SOURCE, which is why
+        ``_make_glyph_actor`` returns it -- a caller given only the polydata and
+        the actor cannot resize the glyphs at all.
+        """
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+        action = _viewer_action("_emit_boundary_overlay")
+        text = ast.unparse(action)
+
+        assert "cp_glyph_scale" in text
+        assert "overlay_cp_src.SetRadius(" in text
+        assert "vtkSphereSource" in source
+
+    def test_the_three_switches_are_snapshot_controls(self) -> None:
+        """A snapshot records what was ON SCREEN, and a layer is on screen.
+
+        The geometry stays out (it lives in the .overlay.json, with its own
+        schema version); the switches belong in the params file so a snapshot
+        reproduces the picture.
+        """
+        from gba_topology2.src.params_schema import (
+            DEFAULT_UI_STATE,
+            PARAM_BOOL_KEYS,
+        )
+
+        for key in self.TOGGLES:
+            assert key in DEFAULT_UI_STATE, f"{key} is not in the snapshot"
+            assert DEFAULT_UI_STATE[key] is False, f"{key} defaults to on"
+            assert key in PARAM_BOOL_KEYS
+
+    def test_importing_switches_on_what_the_file_actually_has(self) -> None:
+        """Import and see nothing is the inverse of "toggle draws nothing".
+
+        A minimum-only overlay must not arrive with the maximum switch on and
+        the minimum switch off.
+        """
+        action = _viewer_action("import_boundary_overlay")
+        text = ast.unparse(action)
+
+        assert "state.show_overlay_max = bool(overlay.rings_of('maximum'))" in text
+        assert "state.show_overlay_min = bool(overlay.rings_of('minimum'))" in text
+        assert "state.show_overlay_cps = bool(overlay.cps)" in text
+        assert "_emit_boundary_overlay()" in text
+
+    def test_clearing_redraws_the_scene_empty(self) -> None:
+        """Dropping the layer must drop the actors, not just the state."""
+        action = _viewer_action("clear_boundary_overlay")
+        names = {
+            call.func.id
+            for call in ast.walk(action)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+
+        assert "_emit_boundary_overlay" in names
+        assert "request_view_update" in names
+
+    def test_the_switches_are_bound_in_the_drawer(self) -> None:
+        """A switch with no ``v_model`` is a switch that does not exist."""
+        source = _VIEWER_SOURCE.read_text(encoding="utf-8")
+
+        for key in self.TOGGLES:
+            assert f'v_model=("{key}",)' in source, f"{key} has no widget"
+
+    def test_the_hues_are_not_the_live_boundarys(self) -> None:
+        """The point of the feature is to see both at once.
+
+        An imported ring drawn in the gold of the live maximum ring is
+        unreadable, so the overlay's hues must be disjoint from every geometry
+        colour the drawer already uses.
+        """
+        from gba_topology2.src import sphere_viewer as sv
+
+        live = {
+            sv.LOOP_MAX_RGB,
+            sv.LOOP_MIN_RGB,
+            sv.REFINE_MAX_RGB,
+            sv.REFINE_MIN_RGB,
+            sv.MAX_ARC_RGB,
+            sv.VERTEX_MAX_RGB,
+            sv.VERTEX_MIN_RGB,
+            sv.VERTEX_AMBIG_RGB,
+            sv.ASCENT_RGB,
+            sv.DESCENT_RGB,
+            sv.GRADIENT_ARC_RGB,
+        }
+        overlay = {sv.OVERLAY_MAX_RGB, sv.OVERLAY_MIN_RGB}
+
+        assert overlay.isdisjoint(live), overlay & live

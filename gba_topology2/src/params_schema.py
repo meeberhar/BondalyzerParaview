@@ -265,6 +265,20 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     # is on screen under a refine switch is what the FIELD produced -- and turning
     # it on is how the operator sees which connections the field refused to trace.
     "show_refined_geodesic_fallbacks": False,
+    # Boundary Overlay: the three switches that draw an IMPORTED boundary. These
+    # are the only overlay keys in the snapshot: the overlay's GEOMETRY lives in
+    # its own .overlay.json file (that is what the export writes), and a params
+    # file that carried ring coordinates would be two sources of truth for one
+    # boundary. What belongs here is which layer was loaded and which parts of it
+    # were on screen, so a snapshot reproduces the picture.
+    #
+    # They are in DEFAULT_UI_STATE (hence PARAM_BOOL_KEYS, hence the snapshot) and
+    # in BASIN_ONLY_TOGGLES: an imported boundary is drawn from the file, not from
+    # the pipeline, so toggling it must not rebuild the Morse analysis -- and it is
+    # the rebuild that would clear the layer the operator is looking at.
+    "show_overlay_max": False,
+    "show_overlay_min": False,
+    "show_overlay_cps": False,
 }
 
 # Schema version of the JSON file written by the "Save Parameters" button.
@@ -410,14 +424,22 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # "refine a boundary" meant in v16 is level 1 in v17, and the level-2 switches are
 # additive. v16 is admitted as legacy: the two switches did not exist, so they fill
 # to False, and a v16 file replays exactly the level-1 boundaries it recorded.
-PARAMS_SCHEMA_VERSION = 17
+#
+# Version 18 adds the three IMPORTED-overlay switches (show_overlay_max,
+# show_overlay_min, show_overlay_cps), which draw a boundary loaded from an
+# .overlay.json beside the .plt. v17 is admitted as legacy: the switches did not
+# exist, so they fill to False, and a v17 file replays without the overlay layer.
+# The overlay's geometry is deliberately NOT part of the snapshot -- it is a
+# separate artifact with its own schema version, and a params file that copied
+# ring coordinates would let one boundary have two sources of truth.
+PARAMS_SCHEMA_VERSION = 18
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.

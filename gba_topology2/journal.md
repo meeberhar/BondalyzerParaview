@@ -7185,3 +7185,132 @@ loaded layer intact*; "no file chosen" said so; clear dropped it to `None`.
   should be, so a snapshot reproduces the layers on screen; that is a
   `params_schema` change and belongs with Step 5, where the overlay has to
   survive a field change.
+
+---
+
+## Basin boundary overlays, Step 4: the layer is drawn, and it survives the field change
+
+**Branch:** `main` · **Files:** `sphere_viewer.py`, `params_schema.py`, `tests/test_sphere_viewer_basin_groups.py`, `tests/test_sphere_viewer_overlay_import.py`
+
+Export writes a file, import reads it, and this step is where the feature
+becomes visible: an indigo ring from the charge density, drawn on the Shape
+Index surface, at the radius of the sphere you are looking at.
+
+### Three actors, and the hue rule that makes them readable
+
+One per enclosed polarity plus one for the CPs, mirroring the live loops. The
+hues are the design decision: **indigo** for a maximum's rings, **teal** for a
+minimum's, **white** for the CPs. They must be disjoint from every geometry
+colour the drawer already uses -- a test asserts the set intersection is empty.
+An imported ring drawn in the gold of the live maximum ring is unreadable, and
+"readable at a glance" is the entire use case.
+
+The lift is `OVERLAY_LIFT = 1.014`, strictly inside the live arcs' 1.020 shell.
+Two overlays at the same radius z-fight, and the imported boundary is the one
+that belongs behind.
+
+### The ring is stored open and drawn closed
+
+`OverlayRing.unit_points` does not repeat its first point -- the same convention
+as `node_ids`, and the right one for a file. A VTK polyline does not close
+itself, so the emitter appends `world[0]` when drawing. An unclosed ring shows a
+gap on one side of every basin, which reads as "this boundary does not close" --
+precisely the thing the operator is checking.
+
+### `_make_glyph_actor` now returns the sphere source
+
+The glyph radius is a property of the `vtkSphereSource`, not of the actor. A
+caller handed only `(polydata, actor)` cannot resize the glyphs at all, so the
+CPs would have ignored the drawer's `cp_glyph_scale` slider. The three existing
+ridge-probe call sites ignore the new third element.
+
+### The three switches are pipeline controls, and the geometry is not
+
+`show_overlay_max/min/cps` join `DEFAULT_UI_STATE` (hence `PARAM_BOOL_KEYS`,
+hence the snapshot) **and** `BASIN_ONLY_TOGGLES` **and** the `@state.change`
+watched list. All three, for the two lessons this drawer has already paid for:
+
+* a toggle in `BASIN_ONLY_TOGGLES` and not in the decorator never reaches
+  `on_param_change` -- the switch draws nothing at all;
+* a toggle NOT in `BASIN_ONLY_TOGGLES` rebuilds the pipeline, and the rebuild
+  re-emits the current field's arcs over the layer -- the v10 ring-burst bug,
+  here as "my imported basins vanished when I touched a switch".
+
+`PARAMS_SCHEMA_VERSION` goes 17 -> 18, with 17 admitted as legacy so the
+snapshots in `../Data/PLT` keep loading (the probe confirms it). The split is
+deliberate: **which layer was loaded, and which parts were on screen, belongs in
+the snapshot; the ring coordinates do not.** They live in the `.overlay.json`,
+which has its own schema version. A params file that copied ring geometry would
+give one boundary two sources of truth.
+
+### Importing switches the layer on
+
+Importing a file and seeing nothing is the inverse of "toggle draws nothing".
+The import sets `show_overlay_max` from `rings_of("maximum")`,
+`show_overlay_min` from `rings_of("minimum")`, `show_overlay_cps` from `cps`,
+then emits and updates the view. A minimum-only overlay therefore arrives with
+the minimum switch on, not the maximum one. `clear_boundary_overlay` emits again
+so the actors actually go away.
+
+`reset_defaults` hides the three actors but does NOT clear the loaded overlay:
+it is data the operator loaded, not an analysis control. Its switches reset, so
+the layer goes off screen with the rest.
+
+### Verified on the real scene
+
+Probe: `files/overlay-probe/probe_overlay_draw.py`. It wraps
+`_make_seed_actor` / `_make_glyph_actor` before launch to capture the closure's
+actors, then measures the VTK geometry:
+
+```
+overlay MAX rings: visible=1 lines=12 expected=12
+   radius min/max = 1.053011/1.053011 (target 1.053011)
+   ring0 npts=241 closed=True (stored pts=240)
+overlay MIN rings: visible=1 lines=26 expected=26
+overlay CPS: visible=1 glyphs=66 expected=66 radius=0.0152
+
+FIELD CHANGE: p curvedness (condensed) -> Electron Density (condensed)
+  active_overlay kept: True
+  MAX: visible=1 lines=12 pts=3084
+  MIN: visible=1 lines=26 pts=3098
+  CP:  visible=1 lines=0 pts=66
+
+AFTER show_overlay_max=False: max visible=0 | MIN visible=1
+AFTER CLEAR: max=0 min=0 cp=0
+```
+
+Every point of every ring is at exactly `R x 1.014` -- the frame contract,
+measured. The layer survives the field change, which is the acceptance
+criterion for the whole feature.
+
+Getting the probe to fire the watcher took three tries and is worth recording:
+`ctrl.trigger("on_param_change", ...)` does not dispatch a state-change handler,
+`ctrl.state_change_callbacks` is a single `ControllerFunction` (not a dict), and
+`state.update()` needs its dict argument. The working call is
+`state._change_callbacks["show_overlay_max"]`, whose entries are
+`(func, translator)` pairs.
+
+### Files
+
+* `gba_topology2/src/sphere_viewer.py` -- `OVERLAY_{MAX,MIN,CP}_RGB`,
+  `OVERLAY_LIFT`, `OVERLAY_CP_RADIUS`; the three actors; `_emit_boundary_overlay`;
+  the funnel call; the three switches in state, `BASIN_ONLY_TOGGLES` and the
+  watched list; the drawer switches and provenance line; import/clear emitting;
+  `_make_glyph_actor` returning the source.
+* `gba_topology2/src/params_schema.py` -- the three switches, v18, v17 legacy.
+* `tests/test_sphere_viewer_basin_groups.py` -- `OVERLAY_KEYS` joins the
+  `BASIN_ONLY_TOGGLES` equality guard, which is the guard's whole purpose: a new
+  overlay toggle has to be declared deliberately.
+* `tests/test_sphere_viewer_overlay_import.py` -- 12 new tests: the routing pair,
+  the funnel, the frame contract (no `source_center` in the emitter), the closed
+  ring, the lift, the glyph scale, the snapshot membership, import-switches-on,
+  clear-redraws, the bound widgets, the disjoint hues.
+
+### Open
+
+* Step 5: the overlay across a field change is proven, but the CP glyphs'
+  response to `cp_glyph_scale` and the card's provenance line want a real
+  interaction pass, and the active overlay's NAME should go into the snapshot so
+  a saved session restores its layer.
+* Step 6: the stretched crystal, and documenting the orientation contract where
+  the operator will read it.
