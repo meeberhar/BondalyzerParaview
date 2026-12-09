@@ -36,13 +36,17 @@ from gba_topology2.src.sphere_viewer import (
     MIN_BASIN_GATE_DEG,
     MIN_BASIN_RING_COLOR,
     RAYCAST_OCCLUDERS,
+    SELECTION_SCOPED_SWITCHES,
     basin_draw_order,
     basin_ring_color,
     basin_ring_gate_deg,
+    basin_selection_pending,
     basin_stats_template,
     classify_basin_connection,
     is_basin_only_change,
     occludes,
+    selection_pending_message,
+    selection_scoped_pending,
 )
 
 SOURCE = pathlib.Path(sv.__file__)
@@ -1288,3 +1292,161 @@ def test_module_exports_the_basin_helpers() -> None:
         "is_basin_only_change",
     ):
         assert callable(getattr(sv, name)), name
+
+
+# ---------------------------------------------------------------------------
+# F. The "for selected" switches with nothing selected.
+#
+# Six switches in the basin drawer draw the ONE centre named by the current
+# selection: the Step 3 connection loop, the Step 4 basin boundary, and the
+# Step 4 refined boundary, on both polarities. With no selection they draw
+# nothing -- correct, and invisible. The status panel that reports basin state
+# opened only for a group that had drawn something, so the operator was left
+# with a lit switch, a bare sphere, and no message anywhere. The reported
+# symptom was "the option to show boundaries for selected minima and maxima
+# does not appear to work".
+# ---------------------------------------------------------------------------
+
+
+class TestSelectionScopedSwitches:
+    def test_every_selection_scoped_key_is_a_real_toggle(self) -> None:
+        """The table the message is built from must name the drawer's switches.
+
+        A key that is not in BASIN_ONLY_TOGGLES is a switch that rebuilds the
+        pipeline (and clears the selection) when clicked, which would make the
+        message's advice impossible to follow.
+        """
+        keys = [k for pair in SELECTION_SCOPED_SWITCHES.values() for k, _ in pair]
+        assert len(keys) == 6
+        assert set(keys) <= BASIN_ONLY_TOGGLES
+
+    def test_both_polarities_cover_the_same_three_features(self) -> None:
+        features = {
+            pol: tuple(f for _, f in pair)
+            for pol, pair in SELECTION_SCOPED_SWITCHES.items()
+        }
+        assert features["minimum"] == features["maximum"]
+        assert len(features["minimum"]) == 3
+
+    def test_a_selection_clears_the_pending_state(self) -> None:
+        def every_switch_is_on(key: str) -> bool:
+            return True
+
+        assert (
+            selection_scoped_pending(
+                "E-MAX_MC1", SELECTION_SCOPED_SWITCHES["maximum"], every_switch_is_on
+            )
+            == []
+        )
+
+    def test_no_switch_on_means_nothing_is_pending(self) -> None:
+        assert (
+            selection_scoped_pending(
+                None, SELECTION_SCOPED_SWITCHES["maximum"], lambda key: False
+            )
+            == []
+        )
+
+    def test_the_on_switches_are_named_in_drawer_order(self) -> None:
+        on = {
+            "show_basin_for_selected_maximum",
+            "show_connection_loops_for_selected_maximum",
+        }
+        out = selection_scoped_pending(
+            None, SELECTION_SCOPED_SWITCHES["maximum"], lambda key: key in on
+        )
+        assert out == ["Connection loop", "Basin boundary"]
+
+    def test_the_message_names_the_switches_and_both_ways_out(self) -> None:
+        msg = selection_pending_message(
+            "maximum", ["Connection loop", "Basin boundary", "Refined boundary"]
+        )
+        assert "Connection loop" in msg and "Refined boundary" in msg
+        assert "none is selected" in msg
+        assert "Step 1" in msg
+        assert "show-all" in msg
+
+    def test_no_pending_features_produce_no_message(self) -> None:
+        assert selection_pending_message("minimum", []) == ""
+
+
+class TestClassifyBasinConnectionSelectionPending:
+    def test_pending_selection_names_the_missing_selection(self) -> None:
+        """The empty group says "select one", not "the field has no ring here"."""
+        out = classify_basin_connection(
+            "maximum", [], MAX_BASIN_GATE_DEG, selection_pending=True
+        )
+        assert out["status"] == "no_basin"
+        assert "none is selected" not in out["reason"]
+        assert "no maximum is selected" in out["reason"]
+        assert "Step 1" in out["reason"]
+
+    def test_the_pending_reason_is_also_a_warning(self) -> None:
+        """The reason is the actionable half, and warnings are what the drawer shows."""
+        out = classify_basin_connection(
+            "minimum", [], MIN_BASIN_GATE_DEG, selection_pending=True
+        )
+        assert out["warnings"] == [out["reason"]]
+
+    def test_not_pending_keeps_the_field_explanation(self) -> None:
+        """The pre-existing empty case is untouched: no selection issue, so the
+        duality explanation stands."""
+        out = classify_basin_connection("maximum", [], MAX_BASIN_GATE_DEG)
+        assert "other polarity" in out["reason"]
+        assert out["warnings"] == []
+
+    def test_a_drawn_group_ignores_the_flag(self) -> None:
+        """The flag explains an EMPTY group; it never edits a drawn one."""
+        out = classify_basin_connection(
+            "maximum", [_ring("maximum")], MAX_BASIN_GATE_DEG, selection_pending=True
+        )
+        assert out["status"] == "bounded"
+        assert out["n_rings"] == 1
+
+
+class TestBasinSelectionPendingPredicate:
+    def test_for_selected_on_with_no_selection_is_pending(self) -> None:
+        assert basin_selection_pending(None, True, False) is True
+
+    def test_show_all_makes_the_selection_irrelevant(self) -> None:
+        assert basin_selection_pending(None, True, True) is False
+
+    def test_a_selection_resolves_it(self) -> None:
+        assert basin_selection_pending("E-MIN_MC2", True, False) is False
+
+    def test_switch_off_is_never_pending(self) -> None:
+        assert basin_selection_pending(None, False, False) is False
+
+
+class TestSelectionPendingIsWiredUp:
+    """The nested half: the group pass computes the state and the drawer shows it."""
+
+    def test_the_group_pass_publishes_the_pending_state(self) -> None:
+        src = _body_src("_apply_basin_groups")
+        assert "selection_scoped_pending" in src
+        assert "basin_selection_pending" in src
+        assert "selection_pending=" in src
+
+    def test_the_state_key_is_seeded(self) -> None:
+        """An undefined state attribute is `undefined` in the browser, and the
+        template dereferences it -- the half-drawn-card incident."""
+        src = SOURCE.read_text(encoding="utf-8")
+        assert 'state.basin_selection_pending = {"minimum": "", "maximum": ""}' in src
+
+    def test_the_panel_opens_for_a_pending_group(self) -> None:
+        """The v_if that hid the message: `active_*_basins.length > 0` is false
+        in exactly the state that needs the sentence."""
+        src = SOURCE.read_text(encoding="utf-8")
+        # The panel is built in a loop over the two polarities, so the key is
+        # interpolated from the loop variable, not spelled out per polarity.
+        assert "basin_selection_pending['{_pol}']" in src
+        assert src.count("basin_selection_pending['{_pol}']") >= 2
+
+    def test_the_step_3_card_shows_the_message_too(self) -> None:
+        """The loop switches live in the Step 3 card, and its stats block prints
+        `4 / 4` rings next to the empty screen -- the number that makes an empty
+        screen look like a bug rather than a missing selection."""
+        src = SOURCE.read_text(encoding="utf-8")
+        card = src[src.index("Basins: Step 3 Vertex Targets") :]
+        step4 = card.index("Basins: Step 4")
+        assert "basin_selection_pending" in card[:step4]

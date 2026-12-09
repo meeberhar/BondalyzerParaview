@@ -18,7 +18,7 @@ import json
 import math
 import os
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar, cast
 
@@ -793,10 +793,117 @@ def basin_draw_order(
     return visible
 
 
+#: The switches that draw ONE centre: the extremum named by the current
+#: selection. Six switches, two polarities, three features -- the Step 3 ring,
+#: the Step 4 basin boundary, and the Step 4 refined boundary. Each entry is the
+#: switch's own state key and the feature it shows, so the message that names
+#: them is recognisable from the label on screen ("Show Basin Boundary For
+#: Selected Minimum" -> "Basin boundary").
+SELECTION_SCOPED_SWITCHES: dict[str, tuple[tuple[str, str], ...]] = {
+    "minimum": (
+        ("show_connection_loops_for_selected_minimum", "Connection loop"),
+        ("show_basin_for_selected_minimum", "Basin boundary"),
+        ("show_refined_for_selected_minimum", "Refined boundary"),
+    ),
+    "maximum": (
+        ("show_connection_loops_for_selected_maximum", "Connection loop"),
+        ("show_basin_for_selected_maximum", "Basin boundary"),
+        ("show_refined_for_selected_maximum", "Refined boundary"),
+    ),
+}
+
+
+def selection_scoped_pending(
+    selected_id: object,
+    switches: Sequence[tuple[str, str]],
+    read: Callable[[str], bool],
+) -> list[str]:
+    """Which selection-scoped switches are on with nothing selected.
+
+    Every "for selected" switch in the basin drawer draws the ONE centre named
+    by the current selection, and draws nothing when there is no selection. That
+    is correct behaviour and terrible feedback: the switch is lit, the screen is
+    bare, and the panel that reports basin status is itself hidden until a basin
+    is drawn, so the operator is left holding a toggle that appears broken.
+
+    Args:
+        selected_id: The selected centre's id for this polarity, or None.
+        switches: ``(state_key, feature)`` pairs for this polarity, in the order
+            the drawer shows them.
+        read: Reads one state key as a boolean.
+
+    Returns:
+        The features of the switches that are on, empty when a centre is selected
+        or none of them is on.
+    """
+    if selected_id is not None:
+        return []
+    return [feature for key, feature in switches if read(key)]
+
+
+def selection_pending_message(polarity: str, features: Sequence[str]) -> str:
+    """The drawer's message for switches waiting on a selection.
+
+    One sentence, naming the switches and the two ways out of the state. Built
+    as a pure function so the wording is testable and the Vue template stays a
+    single interpolation.
+
+    Args:
+        polarity: ``"minimum"`` or ``"maximum"`` -- which centre is wanted.
+        features: The features whose "for selected" switch is on, from
+            :func:`selection_scoped_pending`.
+
+    Returns:
+        The message, or the empty string when nothing is pending.
+    """
+    if not features:
+        return ""
+    listed = ", ".join(features[:-1])
+    listed = f"{listed}, and {features[-1]}" if len(features) > 1 else features[0]
+    return (
+        f"{listed} for the selected {polarity} draws one centre, and none is "
+        f"selected: pick a {polarity} in Step 1 (Basin Centers) or click its "
+        "glyph on the sphere, or use the show-all switch"
+    )
+
+
+def basin_selection_pending(
+    selected_id: object,
+    show_for_selected: bool,
+    show_all: bool,
+) -> bool:
+    """True when a "for selected" basin switch is on with nothing selected.
+
+    The two selection-driven basin switches (Step 4, both polarities) and their
+    Step 4 refinement twins draw ONE centre: the extremum named by the current
+    selection. With no selection they draw nothing, which is correct behaviour
+    and terrible feedback -- the switch is lit, the screen is empty, and the
+    drawer says nothing, because the panel that reports basin status is itself
+    hidden until a basin is drawn. The operator is left holding a toggle that
+    appears broken.
+
+    This predicate names that state so the drawer can report it. It is a pure
+    function of the three state keys so the rule is testable without trame, and
+    so the panel and the classifier cannot disagree about what "pending" means.
+
+    Args:
+        selected_id: The selected centre's id for this polarity, or None.
+        show_for_selected: The "for selected" switch for this polarity.
+        show_all: The "show all" switch for this polarity, which draws every
+            centre and so makes the selection irrelevant.
+
+    Returns:
+        True when a selection is required and absent.
+    """
+    return bool(show_for_selected) and not bool(show_all) and selected_id is None
+
+
 def classify_basin_connection(
     center_polarity: str,
     rows: Iterable[Mapping[str, Any]],
     gate_deg: float | None,
+    *,
+    selection_pending: bool = False,
 ) -> dict[str, Any]:
     """Classify one basin's connectivity from its projected arcs.
 
@@ -814,6 +921,10 @@ def classify_basin_connection(
         rows: Projected render rows for the selected centre (see
             :func:`project_basin_arcs`).
         gate_deg: The closure gate in degrees, or None for no gate.
+        selection_pending: A "for selected" switch is on with no centre selected
+            (see :func:`basin_selection_pending`). The empty group is then
+            explained as the missing selection -- the action the operator can
+            take -- rather than as a property of the field.
 
     Returns:
         A summary dict: ``status`` (``"bounded"`` / ``"unbounded"`` /
@@ -845,7 +956,11 @@ def classify_basin_connection(
     if not arcs:
         status = "no_basin"
         reason = (
-            f"basin of a {center_polarity} draws nothing: "
+            f"no {center_polarity} is selected: this switch draws the basin of "
+            "the selected centre only, so pick one in Step 1 (Basin Centers) or "
+            "on the sphere, or use the show-all switch"
+            if selection_pending
+            else f"basin of a {center_polarity} draws nothing: "
             "a ring that bounds this centre exists on the other polarity"
         )
         return {
@@ -853,7 +968,11 @@ def classify_basin_connection(
             "n_rings": 0,
             "n_rays": 0,
             "unbounded": False,
-            "warnings": warnings,
+            # The reason is the actionable half of this state, and the panel that
+            # renders warnings is hidden while the group is empty. Carrying it as
+            # a warning too means the operator sees it wherever the drawer shows
+            # basin findings.
+            "warnings": [reason] if selection_pending else warnings,
             "reason": reason,
             "min_separation_deg": None,
             "ring_gate_deg": gate_deg,
@@ -3094,6 +3213,12 @@ def run_sphere_viewer(
     state.active_max_basins = []
     state.max_basin_arcs = []
     state.basin_group_stats = {"minimum": {}, "maximum": {}}
+    # Per-polarity sentence naming the "for selected" switches that are on with
+    # no centre selected. Those switches draw one centre and draw nothing when
+    # none is picked, which is correct behaviour and no visible feedback; the
+    # string is what tells the operator to select one. Empty means nothing is
+    # waiting.
+    state.basin_selection_pending = {"minimum": "", "maximum": ""}
     # JSON-safe exports of the basin topology, written when the cache computes
     # and cleared when the arc table rebuilds. SAVE PARAMETERS copies these
     # into derived_metrics (PARAM_METRIC_KEYS); None means "never computed", so
@@ -6746,12 +6871,45 @@ def run_sphere_viewer(
             else:
                 state.active_min_basins = ids
         # The counts the drawer prints, computed once from what was drawn.
+        #
+        # Six switches in this drawer draw the ONE centre named by the current
+        # selection (Step 3 ring, Step 4 basin, Step 4 refinement, both
+        # polarities). With no selection they draw nothing -- correct, and
+        # invisible, because the panel that reports basin status opens only for a
+        # group that drew something. So the state publishes, per polarity, the
+        # sentence naming the switches that are waiting on a selection. Empty
+        # means nothing is pending, and the panel keeps its old gate.
+        pending: dict[str, str] = {}
+        for pol in ("minimum", "maximum"):
+            features = selection_scoped_pending(
+                state.selected_minimum_id
+                if pol == "minimum"
+                else state.selected_maximum_id,
+                SELECTION_SCOPED_SWITCHES[pol],
+                lambda key: bool(getattr(state, key)),
+            )
+            pending[pol] = selection_pending_message(pol, features)
+        state.basin_selection_pending = pending
         state.basin_group_stats = {
             "minimum": classify_basin_connection(
-                "minimum", visible["minimum"], basin_ring_gate_deg("minimum")
+                "minimum",
+                visible["minimum"],
+                basin_ring_gate_deg("minimum"),
+                selection_pending=basin_selection_pending(
+                    state.selected_minimum_id,
+                    bool(state.show_basin_for_selected_minimum),
+                    bool(state.show_all_minimum_basins),
+                ),
             ),
             "maximum": classify_basin_connection(
-                "maximum", visible["maximum"], basin_ring_gate_deg("maximum")
+                "maximum",
+                visible["maximum"],
+                basin_ring_gate_deg("maximum"),
+                selection_pending=basin_selection_pending(
+                    state.selected_maximum_id,
+                    bool(state.show_basin_for_selected_maximum),
+                    bool(state.show_all_maximum_basins),
+                ),
             ),
         }
 
@@ -8239,6 +8397,19 @@ def run_sphere_viewer(
                                             "{{ (connection_loop_stats.descent?.n_crossings ?? 0) + (connection_loop_stats.ascent?.n_crossings ?? 0) }}",
                                             classes="text-subtitle-2 font-weight-bold text-warning",
                                         )
+                            # The "select a centre first" sentence. The stats
+                            # block opens for the selected-CP switches too, so
+                            # this is where an operator who just clicked "Show
+                            # Maximum Connection Loop for Selected" looks -- and
+                            # the ring count next to it reads 4/4, which is
+                            # precisely the number that makes an empty screen
+                            # look like a bug.
+                            for _pol in ("maximum", "minimum"):
+                                html.Div(
+                                    "{{ basin_selection_pending['" + _pol + "'] }}",
+                                    v_if=f"basin_selection_pending['{_pol}']",
+                                    classes="text-warning text-caption",
+                                )
                             # Every warning, both kinds, in the order the module
                             # wrote them: crossings first (they stopped the
                             # search), then the open walks and the extrema with
@@ -8898,13 +9069,27 @@ def run_sphere_viewer(
                             ("maximum", "active_max_basins", "purple"),
                         ):
                             _pol, _ids_key, _color = _basin
+                            # Opens for a drawn group, and for a group whose
+                            # "for selected" switch is on with nothing selected:
+                            # that is the one case where the drawer must speak
+                            # up, because the switch is lit, the screen is bare,
+                            # and the reason is visible nowhere else.
                             with html.Div(
-                                v_if=f"{_ids_key}.length > 0",
+                                v_if=f"{_ids_key}.length > 0"
+                                f" || basin_selection_pending['{_pol}']",
                                 classes="mt-1 pa-2 rounded surface text-caption",
                             ):
                                 html.Div(
                                     basin_stats_template(_pol),
                                     classes=f"text-{_color}-accent-text",
+                                )
+                                # The "select a centre first" sentence, above the
+                                # warnings: it names the switches the operator
+                                # just clicked.
+                                html.Div(
+                                    "{{ basin_selection_pending['" + _pol + "'] }}",
+                                    v_if=f"basin_selection_pending['{_pol}']",
+                                    classes="text-warning text-caption",
                                 )
                                 with html.Div(
                                     v_for=f"(w, i) in basin_group_stats['{_pol}']['warnings']",

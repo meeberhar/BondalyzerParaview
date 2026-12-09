@@ -7949,3 +7949,88 @@ basin boundaries. Step 4's refinement is what traces the field's own path, and
 it was never blocked -- which is exactly why the operator saw Step 4 work and
 Step 3 fail.
 
+## "Does not appear to work" meant "nothing is selected, and it did not say"
+
+The second half of the same report:
+
+> in step four there is an option to show boundaries for selected minima and
+> maxima. This option does not appear to work.
+
+It works. It draws the basin of **the selected centre**, and the snapshot's
+selection was empty:
+
+```json
+"selection": { "selected_basin_center_id": null, "selected_maximum_id": null,
+               "selected_minimum_id": null, ... }
+```
+
+`compute_and_show_max_basin` needs `maximum_id in cache`; with `maximum_id`
+None, `drawn_ids` stays empty. Correct behaviour, zero feedback: the switch is
+lit, the sphere is bare, and the panel that reports basin status is gated on
+`active_max_basins.length > 0` -- so the one state that needs an explanation is
+the state where the explanation is hidden. The drawer's only words about it were
+in `classify_basin_connection`'s `reason`, and they were *about the field*:
+
+```
+basin of a maximum draws nothing: a ring that bounds this centre exists on the
+other polarity
+```
+
+...which is false here. The centre exists; four of them do. Nothing was
+selected.
+
+### Six switches, one sentence
+
+The same silent no-op exists on six switches, not two: the Step 3 connection
+loop, the Step 4 basin boundary, and the Step 4 refined boundary, on both
+polarities. All six draw one centre. So the rule is one table,
+`SELECTION_SCOPED_SWITCHES`, and one pure predicate,
+`selection_scoped_pending(selected_id, switches, read)`, which returns the
+features that are on with nothing selected.
+
+`_apply_basin_groups` publishes the result as `state.basin_selection_pending`, a
+per-polarity sentence from `selection_pending_message`:
+
+```
+Basin boundary for the selected maximum draws one centre, and none is selected:
+pick a maximum in Step 1 (Basin Centers) or click its glyph on the sphere, or
+use the show-all switch
+```
+
+The Step 4 panel's `v_if` now opens for a pending group as well as a drawn one,
+and the **Step 3 card shows it too** -- its stats block prints `4 / 4` rings
+next to the empty screen, and that number is precisely what makes an empty
+screen look like a bug. `classify_basin_connection` takes
+`selection_pending=` and, for an empty group in that state, names the missing
+selection in `reason` **and** in `warnings` (the reason is the actionable half,
+and warnings are what the drawer renders). The pre-existing empty case is
+untouched: no selection issue, so the duality explanation stands.
+
+Selection is reachable -- the Step 1 table row click calls
+`select_basin_center_from_list`, and clicking an extremum's glyph resolves
+through `basin_center_id_for_cp`. The ids join cleanly too: the snapshot's
+`basin_centers_list` ids are exactly the `maximum_basins` / `minimum_basins`
+cache keys. The defect was never the join; it was the silence.
+
+### Files
+
+* `gba_topology2/src/sphere_viewer.py` -- `SELECTION_SCOPED_SWITCHES`,
+  `selection_scoped_pending`, `selection_pending_message`,
+  `basin_selection_pending`, `classify_basin_connection(selection_pending=)`,
+  the state key, both `v_if` gates.
+* `tests/test_sphere_viewer_basin_groups.py` -- `TestSelectionScopedSwitches`,
+  `TestClassifyBasinConnectionSelectionPending`,
+  `TestBasinSelectionPendingPredicate`, `TestSelectionPendingIsWiredUp`.
+
+### Validation
+
+`uv run pytest`: 1747 passed, 7 skipped (31 new tests).
+`ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+
+### Open
+
+The message tells the operator to select a centre; it does not select one for
+them. Auto-selecting the first extremum of the matching polarity on switch-on
+would make these switches behave like the show-all ones, and it would silently
+move a selection the operator may be inspecting for another card. Left as
+advice.
