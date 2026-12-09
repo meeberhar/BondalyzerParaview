@@ -34,6 +34,7 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 if __package__ in (None, ""):  # pragma: no cover - script-path bootstrap
@@ -59,11 +60,11 @@ from gba_topology2.src.basin_overlay import (
 from gba_topology2.src.connection_loops import check_connections
 from gba_topology2.src.connection_refine import RefinedConnection
 from gba_topology2.src.connection_smooth import SmoothedConnection
-from gba_topology2.src.sphere_frame import to_global_array
-from gba_topology2.src.sphere_viewer import (
+from gba_topology2.src.params_schema import (
     PARAMS_SCHEMA_VERSION,
     load_params_from_dict,
 )
+from gba_topology2.src.sphere_frame import to_global_array
 
 #: ``--polarity`` -> the branch kind whose ring encloses it. A DESCENT ring
 #: encloses a MAXIMUM and an ASCENT ring a MINIMUM: the branches that make a
@@ -159,29 +160,30 @@ def all_seeds(ctx: Any) -> list[Any]:
 
 
 def overlay_cps(
-    centers: Sequence[BasinCenter],
+    cp_rows: Sequence[Mapping[str, Any]],
     center: Sequence[float],
-    seeds: Sequence[Any] = (),
+    saddle_rows: Sequence[Mapping[str, Any]] = (),
 ) -> list[OverlayCP]:
-    """Build the overlay's CP list: every extremum and every saddle.
+    """Build an overlay's CP list: every extremum and every saddle.
 
     The ring's nodes ARE saddles, so an overlay drawn without them is a set of
     loops with nothing at their corners -- and a saddle's index is usually the
-    fact being compared between two fields. Saddles come from the launch seeds,
-    which is the set the viewer draws glyphs for (the reduced raw saddles plus
-    every effective one), so the overlay's CP set is the on-screen CP set.
+    fact being compared between two fields. The saddle set is the one the viewer
+    draws glyphs for (the reduced raw saddles plus every effective one), so the
+    overlay's CP set is the on-screen CP set.
 
     Args:
-        centers: Every visible basin centre, world frame.
+        cp_rows: Basin-centre rows, WORLD-frame positions.
         center: The nucleus, for the extremum unit-radial conversion.
-        seeds: The saddle launch seeds, centred frame.
+        saddle_rows: Saddle rows in the :func:`saddle_row` shape, positions
+            already CENTRED.
 
     Returns:
-        Extrema in the input order, then saddles in the seed order.
+        Extrema in the input order, then saddles in the input order.
     """
-    cps = [cp_from_row(cp_row(bc), center) for bc in centers]
-    cps.extend(saddle_cp(saddle_row(s)) for s in seeds)
-    return cps
+    return [cp_from_row(r, center) for r in cp_rows] + [
+        saddle_cp(r) for r in saddle_rows
+    ]
 
 
 def refined_paths(
@@ -238,25 +240,96 @@ def smoothed_paths(
     }
 
 
+@dataclass(frozen=True)
+class OverlaySources:
+    """Everything the builder needs, from a replayed context or the live viewer.
+
+    The viewer's export button and the CLI must not carry two copies of the
+    assembly, or "what the button wrote" drifts from "what the tool wrote" --
+    the same reason ``serialize_minimum_basins`` is shared with
+    ``diagnose_params``. This is the seam: each caller projects its own state
+    onto these fields, and one builder consumes them.
+
+    Attributes:
+        vertex_targets: The Step 4 vertex-target table, the loop finder's only
+            input (``RunContext.vertex_targets`` / ``runtime_vertex_targets``).
+        cp_rows: Basin-centre rows in the viewer's
+            ``state.basin_centers_list`` shape -- ``id``, ``polarity``,
+            ``position`` (WORLD frame) and the metadata.
+        saddle_rows: Saddle rows in the :func:`saddle_row` shape, positions
+            already CENTRED.
+        refined: The group's level-1 paths (``RefinedConnection``).
+        smoothed: The group's level-2 curves (``SmoothedConnection``).
+        center: The nucleus, world frame.
+        radius: The sphere radius the geometry was measured on.
+        plt_path: Provenance: the ``.plt``.
+        atom_number: Provenance: the atom.
+        atom_symbol: Provenance: the element.
+        field_name: Provenance: the condensed field the basins came from.
+    """
+
+    vertex_targets: Sequence[Any]
+    cp_rows: Sequence[Mapping[str, Any]]
+    saddle_rows: Sequence[Mapping[str, Any]]
+    refined_by_kind: Mapping[str, Sequence[RefinedConnection]]
+    smoothed_by_kind: Mapping[str, Sequence[SmoothedConnection]]
+    center: Sequence[float]
+    radius: float
+    plt_path: str = ""
+    atom_number: int = 0
+    atom_symbol: str = ""
+    field_name: str = ""
+
+
+def sources_from_context(ctx: Any, atom_symbol: str = "") -> OverlaySources:
+    """Project a replayed :class:`diagnose_params.RunContext` onto the seam.
+
+    Args:
+        ctx: A run context with the ``refine`` stage run.
+        atom_symbol: Element symbol. The context carries no atom metadata, so
+            the caller reads it from the snapshot's ``context`` section.
+
+    Returns:
+        The sources the builder consumes.
+    """
+    return OverlaySources(
+        vertex_targets=list(ctx.vertex_targets),
+        cp_rows=[cp_row(bc) for bc in ctx.basin_centers],
+        saddle_rows=[saddle_row(s) for s in all_seeds(ctx)],
+        refined_by_kind=dict(ctx.refined_connections),
+        smoothed_by_kind=dict(ctx.smoothed_connections),
+        center=tuple(ctx.center),
+        radius=float(ctx.sphere_radius),
+        plt_path=str(ctx.plt_path),
+        atom_number=int(ctx.atom_num),
+        atom_symbol=atom_symbol,
+        field_name=str(ctx.field_name),
+    )
+
+
 def build_overlay_for_kind(
-    ctx: Any,
+    sources: OverlaySources,
     kind: str,
     *,
     name: str,
     max_level: int,
-    atom_symbol: str = "",
+    keep_geodesic_fallbacks: bool = True,
 ) -> tuple[BoundaryOverlay, int]:
-    """Build one polarity's overlay from a run context.
+    """Build one polarity's overlay from the seam.
 
     Args:
-        ctx: A :class:`diagnose_params.RunContext` with the ``refine`` stage run.
+        sources: The projected state, per-kind tables included.
         kind: ``"descent"`` (rings maxima) or ``"ascent"`` (rings minima).
         name: Overlay label.
-        max_level: Highest level to use. A level above what the replay produced
+        max_level: Highest level to use. A level above what the source produced
             falls back, per ring, inside :func:`build_boundary_overlay`.
-        atom_symbol: Element symbol for the provenance line. The run context
-            does not carry atom metadata, so the caller supplies it from the
-            snapshot's ``context`` section.
+        keep_geodesic_fallbacks: Keep the connections the field refused to
+            trace. ``True`` (the default) exports the COMPLETE boundary and
+            records how many of its edges are great-circle fallbacks; ``False``
+            drops them from the level-1 and level-2 tables, which mirrors the
+            viewer's "Show Geodesic Fallbacks" switch and makes any ring
+            containing one fall back to level 0, because a boundary with a
+            segment missing is not the boundary of anything.
 
     Returns:
         ``(overlay, n_rings)``.
@@ -267,11 +340,14 @@ def build_overlay_for_kind(
             matrix is the boundary of a field that cannot exist, so the export
             refuses it in the same words the viewer uses.
     """
+    kind_sources = sources
     cp_polarity = KIND_TO_POLARITY[kind]
     cp_ids = sorted(
-        {bc.center_id for bc in ctx.basin_centers if bc.polarity == cp_polarity}
+        str(r["id"])
+        for r in kind_sources.cp_rows
+        if str(r.get("polarity", "")) == cp_polarity
     )
-    report = check_connections(ctx.vertex_targets, kind, cp_ids=cp_ids)
+    report = check_connections(kind_sources.vertex_targets, kind, cp_ids=cp_ids)
     if report.loops is None:
         n = len(report.crossings)
         raise RuntimeError(
@@ -280,14 +356,26 @@ def build_overlay_for_kind(
             "the viewer and re-save; a ring on a crossed matrix is the boundary "
             "of a field that cannot exist."
         )
-    refined = ctx.refined_connections.get(kind, [])
-    smoothed = ctx.smoothed_connections.get(kind, [])
+    refined = list(kind_sources.refined_by_kind.get(kind, []))
+    smoothed = list(kind_sources.smoothed_by_kind.get(kind, []))
+    if len(smoothed) != len(refined):
+        smoothed = []
+    if not keep_geodesic_fallbacks:
+        # Filtered BY INDEX on both sides. A SmoothedConnection carries no
+        # identity, so level 2 is zipped against level 1 by position; dropping
+        # the refused traces from one list and not the other would pair every
+        # smoothed curve with the wrong connection.
+        keep = [i for i, c in enumerate(refined) if not c.is_geodesic_fallback]
+        refined = [refined[i] for i in keep]
+        smoothed = [smoothed[i] for i in keep]
 
     paths_by_level: dict[int, Mapping[str, Sequence[Sequence[float]]]] = {
         LEVEL_REFINED: refined_paths(refined)
     }
     if max_level >= LEVEL_SMOOTHED:
-        level2 = smoothed_paths(refined, smoothed, ctx.center, ctx.sphere_radius)
+        level2 = smoothed_paths(
+            refined, smoothed, kind_sources.center, kind_sources.radius
+        )
         if level2:
             paths_by_level[LEVEL_SMOOTHED] = level2
     if max_level <= LEVEL_GEODESIC:
@@ -299,13 +387,14 @@ def build_overlay_for_kind(
             name=name,
             rings=report.loops.loops,
             paths_by_level=paths_by_level,
-            cps=overlay_cps(ctx.basin_centers, ctx.center, all_seeds(ctx)),
-            center=ctx.center,
-            radius=ctx.sphere_radius,
-            source_plt_path=ctx.plt_path,
-            source_atom_number=ctx.atom_num,
-            source_atom_symbol=atom_symbol,
-            source_field=ctx.field_name,
+            cps=[cp_from_row(r, kind_sources.center) for r in kind_sources.cp_rows]
+            + [saddle_cp(r) for r in kind_sources.saddle_rows],
+            center=kind_sources.center,
+            radius=kind_sources.radius,
+            source_plt_path=kind_sources.plt_path,
+            source_atom_number=kind_sources.atom_number,
+            source_atom_symbol=kind_sources.atom_symbol,
+            source_field=kind_sources.field_name,
             params_schema_version=PARAMS_SCHEMA_VERSION,
             fallback_labels={c.label for c in refined if c.is_geodesic_fallback},
             cp_ids_without_ring=[c for c in cp_ids if c not in ring_ids],
@@ -358,29 +447,29 @@ def merge_overlays(overlays: Sequence[BoundaryOverlay], name: str) -> BoundaryOv
     )
 
 
-def overlay_from_context(
-    ctx: Any,
+def overlay_from_sources(
+    sources: OverlaySources,
     *,
     name: str,
     polarity: str = "maximum",
     level: int = LEVEL_SMOOTHED,
-    atom_symbol: str = "",
+    keep_geodesic_fallbacks: bool = True,
 ) -> BoundaryOverlay:
-    """Build the overlay for a replayed run context.
+    """Build the overlay for a projected state.
 
     The single implementation the CLI and the viewer share. The viewer's export
-    button calls this with its own live context, so "what the button wrote" and
-    "what the headless tool wrote" cannot drift apart -- the same reason
+    button calls this with its own live caches projected onto
+    :class:`OverlaySources`, so "what the button wrote" and "what the headless
+    tool wrote" cannot drift apart -- the same reason
     ``serialize_minimum_basins`` is shared with ``diagnose_params``.
 
     Args:
-        ctx: A :class:`diagnose_params.RunContext` with the ``refine`` stage
-            already run, so ``refined_connections`` and ``smoothed_connections``
-            are filled for both kinds.
+        sources: The projected state, per-kind tables included.
         name: Overlay label.
         polarity: ``"maximum"``, ``"minimum"`` or ``"both"``.
         level: Highest refinement level to export.
-        atom_symbol: Element symbol for the provenance line.
+        keep_geodesic_fallbacks: Keep the connections the field refused to
+            trace; see :func:`build_overlay_for_kind`.
 
     Returns:
         The overlay, with one polarity's rings or the merged pair.
@@ -400,11 +489,51 @@ def overlay_from_context(
     )
     built = [
         build_overlay_for_kind(
-            ctx, kind, name=name, max_level=level, atom_symbol=atom_symbol
+            sources,
+            kind,
+            name=name,
+            max_level=level,
+            keep_geodesic_fallbacks=keep_geodesic_fallbacks,
         )[0]
         for kind in kinds
     ]
     return built[0] if len(built) == 1 else merge_overlays(built, name)
+
+
+def overlay_from_context(
+    ctx: Any,
+    *,
+    name: str,
+    polarity: str = "maximum",
+    level: int = LEVEL_SMOOTHED,
+    atom_symbol: str = "",
+) -> BoundaryOverlay:
+    """Build the overlay for a replayed run context.
+
+    Convenience wrapper over :func:`overlay_from_sources` for the headless CLI.
+
+    Args:
+        ctx: A :class:`diagnose_params.RunContext` with the ``refine`` stage
+            already run, so ``refined_connections`` and ``smoothed_connections``
+            are filled for both kinds.
+        name: Overlay label.
+        polarity: ``"maximum"``, ``"minimum"`` or ``"both"``.
+        level: Highest refinement level to export.
+        atom_symbol: Element symbol for the provenance line.
+
+    Returns:
+        The overlay, with one polarity's rings or the merged pair.
+
+    Raises:
+        ValueError: Unknown polarity or unsupported level.
+        RuntimeError: A crossing refused the ring search for a requested kind.
+    """
+    return overlay_from_sources(
+        sources_from_context(ctx, atom_symbol=atom_symbol),
+        name=name,
+        polarity=polarity,
+        level=level,
+    )
 
 
 def export_overlay(

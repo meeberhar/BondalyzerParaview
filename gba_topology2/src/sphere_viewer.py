@@ -92,6 +92,13 @@ from gba_topology2.src.basin_center import (
     BasinCenter,
     extract_basin_centers,
 )
+from gba_topology2.src.basin_overlay import (
+    LEVEL_GEODESIC,
+    LEVEL_REFINED,
+    LEVEL_SMOOTHED,
+    default_overlay_path,
+    write_overlay,
+)
 from gba_topology2.src.basin_vertex import (
     VertexTarget,
     designate_basin_vertices,
@@ -336,6 +343,11 @@ VUE3_THEME_CONFIG: dict[str, Any] = {
                     # read on white, kept distinct from ``purple`` (the loops' and
                     # catastrophe inspector's accent).
                     "pink": "#880E4F",
+                    # The Boundary Overlay card's accent, the hue the exported
+                    # boundary is drawn in. Material indigo 900: the stock
+                    # Material indigo (#3f51b5) is 6.4:1 as text and the family's
+                    # lighter shades fall below AA as a tonal chip label.
+                    "indigo": "#1A237E",
                     # trame's layout footer hardcodes ``text-grey-lighten-1`` on
                     # its "Powered by trame" links. The static Material value
                     # (#bdbdbd) is legible on the dark footer it was written for
@@ -531,6 +543,52 @@ def is_basin_only_change(changed: Iterable[str]) -> bool:
     """
     keys = set(changed)
     return bool(keys) and keys <= BASIN_ONLY_TOGGLES
+
+
+#: ``"descent"`` / ``"ascent"`` -> the side of the boundary the refinement
+#: switches are named for. A DESCENT ring bounds a MAXIMUM and an ASCENT ring a
+#: MINIMUM, so the switch that refines a maximum's boundary is
+#: ``refine_max_boundary``. Written out rather than derived from a polarity map
+#: so the string that reaches ``getattr`` is visible at the definition.
+REFINE_SWITCH_SIDES: dict[str, str] = {"descent": "max", "ascent": "min"}
+
+
+def refine_switch_keys(kind: str) -> tuple[str, str]:
+    """The two refinement-switch state keys that govern one boundary kind.
+
+    Args:
+        kind: ``"descent"`` (a maximum's boundary) or ``"ascent"`` (a
+            minimum's).
+
+    Returns:
+        ``(level_1_key, level_2_key)``, e.g. ``("refine_max_boundary",
+        "refine_max_boundary_l2")``.
+
+    Raises:
+        KeyError: ``kind`` is not one of the two branch kinds.
+    """
+    side = REFINE_SWITCH_SIDES[kind]
+    return f"refine_{side}_boundary", f"refine_{side}_boundary_l2"
+
+
+def resolve_export_level(l1_on: bool, l2_on: bool) -> int:
+    """The highest refinement level the operator has switched ON.
+
+    Level 2 consumes level 1's polyline, so a level-2 switch with its level-1
+    switch off has nothing to smooth and the exported level is 1 -- the same
+    dependency the emitter has. With neither switch on the boundary is the Step 3
+    ring, level 0.
+
+    Args:
+        l1_on: The group's level-1 refinement switch.
+        l2_on: The group's level-2 smoothing switch.
+
+    Returns:
+        ``LEVEL_SMOOTHED``, ``LEVEL_REFINED`` or ``LEVEL_GEODESIC``.
+    """
+    if l1_on and l2_on:
+        return LEVEL_SMOOTHED
+    return LEVEL_REFINED if l1_on else LEVEL_GEODESIC
 
 
 # basin v11 -- the two gate constants, one per polarity, and the colour each
@@ -2856,6 +2914,19 @@ def run_sphere_viewer(
     # load attempt. Both are display-only and never feed the pipeline.
     state.params_last_loaded_path = ""
     state.params_load_error = ""
+    # Boundary Overlay export. `overlay_export_name` is the operator's label,
+    # which NAMES the file (`<stem>_<name>.overlay.json` beside the .plt`) and
+    # later the import dropdown, so it is a control the operator types, not a
+    # display field. The path and the summary are the confirmation chip and the
+    # card's provenance line; the error is a failed write. All four are
+    # export-only: absent from DEFAULT_UI_STATE and from @state.change, so they
+    # trigger no recompute and survive "Reset to Defaults" -- the same contract
+    # as params_last_saved_path above.
+    state.overlay_export_name = "rho_basins"
+    state.overlay_export_polarity = "maximum"
+    state.overlay_last_exported_path = ""
+    state.overlay_export_summary = ""
+    state.overlay_export_error = ""
 
     # Cached in memory for 3D picking ray-cast
     runtime_cps: list[CriticalPoint] = []
@@ -2876,6 +2947,13 @@ def run_sphere_viewer(
     # Every saddle_id the launch stage seeded. Selecting a saddle glyph resolves
     # to its seed through this set, which is the join the connection table uses.
     runtime_seed_ids: set[str] = set()
+    # The seed OBJECTS themselves, verified and unverified together, kept beside
+    # the id set. Nothing in the viewer needs them after the launch pass -- the
+    # arcs, the connections and the vertices all take the seed list as a local
+    # argument -- but a saddle's position, fold order and value exist nowhere
+    # else, so "export the critical points on screen" has no source without
+    # them. Rebuilt with every launch pass, which is where it is assigned.
+    runtime_seeds: list[SaddleLaunchSeed] = []
     # Basin Step 4: the vertex-target table, kept as objects (not the flattened UI
     # dicts) because _emit_vertex_arcs needs the arc polylines.
     runtime_vertex_targets: list[VertexTarget] = []
@@ -2919,6 +2997,7 @@ def run_sphere_viewer(
         nonlocal runtime_max_connections
         nonlocal runtime_traced_connections
         nonlocal runtime_seed_ids
+        nonlocal runtime_seeds
         nonlocal runtime_vertex_targets
         nonlocal runtime_refine_inputs
         cur_field = _state_str(state.selected_field, "selected_field")
@@ -3603,6 +3682,7 @@ def run_sphere_viewer(
         seeds = [o.seed for o in outcomes if o.converged]
         unverified_seeds = [o.seed for o in outcomes if o.unverified]
         runtime_seed_ids = {s.saddle_id for s in [*seeds, *unverified_seeds]}
+        runtime_seeds = [*seeds, *unverified_seeds]
         launch_summary = summarize_outcomes(outcomes)
 
         a_pts, a_lines = vtkPoints(), vtkCellArray()
@@ -5547,6 +5627,117 @@ def run_sphere_viewer(
             print(f"[sphere_viewer] Parameters saved to: {out_path}")
         except OSError as exc:
             print(f"[sphere_viewer] Parameter save failed: {exc}")
+
+    @ctrl.add("export_boundary_overlay")
+    def export_boundary_overlay() -> None:
+        """Write the basin boundaries and CPs on screen to an overlay file.
+
+        The mirror of "Save Parameters" for GEOMETRY: a pure state read, with no
+        pipeline recompute. It reads the live caches -- the vertex table the
+        rings chain, the lazily-computed refinement of both kinds, the basin
+        centres and the launch seeds -- and hands them to the same
+        :func:`export_overlay.overlay_from_sources` the headless CLI calls, so
+        the file the button writes and the file the tool writes cannot drift.
+
+        The level is the highest the operator has switched ON, per kind: level 2
+        where "Refine ... (Smooth)" is on, level 1 where the level-1 switch is
+        on, and the Step 3 ring otherwise. That is the boundary as it appears on
+        screen, which is what was asked for; a ring whose smoothed curve is
+        missing falls back per ring inside the builder.
+
+        Geodesic fallbacks are KEPT. The viewer's "Show Geodesic Fallbacks"
+        switch hides them on screen, but a boundary with a segment deleted is
+        not a boundary, so the file carries the complete ring and records how
+        many of its edges the field refused to trace.
+
+        The file lands beside the ``.plt`` as ``<stem>_<name>.overlay.json``,
+        the project's derived-file rule. Failures are printed and mirrored into
+        ``state.overlay_export_error`` -- never raised into the trame event loop.
+        """
+        # Imported here, not at module scope: export_overlay pulls in
+        # diagnose_params, which imports THIS module, so a top-level import
+        # would be a cycle. The format itself (basin_overlay) is pure and is
+        # imported at the top.
+        from gba_topology2.export_overlay import (
+            POLARITY_TO_KIND,
+            OverlaySources,
+            overlay_from_sources,
+            overlay_summary,
+            saddle_row,
+        )
+
+        try:
+            name = str(state.overlay_export_name or "").strip()
+            if not name:
+                raise ValueError(
+                    "The overlay needs a name -- it is the filename and the "
+                    "entry in the import dropdown"
+                )
+            polarity = str(state.overlay_export_polarity or "maximum")
+            kinds = (
+                ["descent", "ascent"]
+                if polarity == "both"
+                else [POLARITY_TO_KIND[polarity]]
+            )
+            if not runtime_vertex_targets:
+                raise RuntimeError(
+                    "There is no connection graph to export: the topology has "
+                    "not been computed for this field. Turn on a basin or "
+                    "boundary switch first, then export."
+                )
+            # The lazy path, on purpose: calling the viewer's own accessors means
+            # the export computes the refinement exactly the way a toggle does,
+            # with the same inputs and the same cache, and pays for it once.
+            refined_by_kind = {k: _refined_connections(k) for k in kinds}
+            smoothed_by_kind: dict[str, Any] = {}
+            level = LEVEL_GEODESIC
+            for kind in kinds:
+                l1_key, l2_key = refine_switch_keys(kind)
+                l1_on, l2_on = (
+                    bool(getattr(state, l1_key)),
+                    bool(getattr(state, l2_key)),
+                )
+                smoothed_by_kind[kind] = (
+                    _smoothed_connections(kind, refined_by_kind[kind])
+                    if l1_on and l2_on
+                    else []
+                )
+                level = max(level, resolve_export_level(l1_on, l2_on))
+            sources = OverlaySources(
+                vertex_targets=list(runtime_vertex_targets),
+                cp_rows=_state_list(state.basin_centers_list, "basin_centers_list"),
+                saddle_rows=[saddle_row(s) for s in runtime_seeds],
+                refined_by_kind=refined_by_kind,
+                smoothed_by_kind=smoothed_by_kind,
+                center=session.center,
+                radius=session.sphere_radius,
+                plt_path=session.plt_path,
+                atom_number=session.atom_number,
+                atom_symbol=str(session.atom_info.get("atom_symbol", "")),
+                field_name=str(state.selected_field or ""),
+            )
+            overlay = overlay_from_sources(
+                sources,
+                name=name,
+                polarity=polarity,
+                level=level,
+            )
+            out_path = default_overlay_path(session.plt_path, name)
+            write_overlay(overlay, out_path)
+            state.overlay_last_exported_path = out_path
+            state.overlay_export_summary = overlay_summary(overlay)
+            state.overlay_export_error = ""
+            print(f"[sphere_viewer] Boundary overlay written to: {out_path}")
+            print(state.overlay_export_summary)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
+            state.overlay_export_error = str(exc)
+            print(f"[sphere_viewer] Boundary overlay export failed: {exc}")
 
     @ctrl.add("load_parameters")
     def load_parameters(params_path: str = "") -> None:
@@ -8420,6 +8611,100 @@ def run_sphere_viewer(
                                 html.Div(
                                     "Each ascent branch launches from its port on the saddle's excision boundary and walks outward, connecting to the FIRST maximum in its forward sector; a minimum or saddle whose excision disc the ray enters occludes it. The connector drawn is the single great circle from saddle centre to maximum centre. Along = arc-length to the basin boundary (the ranking key), Cross = perpendicular deviation, Sep = centre-to-centre angle."
                                 )
+
+                # Boundary Overlay Card: the basin boundaries and critical points
+                # on screen, written out as a layer that can be drawn on ANOTHER
+                # field. The viewer computes a ring, refines it and smooths it, and
+                # a field change throws it away; an overlay survives because it is
+                # loaded, not computed. Export is a pure state read -- the same
+                # overlay_from_sources the headless CLI calls -- so the file is a
+                # record of the pixels, not a re-derivation of them.
+                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center"
+                        ):
+                            v3.VIcon(
+                                "mdi-vector-polygon",
+                                classes="mr-2",
+                                color="indigo",
+                            )
+                            html.Span("Boundary Overlay: Export")
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        html.Div(
+                            "Write the basin boundaries and effective critical "
+                            "points on screen to a file beside the .plt, and draw "
+                            "them later on ANY field of this set -- or on a "
+                            "stretched copy of the same crystal. The geometry is "
+                            "stored as unit directions from the nucleus, so the "
+                            "boundary lands on the sphere being drawn, at its "
+                            "radius. Export captures the highest refinement level "
+                            "you have switched on.",
+                            classes="text-caption text-medium-emphasis mb-2 font-italic",
+                        )
+                        v3.VTextField(
+                            label="Overlay name",
+                            v_model=("overlay_export_name",),
+                            density="compact",
+                            variant="outlined",
+                            hide_details=True,
+                            classes="mb-2",
+                        )
+                        v3.VSelect(
+                            label="Basins to export",
+                            items=(
+                                [
+                                    {"title": "Maximum basins", "value": "maximum"},
+                                    {"title": "Minimum basins", "value": "minimum"},
+                                    {"title": "Both", "value": "both"},
+                                ],
+                            ),
+                            item_value="value",
+                            item_title="title",
+                            v_model=("overlay_export_polarity",),
+                            density="compact",
+                            variant="outlined",
+                            hide_details=True,
+                            classes="mb-2",
+                        )
+                        v3.VBtn(
+                            "Export Overlay",
+                            prepend_icon="mdi-export-variant",
+                            click=ctrl.export_boundary_overlay,
+                            variant="tonal",
+                            density="compact",
+                            color="indigo",
+                            block=True,
+                        )
+
+                        with html.Div(
+                            v_if="overlay_last_exported_path", classes="mt-2"
+                        ):
+                            v3.VChip(
+                                "Written: {{ overlay_last_exported_path }}",
+                                size="x-small",
+                                color="success",
+                                classes="font-mono",
+                            )
+                        with html.Div(v_if="overlay_export_error", classes="mt-2"):
+                            v3.VAlert(
+                                "{{ overlay_export_error }}",
+                                type="error",
+                                variant="tonal",
+                                density="compact",
+                            )
+                        with html.Div(v_if="overlay_export_summary", classes="mt-2"):
+                            with html.Pre(
+                                "{{ overlay_export_summary }}",
+                                classes="text-caption font-mono pa-2",
+                                style=(
+                                    "background: rgba(127,127,127,0.12);"
+                                    " white-space: pre-wrap; border-radius: 4px;"
+                                ),
+                            ):
+                                pass
 
                 # Inspector Card: Selected Catastrophe
                 with v3.VCard(

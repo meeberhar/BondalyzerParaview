@@ -6974,3 +6974,118 @@ gaps.
 * Steps 2-6: viewer export, import (by name from `list_overlays()` beside the
   `.plt`, and by browser upload), the actors, surviving a field change, and the
   cross-system comparison.
+
+---
+
+## 2026-12-09 — Step 2: the viewer's Export button, and the seam that keeps it honest
+
+### What landed
+
+A "Boundary Overlay: Export" card and the `export_boundary_overlay` controller
+action. The operator types a name, picks maximum / minimum / both, clicks Export,
+and the boundaries plus effective CPs land beside the `.plt` as
+`<stem>_<name>.overlay.json`. The card shows the written path, the error from a
+failed attempt, and the full `overlay_summary` (rings, connections, fallbacks,
+CP counts, holes) so the file's contents are readable without opening it.
+
+### The seam
+
+The button must not carry a second copy of the assembly, or "what the button
+wrote" and "what the tool wrote" drift -- the same reason
+`serialize_minimum_basins` is shared with `diagnose_params`. So
+`export_overlay.py` gained `OverlaySources`, a small frozen dataclass that is
+the seam:
+
+| Field | CLI (`sources_from_context`) | Viewer |
+|---|---|---|
+| `vertex_targets` | `ctx.vertex_targets` | `runtime_vertex_targets` |
+| `cp_rows` | `cp_row(bc)` per basin centre | `state.basin_centers_list` (already that shape) |
+| `saddle_rows` | `saddle_row(seed)` | `saddle_row(seed)` over `runtime_seeds` |
+| `refined_by_kind` / `smoothed_by_kind` | `ctx.refined_connections` | `_refined_connections(k)` / `_smoothed_connections(k, ...)` |
+| provenance | the snapshot's `context` | `session` + `state.selected_field` |
+
+`overlay_from_sources(sources, ...)` is the one builder; `overlay_from_context`
+is now a two-line wrapper over it. `build_overlay_for_kind` takes the seam
+instead of a `RunContext`, which is what forced the projection to be complete.
+
+### `runtime_seeds`: the CP list had no source
+
+A saddle's position, fold order and value exist ONLY on its `SaddleLaunchSeed`.
+The viewer built the seeds as locals of the launch pass, kept the id set
+(`runtime_seed_ids`) for picking, and dropped the objects. So "export the
+critical points on screen" had no source for the saddles, and a boundary with
+nothing at its corners is a file the operator cannot use for the comparison the
+feature exists for. `runtime_seeds` now caches `[*seeds, *unverified_seeds]`
+beside the id set, rebuilt with every launch pass.
+
+### The level is the switches, not a new control
+
+The export takes the highest level the operator has switched ON, per kind:
+`refine_{max,min}_boundary_l2` -> level 2, `refine_{max,min}_boundary` -> level
+1, neither -> the Step 3 ring. Level 2 with its level-1 switch off is level 1,
+because level 2 smooths level 1's polyline and there is nothing to smooth --
+the emitter's dependency, stated in `resolve_export_level` so it is testable
+outside the closure.
+
+The export goes through the viewer's OWN lazy accessors, so it computes the
+refinement exactly the way a toggle does, with the same inputs and the same
+cache, and pays for it once.
+
+### Geodesic fallbacks are KEPT, deliberately
+
+The viewer's "Show Geodesic Fallbacks" switch hides the connections the field
+refused to trace. The export does not honour it: a boundary with a segment
+deleted is not the boundary of anything, so the file carries the complete ring
+and records `n_geodesic_fallbacks`. The switch is a display choice about where
+the field was weak, not a statement that the boundary has a hole. The builder
+does expose `keep_geodesic_fallbacks=False` for anyone who wants the filtered
+file, and it filters level 1 AND level 2 by the SAME indices -- a
+`SmoothedConnection` carries no identity, so filtering one list and not the
+other pairs every smoothed curve with the wrong connection. With a segment
+dropped, no level covers the ring, and the ring correctly falls back to level 0.
+
+### Verified against the real snapshot
+
+Launched the viewer headless on `Pd_06_10k_rotated_system.plt`, loaded the
+-3saddle snapshot, and invoked the action:
+
+* level 0: 12 rings, 128 connections, 0 fallbacks, 66 CPs (12/26/28);
+* level 2: the same rings, `levels={'level_2': 12}`;
+* `--polarity both`: 38 rings (12 max + 26 min), 256 connections, 66 CPs --
+  the CP list de-duplicated, not doubled;
+* empty name: the error lands in `state.overlay_export_error`, nothing written.
+
+**The acceptance test:** the viewer's file and the CLI's file for the same
+snapshot are byte-identical in `rings`, `cps`, `stats` and `source`. The seam
+holds.
+
+### The theme guard earned its keep
+
+`test_sphere_viewer_theme.py::test_every_drawer_color_token_is_in_the_palette`
+failed the moment the card named `color="indigo"`: an unregistered accent falls
+through to the static Material CSS, whose light-theme mid-tones fail on white.
+Added `"indigo": "#1A237E"` (Material indigo 900, 13.2:1 as text on white and
+10.6:1 as a tonal chip label), which is also the hue the overlay's rings will be
+drawn in Step 4.
+
+### Files
+
+* `gba_topology2/src/sphere_viewer.py` -- the action, the card, the five
+  export-only state keys, `runtime_seeds`, `refine_switch_keys`,
+  `resolve_export_level`, the indigo palette entry.
+* `gba_topology2/export_overlay.py` -- `OverlaySources`,
+  `sources_from_context`, `overlay_from_sources`; `build_overlay_for_kind`
+  retargeted onto the seam; `overlay_cps` now takes rows, not objects.
+* `tests/test_export_overlay_seam.py` -- 21 tests: the seam's output, the
+  fallback filter's index discipline, the level resolution, and the viewer's
+  wiring (checked structurally, the way the param-trigger guard does, because
+  the action lives in a closure that needs a render window).
+
+### Open
+
+* The export writes over an existing file of the same name. That is the naming
+  decision from the plan (a library entry is named, not timestamped), but there
+  is no confirmation prompt yet.
+* Step 3 is the import: by name from `list_overlays()` beside the `.plt`, and by
+  browser upload, with the validation errors surfaced the way
+  `params_load_error` is.
