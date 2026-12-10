@@ -8396,10 +8396,17 @@ segment into exactly one of two sources, and the viewer routes on it:
 | `SEGMENT_CONNECTOR` | gate-passed `geodesic`, refused `geodesic` (`no_meet:*`), `unrefined` | **gold — `MAX_ARC_RGB`, the connector's own hue** |
 
 The emitter draws **every** matrix connection on one actor or the other; there is
-no third outcome and no `continue`. The boundary is complete by construction
-because the matrix has no holes. `show_refined_geodesic_fallbacks` (now labelled
-"Show Unrefined Segments (gold)") toggles the gold actor's visibility only; with
-it off the gold segments are hidden, and the card's completeness line says so.
+no third outcome and exactly one `continue` in the loop, the "for selected"
+narrowing (guarded by an AST test, because the bug was a second `continue`). The
+boundary is complete by construction because the matrix has no holes.
+
+`show_refined_geodesic_fallbacks` is relabelled **"Mark Unrefined Segments
+(gold)"** and is a MARKER, not a layer: on, a connector segment goes to the gold
+actor; off, the same segment goes to the group's own actor. It cannot remove
+geometry. That distinction is the whole point — every snapshot taken before this
+change saved the switch OFF, and a switch that deletes segments would let an old
+snapshot reproduce the reported defect verbatim. The guard asserts the unmarked
+branch is `(pts, cells)`, never "no actor".
 
 **Level 2 obeys the same rule.** `smooth_connections` smooths every polyline it
 is given, including a great circle — and smoothing a great circle cannot invent
@@ -8438,8 +8445,10 @@ segments and hid 4; the operator was counting the holes.
   `is_traced`) and `TestBoundaryIsAlwaysComplete` (the two groups partition the
   48-connection fixture at level 1 and level 2).
 * `tests/test_sphere_viewer_basin_groups.py` — guards rewritten for the gold
-  semantics: every connection drawn, gold is `MAX_ARC_RGB`, level 2 keeps the
-  connector, the actor reset and published once, the card states the split.
+  semantics: the loop has exactly ONE `continue` and its guard is the selection
+  narrowing, the switch's unmarked branch is the group actor, gold is
+  `MAX_ARC_RGB`, level 2 keeps the connector, the actor reset and published once,
+  the card states the split.
 * `gba_topology2/src/params_schema.py` — comment updated for the gold semantics.
 
 ### Validation

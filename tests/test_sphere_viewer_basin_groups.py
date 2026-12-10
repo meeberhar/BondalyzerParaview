@@ -1079,14 +1079,27 @@ class TestRefinementWiring:
         # Routing is the module's own rule, so the viewer and the tests cannot
         # drift: a gate-passed geodesic IS the connector, so it is gold too.
         assert "boundary_segment_source(conn) == SEGMENT_CONNECTOR" in body
-        # The switch may only gate the gold actor's VISIBILITY, published after the
-        # polarity loop. Any use of it inside the loop is a skip, and a skip is the
-        # bug.
-        loop_end = body.index("actor.SetVisibility(cells.GetNumberOfCells() > 0)")
-        assert "show_refined_geodesic_fallbacks" not in body[:loop_end]
-        assert "show_refined_geodesic_fallbacks" in body[loop_end:]
-        # The loop's only filter is the "for selected" narrowing.
-        assert body.count("if wanted is not None and conn.label not in wanted") == 1
+        # AST, not text: the loop must have EXACTLY ONE skip, and it is the "for
+        # selected" narrowing. A second skip -- the old
+        # `if conn.is_geodesic_fallback and not switch: continue` -- is the bug
+        # that produced "the refined basin boundaries are incomplete".
+        src = SOURCE.read_text(encoding="utf-8")
+        node = _node("_emit_refined_connections")
+        parents: dict[ast.AST, ast.AST] = {
+            child: parent
+            for parent in ast.walk(node)
+            for child in ast.iter_child_nodes(parent)
+        }
+        continues = [n for n in ast.walk(node) if isinstance(n, ast.Continue)]
+        assert len(continues) == 1
+        guard = parents[continues[0]]
+        assert isinstance(guard, ast.If)
+        assert "wanted is not None" in (ast.get_source_segment(src, guard.test) or "")
+        # The switch is a MARKER: it chooses which actor a segment lands on, and
+        # the unmarked path is the group's own actor -- never "no actor". A
+        # snapshot that saved the switch OFF must not reproduce the defect.
+        assert "and bool(state.show_refined_geodesic_fallbacks)" in body
+        assert "else (pts, cells)" in body
 
     def test_the_unrefined_segments_use_the_connector_gold(self) -> None:
         """The colour is the connector's own gold, not a new hue.

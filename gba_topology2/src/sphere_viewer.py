@@ -5574,9 +5574,16 @@ def run_sphere_viewer(
                     # The switch that used to `continue` past the refusals is what
                     # produced "the refined basin boundaries are incomplete": the
                     # segments were deleted, not degraded.
+                    # The switch MARKS the unrefined segments, it never removes
+                    # them. Off, a connector segment is drawn in the group's own
+                    # hue -- the boundary is still whole, it is simply not
+                    # annotated. A snapshot that saved the switch OFF (every
+                    # snapshot taken before this change did) must not be able to
+                    # reproduce the reported defect: "I need a full boundary."
                     target = (
                         (fb_pts, fb_cells)
                         if boundary_segment_source(conn) == SEGMENT_CONNECTOR
+                        and bool(state.show_refined_geodesic_fallbacks)
                         else (pts, cells)
                     )
                     _append_lifted_arc(*target, points, session.center)
@@ -5586,11 +5593,11 @@ def run_sphere_viewer(
                 poly.SetLines(cells)
                 poly.Modified()
         # Published ONCE, after both groups: one gold actor, and the ascent pass
-        # must not erase the descent group's connector segments.
+        # must not erase the descent group's connector segments. The switch is
+        # already applied at routing time (an unmarked segment went to the group
+        # actor), so this only publishes what it was given.
         n_connector = fb_cells.GetNumberOfCells()
-        refine_connector_actor.SetVisibility(
-            n_connector > 0 and bool(state.show_refined_geodesic_fallbacks)
-        )
+        refine_connector_actor.SetVisibility(n_connector > 0)
         if n_connector > 0:
             refine_connector_poly.SetPoints(fb_pts)
             refine_connector_poly.SetLines(fb_cells)
@@ -8970,7 +8977,7 @@ def run_sphere_viewer(
                             classes="mb-1",
                         )
                         v3.VSwitch(
-                            label="Show Unrefined Segments (gold)",
+                            label="Mark Unrefined Segments (gold)",
                             v_model=("show_refined_geodesic_fallbacks",),
                             density="compact",
                             color="grey",
