@@ -9059,36 +9059,36 @@ def run_sphere_viewer(
                                     ):
                                         html.Span(
                                             f"{{{{ connection_refine_stats['{_kind}']"
-                                            "?.coverage?.n_traced_or_met ?? 0 }}}} "
-                                            "by the field, ",
+                                            f"?.coverage?.n_traced_or_met ?? 0 }}}}"
+                                            " by the field, ",
                                             classes="text-medium-emphasis",
                                         )
                                         html.Span(
                                             f"{{{{ connection_refine_stats['{_kind}']"
-                                            "?.coverage?.n_connector_segments ?? 0 }}}} "
+                                            f"?.coverage?.n_connector_segments ?? 0 }}}} "
                                             "by the connector (gold), ",
                                             classes="text-warning",
                                         )
                                         html.Span(
                                             f"{{{{ connection_refine_stats['{_kind}']"
-                                            "?.coverage?.n_bridge_long ?? 0 }}}} "
-                                            "long bridge, ",
+                                            f"?.coverage?.n_bridge_long ?? 0 }}}}"
+                                            " long bridge, ",
                                             classes="text-medium-emphasis",
                                         )
                                         html.Span(
                                             f"{{{{ connection_refine_stats['{_kind}']"
-                                            "?.coverage?.n_skipped ?? 0 }}}} skipped",
+                                            f"?.coverage?.n_skipped ?? 0 }}}} skipped",
                                             classes="text-medium-emphasis",
                                         )
                                     html.Div(
                                         (
                                             f"{{{{ (connection_refine_stats['{_kind}']"
-                                            "?.coverage?.n_skipped ?? 0) > 0"
-                                            " ? 'INCOMPLETE: ' + connection_refine_stats"
-                                            "['{_kind}'].coverage.n_skipped"
-                                            " + ' connection(s) lack CP-table endpoints'"
-                                            " : 'Boundary is COMPLETE: gold segments are"
-                                            " the connector, coloured segments the field'"
+                                            f"?.coverage?.n_skipped ?? 0) > 0"
+                                            f" ? 'INCOMPLETE: ' + connection_refine_stats"
+                                            f"['{_kind}'].coverage.n_skipped"
+                                            f" + ' connection(s) lack CP-table endpoints'"
+                                            f" : 'Boundary is COMPLETE: gold is the"
+                                            f" connector, colour is the field' }}}}"
                                         ),
                                         classes=(
                                             "text-caption font-weight-bold text-info"

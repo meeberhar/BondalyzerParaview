@@ -32,6 +32,7 @@ that would have to be run by hand every time to catch this.
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 
@@ -412,4 +413,94 @@ def test_no_v_if_reads_the_loop_variable_of_its_own_v_for() -> None:
         f"v-for element filtered by a v-if on its own loop variable: {offenders}. "
         "Vue 3 evaluates v-if first, so the loop variable is unbound and the "
         "template throws."
+    )
+
+
+# --------------------------------------------------------------------------
+# Interpolation balance: an unterminated {{ blanks the WHOLE app.
+# --------------------------------------------------------------------------
+
+
+def _render_template_string(node: ast.AST) -> str | None:
+    """Render a string expression to the text the browser will see.
+
+    Handles the three shapes the viewer builds template text with: a plain
+    string constant, an f-string (``JoinedStr``), and concatenations of those
+    (``BinOp(Add)``). A ``FormattedValue`` (``{expr}``) becomes a placeholder,
+    because its content is Python, not template text.
+
+    Args:
+        node: An AST expression node.
+
+    Returns:
+        The rendered text, or None when the expression is not a pure string
+        (e.g. it interpolates a non-string, or calls a function).
+    """
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.JoinedStr):
+        out: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                out.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                out.append("\x00")
+            else:
+                return None
+        return "".join(out)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _render_template_string(node.left)
+        right = _render_template_string(node.right)
+        return left + right if left is not None and right is not None else None
+    return None
+
+
+def _unbalanced_interpolations(source: str) -> list[tuple[int, int, int, str]]:
+    """Find string arguments that open ``{{`` without closing it (or vice versa).
+
+    Args:
+        source: The viewer module's text.
+
+    Returns:
+        ``(line, n_open, n_close, preview)`` for every call argument whose
+        rendered text has a mismatched number of ``{{`` and ``}}``.
+    """
+    offenders: list[tuple[int, int, int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        args = list(node.args) + [kw.value for kw in node.keywords]
+        for arg in args:
+            text = _render_template_string(arg)
+            if text and "{{" in text and text.count("{{") != text.count("}}"):
+                offenders.append(
+                    (node.lineno, text.count("{{"), text.count("}}"), text[:70])
+                )
+    return offenders
+
+
+def test_every_interpolation_is_closed() -> None:
+    """No template string may open ``{{`` and fail to close it.
+
+    The incident this prevents: a Step 4 card line was built by concatenating an
+    f-string opener (``f"{{{{ ..."``, which renders ``{{``) with a plain-string
+    tail that ended in prose and NO closer. The rendered text was
+    ``{{ ... the field`` -- an unterminated interpolation. Vue's template
+    compiler threw ``SyntaxError: Invalid regular expression: missing /`` and
+    the ENTIRE app rendered blank: not a half-drawn card, a white screen. The
+    existing root-resolution test cannot see this -- its non-greedy
+    ``\\{\\{(.*?)\\}\\}`` regex happily pairs the stray ``{{`` with the ``}}`` of
+    a LATER interpolation, so the roots all resolve and the test passes on code
+    that blanks the page.
+
+    Balance is checked per call argument, which is the unit Vue compiles a text
+    node from. A ``}}}}`` in a plain string is four literal braces (a leak),
+    while in an f-string it is the escaped closer ``}}`` -- the AST Constant
+    already reflects that, so the count is on rendered text.
+    """
+    offenders = _unbalanced_interpolations(_source())
+    assert not offenders, (
+        "template string opens {{ without a matching }} (or the reverse): "
+        f"{offenders}. An unterminated interpolation makes Vue's compiler throw "
+        "and the whole page renders blank."
     )

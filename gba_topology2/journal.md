@@ -8467,3 +8467,74 @@ Replay of the operator's snapshot re-run after the change.
   as `bridge_labels` and printed as "long bridge"; making them gold too is a
   one-line change in `boundary_segment_source`'s consumer if the operator wants
   the stricter reading.
+
+---
+
+## 2026-12-10 — A blank screen: an unterminated `{{` in the Step 4 card
+
+**Reported.** "I am getting a blank screen with
+`uv run python gba_topology2/src/sphere_viewer.py .../arwen.plt`."
+
+Not a half-drawn card — a white page. The browser console said it:
+
+```
+SyntaxError: Invalid regular expression: missing /
+    at aY (vue.global.js:9:318)   <- Vue's template compiler
+```
+
+### The cause
+
+The completeness line I added to the Step 4 card was built by concatenating an
+f-string opener with a plain-string tail:
+
+```python
+f"{{{{ (connection_refine_stats['{_kind}']"  # renders: {{ ( ...
+"?.coverage?.n_skipped ?? 0) > 0"
+" ? 'INCOMPLETE: ' + ..."
+" : 'Boundary is COMPLETE: gold segments are"
+" the connector, coloured segments the field'"  # <-- ends in prose, NO }}
+```
+
+The rendered text was `{{ ( ... the field'` — an interpolation that opens and
+never closes. Vue's compiler threw, and a template compile error is not a
+localized failure: the whole app fails to mount, so the operator sees a blank
+page.
+
+### Why the existing guard missed it
+
+`test_sphere_viewer_template_state_keys.py` checks that every interpolation
+root resolves to a state key. Its regex is the non-greedy
+`\{\{(.*?)\}\}`, which happily pairs the stray `{{` with the `}}` of a LATER
+interpolation — the roots all resolve, the test passes, and the page is blank.
+The guard tests the right property (roots) on the wrong extraction (matched
+pairs), so an unbalanced brace is invisible to it.
+
+### The fix
+
+1. **Closed the interpolation** and made every segment of the line an f-string,
+   so the closers are the escaped `}}}}` → `}}`.
+2. **Four sibling spans had the same class of bug, cosmetically**: an f-string
+   opener `{{{{` (→ `{{`) closed by a plain-string `}}}}` (four literal braces),
+   which renders `N by the field, }}` — a visible `}}` leak on the card. All
+   four closers are now f-strings.
+3. **New guard, `test_every_interpolation_is_closed`**: renders every call
+   argument that is a string / f-string / concatenation to the text the browser
+   sees (a `FormattedValue` becomes a placeholder) and asserts `{{` and `}}`
+   counts match. Balance is checked per call argument — the unit Vue compiles a
+   text node from. This catches the crash (1 open, 0 close) and the leaks
+   (1 open, 2 close) that the root test cannot see.
+
+### The lesson
+
+A trame template has two failure modes, and they are not equal. A root that
+resolves to `undefined` throws on dereference and takes down the CARD (the
+incident this test file was written for). An unterminated `{{` throws in the
+COMPILER and takes down the PAGE. The first is a half-drawn card you can
+screenshot; the second is a white screen with a console error you have to
+open devtools to find. Balance is a compiler invariant and now has a test.
+
+### Validation
+
+`uv run pytest`: 1810 passed, 7 skipped. `ruff format` / `ruff check` /
+`mypy gba_topology2 tests tools`: clean. Viewer relaunched on `arwen.plt` and
+the page mounts (verified in the browser).

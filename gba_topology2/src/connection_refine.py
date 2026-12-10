@@ -980,7 +980,7 @@ def summarize_refined(
     if fallbacks:
         warnings.append(
             f"{len(fallbacks)} connection(s) could NOT be traced and are drawn as "
-            "great circles ONLY (hidden when great-circle fallbacks are off): "
+            "great circles ONLY (the connector, marked gold): "
             + ", ".join(
                 f"{r.saddle_id}[{r.branch_index}]->{r.target_id} ({r.status})"
                 for r in fallbacks[:8]
