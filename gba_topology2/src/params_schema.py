@@ -265,9 +265,10 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     # Show the connections the gate kept as great circles. Off by default, so what
     # is on screen under a refine switch is what the FIELD produced -- and turning
     # it on is how the operator sees which connections the field refused to trace.
-    # Visible by default: the switch styles a refusal (grey), it does not delete
-    # it. Off, a boundary has holes and nothing on screen says why -- which is the
-    # defect reported on arwen.plt atom 4, "the boundaries are incomplete".
+    # Visible by default: the switch styles the UNREFINED segments (the connector's
+    # gold), it does not delete them. Off, a boundary has holes and nothing on
+    # screen says why -- the defect reported on arwen.plt atom 4, "the refined
+    # basin boundaries are incomplete ... I need a full boundary".
     "show_refined_geodesic_fallbacks": True,
     # Boundary Overlay: the three switches that draw an IMPORTED boundary. These
     # are the only overlay keys in the snapshot: the overlay's GEOMETRY lives in

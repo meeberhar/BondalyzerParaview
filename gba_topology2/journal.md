@@ -8353,3 +8353,108 @@ snapshot was saved before the keys existed.
   `refinement_coverage`'s consumer if the operator wants it.
 * `refinement_coverage` counts a `met` target as traced. A bridge is therefore not
   in `targets_untraced`; it is in `bridge_labels`.
+
+---
+
+## 2026-12-10 (evening) — The refined boundary is COMPLETE; gold marks the segments the connector still carries
+
+**Reported, after the coverage work shipped.** The operator reran the viewer on
+`arwen.plt` atom 4 and saw the same picture:
+
+> "I am seeing the same thing as before. The refined basin boundaries are
+> incomplete though the show all maximum connectors and show Maximum connectors
+> for selected give full closed loops. The purpose of refining is to improve on
+> the basic connectors. If neither level of refinement is successful then the
+> boundary should default back to the connector as the link. Our goal is to get
+> the best boundary within the various refinements. Our goal is a boundary. Can
+> you make the changes so that when I select Refine Boundary level 1 or level 2
+> it displays a complete boundary. If you want to designate segments of that
+> boundary that failed refinement with a different color use the gold color of
+> the connector to indicate that segment failed refinement. But I need a full
+> boundary."
+
+### What I had gotten wrong
+
+The previous change made refusals *visible behind a switch* (a grey actor,
+default on). That is reporting, not a boundary. Two defects survived it:
+
+1. **The switch could still delete segments.** Off, the refused connections were
+   absent — a boundary with holes. A style switch must not be able to do that.
+2. **Gate-passed geodesics were drawn in the group's hue.** A connection whose
+   seed aims true is drawn as a great circle *by the gate*, and a great circle IS
+   the connector. Colouring those like a traced path claimed the field carried
+   segments it never touched, so the boundary looked more refined than it was.
+
+### The rule, implemented
+
+`boundary_segment_source(conn)` in `connection_refine.py` classifies every drawn
+segment into exactly one of two sources, and the viewer routes on it:
+
+| source | verdicts | colour |
+|---|---|---|
+| `SEGMENT_FIELD` | `traced`, `traced_from_target`, `met` | the group's hue (magenta / green) |
+| `SEGMENT_CONNECTOR` | gate-passed `geodesic`, refused `geodesic` (`no_meet:*`), `unrefined` | **gold — `MAX_ARC_RGB`, the connector's own hue** |
+
+The emitter draws **every** matrix connection on one actor or the other; there is
+no third outcome and no `continue`. The boundary is complete by construction
+because the matrix has no holes. `show_refined_geodesic_fallbacks` (now labelled
+"Show Unrefined Segments (gold)") toggles the gold actor's visibility only; with
+it off the gold segments are hidden, and the card's completeness line says so.
+
+**Level 2 obeys the same rule.** `smooth_connections` smooths every polyline it
+is given, including a great circle — and smoothing a great circle cannot invent
+the separatrix the field refused. The emitter now substitutes the level-1 points
+back for every `SEGMENT_CONNECTOR` row, so level 2 changes the *shape* of the
+field's segments and never the *set*: the boundary drawn at level 2 has exactly
+as many segments as the matrix, and the same gold count.
+
+### On the operator's snapshot
+
+`refine_max_boundary` + level 2 ON, 24 descent connections:
+
+| segments | count | who drew them |
+|---|---|---|
+| gold | 12 | 8 gate-passed (seed aims true; the great circle IS the connection) + 4 refused (`no_meet`) |
+| magenta | 12 | 11 traced + 1 met (the 48.9° bridge) |
+
+The ascent side is 24 segments as well: 11 gold (10 gate-passed + 1 refused),
+13 field (12 traced + 1 met). Before this change the descent boundary drew 20
+segments and hid 4; the operator was counting the holes.
+
+### Files
+
+* `gba_topology2/src/connection_refine.py` — `SEGMENT_FIELD`,
+  `SEGMENT_CONNECTOR`, `boundary_segment_source`, and
+  `n_connector_segments` in `refinement_coverage`.
+* `gba_topology2/src/sphere_viewer.py` — `REFINE_CONNECTOR_RGB = MAX_ARC_RGB`
+  (the grey actor is gone), the gold actor routed by `boundary_segment_source`,
+  level 2 substituting level-1 points for connector rows, the switch relabelled
+  "Show Unrefined Segments (gold)", and the card line
+  "N by the field, M by the connector (gold), K long bridge, L skipped" with
+  "Boundary is COMPLETE: gold segments are the connector, coloured segments the
+  field".
+* `tests/test_connection_refine.py` — `TestBoundarySegmentSource` (every verdict
+  in `METHODS` classified; the gold group is exactly the complement of
+  `is_traced`) and `TestBoundaryIsAlwaysComplete` (the two groups partition the
+  48-connection fixture at level 1 and level 2).
+* `tests/test_sphere_viewer_basin_groups.py` — guards rewritten for the gold
+  semantics: every connection drawn, gold is `MAX_ARC_RGB`, level 2 keeps the
+  connector, the actor reset and published once, the card states the split.
+* `gba_topology2/src/params_schema.py` — comment updated for the gold semantics.
+
+### Validation
+
+`uv run pytest`: 1809 passed, 7 skipped (13 new tests on top of the coverage
+work). `ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+Replay of the operator's snapshot re-run after the change.
+
+### Open
+
+* Gold is honest and it is also *a lot of gold* on this dataset: half the
+  maximum boundary is the connector. That is the truth about arwen atom 4 at
+  5° gate / 3° meeting tolerance, and the tracer thread (budget, arrival,
+  stall patience) is what turns gold into magenta.
+* The 48.9°/50.8° bridges are counted as field segments (`met`). They are named
+  as `bridge_labels` and printed as "long bridge"; making them gold too is a
+  one-line change in `boundary_segment_source`'s consumer if the operator wants
+  the stricter reading.

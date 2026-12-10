@@ -1062,35 +1062,63 @@ class TestRefinementWiring:
                 "the fallback switch must use is_geodesic_fallback"
             )
 
-    def test_a_refused_connection_is_drawn_not_dropped(self) -> None:
-        """The switch used to `continue` past a fallback; that is the reported bug.
+    def test_every_connection_is_drawn_the_boundary_is_complete(self) -> None:
+        """The operator's rule: "I need a full boundary."
 
-        arwen.plt atom 4: "when I look at Show all maximum connections the graph
-        is complete ... however when I look at refine maximum boundaries the
-        boundaries are incomplete." Five of the 48 connections had been traced
-        into `no_meet` refusals, the fallback switch was off, and the emitter
-        skipped them -- so the boundary had holes and nothing said why. A refusal
-        now goes on its own grey actor; the switch styles it, it does not delete
-        it.
+        arwen.plt atom 4: "the refined basin boundaries are incomplete though the
+        show all maximum connectors ... give full closed loops. The purpose of
+        refining is to improve on the basic connectors. If neither level of
+        refinement is successful then the boundary should default back to the
+        connector as the link." The emitter used to `continue` past a fallback,
+        which DELETES a boundary segment. Now every matrix connection is drawn and
+        the hue carries the verdict: group colour where the field carried the
+        segment, connector gold where it did not.
         """
         body = _body_src("_emit_refined_connections")
-        assert "fb_cells" in body and "refine_fallback_poly" in body
-        # The switch may only gate the actor's VISIBILITY, which is published after
-        # the polarity loop. Any use of it inside the loop is a skip, and a skip is
-        # the bug.
+        assert "fb_cells" in body and "refine_connector_poly" in body
+        # Routing is the module's own rule, so the viewer and the tests cannot
+        # drift: a gate-passed geodesic IS the connector, so it is gold too.
+        assert "boundary_segment_source(conn) == SEGMENT_CONNECTOR" in body
+        # The switch may only gate the gold actor's VISIBILITY, published after the
+        # polarity loop. Any use of it inside the loop is a skip, and a skip is the
+        # bug.
         loop_end = body.index("actor.SetVisibility(cells.GetNumberOfCells() > 0)")
         assert "show_refined_geodesic_fallbacks" not in body[:loop_end]
         assert "show_refined_geodesic_fallbacks" in body[loop_end:]
         # The loop's only filter is the "for selected" narrowing.
         assert body.count("if wanted is not None and conn.label not in wanted") == 1
 
-    def test_the_grey_fallback_actor_is_reset_with_the_other_overlays(self) -> None:
-        """A refused connection from the previous parameter set must not persist."""
-        src = SOURCE.read_text(encoding="utf-8")
-        assert "refine_fallback_actor.SetVisibility(False)" in src
+    def test_the_unrefined_segments_use_the_connector_gold(self) -> None:
+        """The colour is the connector's own gold, not a new hue.
 
-    def test_the_grey_actor_is_published_once_for_both_groups(self) -> None:
-        """One grey actor, two polarities: the ascent pass must not erase descent.
+        "if you want to designate segments of that boundary that failed
+        refinement with a different color use the gold color of the connector to
+        indicate that segment failed refinement."
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        site = src.index("REFINE_CONNECTOR_RGB")
+        decl = src[site : site + 200]
+        assert "MAX_ARC_RGB" in decl, "gold must be the connector's hue"
+        assert "refine_connector_actor = _make_seed_actor" in src
+
+    def test_level2_keeps_the_connector_where_the_field_failed(self) -> None:
+        """Smoothing a great circle cannot invent a separatrix the field refused.
+
+        A segment the field did not carry at level 1 is the connector at level 2
+        as well, so it keeps its level-1 points and stays gold. Smoothing those
+        rows is what made level 2 look like a different, and no better, boundary.
+        """
+        body = _body_src("_emit_refined_connections")
+        assert "boundary_segment_source(c) == SEGMENT_CONNECTOR" in body
+        assert "c.points" in body
+
+    def test_the_gold_actor_is_reset_with_the_other_overlays(self) -> None:
+        """A connector segment from the previous parameter set must not persist."""
+        src = SOURCE.read_text(encoding="utf-8")
+        assert "refine_connector_actor.SetVisibility(False)" in src
+
+    def test_the_gold_actor_is_published_once_for_both_groups(self) -> None:
+        """One gold actor, two polarities: the ascent pass must not erase descent.
 
         The accumulators are hoisted above the polarity loop and the actor is
         published after it. Publishing inside the loop with a `kind == "ascent"`
@@ -1099,7 +1127,7 @@ class TestRefinementWiring:
         body = _body_src("_emit_refined_connections")
         hoist = body.index("fb_pts, fb_cells = vtkPoints(), vtkCellArray()")
         loop = body.index("for kind, poly, actor, all_key, sel_key, sel_id, l2_key")
-        publish = body.index("refine_fallback_poly.SetPoints(fb_pts)")
+        publish = body.index("refine_connector_poly.SetPoints(fb_pts)")
         assert hoist < loop < publish
 
     def test_the_refinement_is_checked_against_the_connection_matrix(self) -> None:
@@ -1120,11 +1148,18 @@ class TestRefinementWiring:
         assert "state.connection_refine_stats[" not in body
 
     def test_the_step4_card_states_completeness(self) -> None:
-        """The card must say INCOMPLETE and name the count, not just show counts."""
+        """The card must state what the boundary is made of, in the same terms.
+
+        "N by the field, M by the connector (gold)" is the on-screen split, and
+        the completeness line is now about the only way a boundary CAN be
+        incomplete: a connection whose endpoints are not in the CP table.
+        """
         src = SOURCE.read_text(encoding="utf-8")
-        assert "?.n_invisible_without_fallbacks" in src
-        assert "Boundaries are INCOMPLETE" in src
-        assert "connection matrix" in src
+        assert "?.coverage?.n_traced_or_met" in src
+        assert "?.coverage?.n_connector_segments" in src
+        assert "by the connector (gold)" in src
+        assert "Boundary is COMPLETE" in src
+        assert "lack CP-table endpoints" in src
 
     def test_the_refine_switches_bind_in_the_step4_card(self) -> None:
         """Every switch has a widget, in the card the operator reads it from."""

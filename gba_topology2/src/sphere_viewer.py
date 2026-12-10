@@ -150,7 +150,9 @@ from gba_topology2.src.connection_loops import (
 # later binding wins -- which is the trap already recorded for
 # summarize_connections above.
 from gba_topology2.src.connection_refine import (
+    SEGMENT_CONNECTOR,
     RefinedConnection,
+    boundary_segment_source,
     refinement_coverage,
 )
 from gba_topology2.src.connection_refine import (
@@ -2337,16 +2339,25 @@ REFINE_MAX_RGB = (1.00, 0.30, 0.65)
 REFINE_MIN_RGB = (0.35, 0.90, 0.35)
 REFINE_OPACITY = 0.95
 
-# A connection the FIELD refused: the seed aimed off-target, both legs were
-# traced, neither arrived and the tips never met, so a great circle is drawn in
-# the field's place. It goes on its own grey actor -- grey is the colour of the
-# switch that reveals it, and it is the one hue in the scene that does not mean a
-# manifold, an extremum, a ring or a traced path. Drawing it in the group's own
-# hue is what made "the boundaries are incomplete" the only honest reading: the
-# refused connections were invisible, and the ones that were drawn all looked
-# equally authoritative.
-REFINE_FALLBACK_RGB = (0.62, 0.62, 0.62)
-REFINE_FALLBACK_OPACITY = 0.85
+# A boundary segment REFINEMENT DID NOT IMPROVE, drawn in the connector's own
+# gold. Two verdicts land here and they are the same geometry: the seed already
+# aimed at its target (the gate kept the great circle on purpose, because it IS
+# the connection) and the field REFUSED (both legs were traced, neither arrived,
+# the tips never met, and a great circle stands in). In both cases what is on
+# screen is the connector, so it wears the connector's colour, and the group's
+# hue means exactly one thing: the field carried this segment.
+#
+# The operator's rule, verbatim: "the purpose of refining is to improve on the
+# basic connectors. If neither level of refinement is successful then the
+# boundary should default back to the connector as the link ... if you want to
+# designate segments of that boundary that failed refinement with a different
+# color use the gold color of the connector to indicate that segment failed
+# refinement. But I need a full boundary."
+#
+# Gold is MAX_ARC_RGB, the Step 3 connector hue, so a boundary reads as the
+# connectors it is built from with the field's improvements laid over them.
+REFINE_CONNECTOR_RGB = MAX_ARC_RGB
+REFINE_CONNECTOR_OPACITY = 0.9
 
 # The ridge probe's two glyph sets. Knots are BLACK: they mark a position on the
 # traced path (a sharp continuous bend), and black is the one hue that reads as
@@ -3014,11 +3025,11 @@ def run_sphere_viewer(
     refine_min_poly, refine_min_actor = _make_seed_actor(
         renderer, REFINE_MIN_RGB, opacity=REFINE_OPACITY
     )
-    # One grey actor for both groups: a refused connection is the same finding
-    # whichever boundary it belongs to, and the switch that reveals it is one
-    # switch.
-    refine_fallback_poly, refine_fallback_actor = _make_seed_actor(
-        renderer, REFINE_FALLBACK_RGB, opacity=REFINE_FALLBACK_OPACITY
+    # One gold actor for both groups: "the connector stands in here" is the same
+    # finding whichever boundary it belongs to, and the switch that reveals it is
+    # one switch.
+    refine_connector_poly, refine_connector_actor = _make_seed_actor(
+        renderer, REFINE_CONNECTOR_RGB, opacity=REFINE_CONNECTOR_OPACITY
     )
 
     # 10e. IMPORTED BOUNDARY OVERLAY
@@ -5485,7 +5496,7 @@ def run_sphere_viewer(
         the line in place, and the level-1 switch stays the gate that produces the
         polyline level 2 smooths.
         """
-        # Accumulated across both polarities: one grey actor, two groups.
+        # Accumulated across both polarities: one gold actor, two groups.
         fb_pts, fb_cells = vtkPoints(), vtkCellArray()
         for kind, poly, actor, all_key, sel_key, sel_id, l2_key in (
             (
@@ -5535,36 +5546,55 @@ def run_sphere_viewer(
                         ).tolist()
                         for s in smoothed
                     ]
+                    # Level 2 improves a segment the FIELD carried. A segment that
+                    # is the connector at level 1 is the connector at level 2 as
+                    # well -- smoothing a great circle cannot invent a separatrix
+                    # the field refused -- so it keeps its level-1 points and stays
+                    # gold. Taking the smoothed curve for those rows is what made
+                    # level 2 look like a different, and no better, boundary.
+                    curves = [
+                        c.points
+                        if boundary_segment_source(c) == SEGMENT_CONNECTOR
+                        else pt
+                        for c, pt in zip(refined, curves)
+                    ]
                 else:
                     curves = [c.points for c in refined]
                 for conn, points in zip(refined, curves):
                     if wanted is not None and conn.label not in wanted:
                         continue
-                    # The refused connections go on the grey actor, and they are
-                    # NEVER dropped: the switch that used to hide them produced
-                    # exactly the symptom the operator reported -- a boundary with
-                    # holes in it and no indication that anything was missing.
-                    # Hiding a connection is not a way of saying "the field
-                    # refused"; drawing it in grey is.
-                    if conn.is_geodesic_fallback:
-                        _append_lifted_arc(fb_pts, fb_cells, points, session.center)
-                        continue
-                    _append_lifted_arc(pts, cells, points, session.center)
+                    # EVERY connection is drawn: the boundary is complete by
+                    # construction, because it is the connection matrix and the
+                    # matrix has no holes. The hue says who drew the segment.
+                    #   group hue -- the field carried it (traced, or met)
+                    #   gold       -- the CONNECTOR stands in: the seed aimed true
+                    #                 and the great circle IS the connection, or
+                    #                 the field refused and a great circle is the
+                    #                 best available link.
+                    # The switch that used to `continue` past the refusals is what
+                    # produced "the refined basin boundaries are incomplete": the
+                    # segments were deleted, not degraded.
+                    target = (
+                        (fb_pts, fb_cells)
+                        if boundary_segment_source(conn) == SEGMENT_CONNECTOR
+                        else (pts, cells)
+                    )
+                    _append_lifted_arc(*target, points, session.center)
             actor.SetVisibility(cells.GetNumberOfCells() > 0)
             if cells.GetNumberOfCells() > 0:
                 poly.SetPoints(pts)
                 poly.SetLines(cells)
                 poly.Modified()
-        # Published ONCE, after both groups: one grey actor, and the ascent pass
-        # must not erase the descent group's refused connections.
-        n_fallback = fb_cells.GetNumberOfCells()
-        refine_fallback_actor.SetVisibility(
-            n_fallback > 0 and bool(state.show_refined_geodesic_fallbacks)
+        # Published ONCE, after both groups: one gold actor, and the ascent pass
+        # must not erase the descent group's connector segments.
+        n_connector = fb_cells.GetNumberOfCells()
+        refine_connector_actor.SetVisibility(
+            n_connector > 0 and bool(state.show_refined_geodesic_fallbacks)
         )
-        if n_fallback > 0:
-            refine_fallback_poly.SetPoints(fb_pts)
-            refine_fallback_poly.SetLines(fb_cells)
-            refine_fallback_poly.Modified()
+        if n_connector > 0:
+            refine_connector_poly.SetPoints(fb_pts)
+            refine_connector_poly.SetLines(fb_cells)
+            refine_connector_poly.Modified()
 
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
@@ -6025,7 +6055,7 @@ def run_sphere_viewer(
         vertex_ambig_actor.SetVisibility(False)
         loop_max_actor.SetVisibility(False)
         loop_min_actor.SetVisibility(False)
-        refine_fallback_actor.SetVisibility(False)
+        refine_connector_actor.SetVisibility(False)
         loop_done_max_actor.SetVisibility(False)
         loop_done_min_actor.SetVisibility(False)
         conn_all_max_actor.SetVisibility(False)
@@ -8940,7 +8970,7 @@ def run_sphere_viewer(
                             classes="mb-1",
                         )
                         v3.VSwitch(
-                            label="Show Refused Connections (grey)",
+                            label="Show Unrefined Segments (gold)",
                             v_model=("show_refined_geodesic_fallbacks",),
                             density="compact",
                             color="grey",
@@ -9007,23 +9037,30 @@ def run_sphere_viewer(
                                                 f"{{{{ connection_refine_stats['{_kind}'] ? connection_refine_stats['{_kind}'].max_curvature_ratio.toFixed(2) : '-' }}}}",
                                                 classes="text-subtitle-2 font-weight-bold",
                                             )
-                                    # The matrix completeness line. "Show all
-                                    # connections" draws the connection matrix, so
-                                    # it is complete by construction; this view
-                                    # asks the field for each matrix connection and
-                                    # can be refused. Refused = drawn in grey, and
-                                    # a bridge is a "met" whose closing leg is
-                                    # longer than the field ever leaves between
-                                    # two traced tips.
+                                    # What the boundary is MADE of. Every matrix
+                                    # connection is drawn, so the boundary is
+                                    # complete by construction -- the hue says who
+                                    # drew each segment. Gold = the connector
+                                    # stands in (the seed aimed true, so the great
+                                    # circle IS the connection, or the field
+                                    # refused and the connector is the best link
+                                    # available). A bridge is a "met" whose
+                                    # closing leg is longer than the field ever
+                                    # leaves between two traced tips.
                                     with html.Div(
                                         classes="text-caption text-center mt-1"
                                     ):
                                         html.Span(
                                             f"{{{{ connection_refine_stats['{_kind}']"
-                                            "?.coverage"
-                                            "?.n_invisible_without_fallbacks ?? 0 }}}} "
-                                            "refused (grey), ",
+                                            "?.coverage?.n_traced_or_met ?? 0 }}}} "
+                                            "by the field, ",
                                             classes="text-medium-emphasis",
+                                        )
+                                        html.Span(
+                                            f"{{{{ connection_refine_stats['{_kind}']"
+                                            "?.coverage?.n_connector_segments ?? 0 }}}} "
+                                            "by the connector (gold), ",
+                                            classes="text-warning",
                                         )
                                         html.Span(
                                             f"{{{{ connection_refine_stats['{_kind}']"
@@ -9039,12 +9076,12 @@ def run_sphere_viewer(
                                     html.Div(
                                         (
                                             f"{{{{ (connection_refine_stats['{_kind}']"
-                                            "?.coverage?.n_invisible_without_fallbacks"
-                                            " ?? 0) > 0"
-                                            " ? 'Boundaries are INCOMPLETE: the field"
-                                            " refused the connections in grey'"
-                                            " : 'Boundaries are complete vs the"
-                                            " connection matrix' }}}"
+                                            "?.coverage?.n_skipped ?? 0) > 0"
+                                            " ? 'INCOMPLETE: ' + connection_refine_stats"
+                                            "['{_kind}'].coverage.n_skipped"
+                                            " + ' connection(s) lack CP-table endpoints'"
+                                            " : 'Boundary is COMPLETE: gold segments are"
+                                            " the connector, coloured segments the field'"
                                         ),
                                         classes=(
                                             "text-caption font-weight-bold text-info"

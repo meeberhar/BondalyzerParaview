@@ -37,11 +37,14 @@ from gba_topology2.src.connection_refine import (
     BRIDGE_WARN_DEG,
     MEETING_TOL_DEG,
     METHODS,
+    SEGMENT_CONNECTOR,
+    SEGMENT_FIELD,
     RefinedConnection,
     _aim_angle,
     _polyline_length,
     _surface_gradient,
     _trace_leg,
+    boundary_segment_source,
     refine_connection,
     refine_connections,
     refinement_coverage,
@@ -1159,3 +1162,106 @@ class TestArwenAtom4RefineRegression:
         assert len(geo) == 12
         assert len(gate_passed) == 8
         assert len(geo) - len(gate_passed) == 4
+
+
+class TestBoundarySegmentSource:
+    """The rule that makes the boundary complete: draw everything, colour by source.
+
+    "If neither level of refinement is successful then the boundary should default
+    back to the connector as the link ... use the gold color of the connector to
+    indicate that segment failed refinement. But I need a full boundary."
+    """
+
+    @pytest.mark.parametrize("method", ["traced", "traced_from_target", "met"])
+    def test_the_field_carried_it(self, method: str) -> None:
+        conn = _conn(method=method, status="arrived" if "trac" in method else "met")
+        assert boundary_segment_source(conn) == SEGMENT_FIELD
+
+    def test_a_gate_passed_geodesic_is_the_connector(self) -> None:
+        # The seed aimed true, so the great circle IS the connection. Not a
+        # failure -- and gold, because it is the connector.
+        conn = _conn(method="geodesic", status="geodesic")
+        assert boundary_segment_source(conn) == SEGMENT_CONNECTOR
+
+    def test_a_refusal_is_the_connector(self) -> None:
+        conn = _conn(method="geodesic", status="no_meet:stalled/stalled")
+        assert boundary_segment_source(conn) == SEGMENT_CONNECTOR
+
+    def test_an_unrefined_row_is_the_connector(self) -> None:
+        conn = _conn(method="unrefined", status="no_target")
+        assert boundary_segment_source(conn) == SEGMENT_CONNECTOR
+
+    def test_every_method_in_the_vocabulary_is_classified(self) -> None:
+        # A verdict that routed to neither actor would be a hole in the boundary.
+        for method in METHODS:
+            src = boundary_segment_source(_conn(method=method, status="x"))
+            assert src in (SEGMENT_FIELD, SEGMENT_CONNECTOR), method
+
+    def test_the_gold_group_is_the_complement_of_the_field_group(self) -> None:
+        for method in METHODS:
+            for status in ("geodesic", "arrived", "met", "no_meet:stalled/stalled"):
+                conn = _conn(method=method, status=status)
+                assert (
+                    boundary_segment_source(conn) == SEGMENT_FIELD
+                ) is conn.is_traced, (method, status)
+
+
+class TestBoundaryIsAlwaysComplete:
+    """The emitter's routing, exercised headlessly on the operator's data.
+
+    The viewer's own emitter cannot run headless (a VTK Cocoa render window
+    throws NSException), so this reproduces its routing rule --
+    ``boundary_segment_source`` picks one of two actors, and nothing is skipped
+    -- over the 48 connections of arwen atom 4. The claim being tested is the one
+    the operator asked for: "I need a full boundary." Every matrix connection
+    lands on exactly one actor, at level 1 and at level 2 alike.
+    """
+
+    def test_every_connection_lands_on_exactly_one_actor(self) -> None:
+        for kind in ("descent", "ascent"):
+            edges, refined = _fixture_group(kind)
+            field = [c for c in refined if boundary_segment_source(c) == SEGMENT_FIELD]
+            connector = [
+                c for c in refined if boundary_segment_source(c) == SEGMENT_CONNECTOR
+            ]
+            # No holes: the two groups partition the matrix.
+            assert len(field) + len(connector) == len(refined) == 24
+            assert {c.label for c in field} | {c.label for c in connector} == {
+                e.edge_id for e in edges
+            }
+            # The gold count is the gate's geodesics plus the refusals: on the
+            # descent side 8 aimed true and 4 were refused, which is the 12
+            # method="geodesic" rows the replay reported.
+            assert len(connector) == sum(
+                1 for c in refined if c.method in ("geodesic", "unrefined")
+            )
+
+    def test_level2_draws_the_same_set_as_level1(self) -> None:
+        """Level 2 changes the SHAPE of the field's segments, never the SET.
+
+        A connector segment keeps its level-1 points at level 2 -- smoothing a
+        great circle cannot invent a separatrix -- so the boundary drawn at level
+        2 has exactly as many segments as the matrix, and the same gold count.
+        """
+        for kind in ("descent", "ascent"):
+            _, refined = _fixture_group(kind)
+            # The emitter's level-2 rule, verbatim.
+            drawn = [
+                "connector"
+                if boundary_segment_source(c) == SEGMENT_CONNECTOR
+                else "field"
+                for c in refined
+            ]
+            assert len(drawn) == 24
+            assert drawn.count("connector") == sum(
+                1 for c in refined if c.method in ("geodesic", "unrefined")
+            )
+
+    def test_the_descent_boundary_shows_12_gold_and_12_field_segments(self) -> None:
+        # The operator's snapshot: refine_max_boundary + level 2 ON. The maximum
+        # boundary is 24 segments, 12 of them the connector in gold (8 gate-passed
+        # + 4 refused) and 12 the field's (11 traced + 1 met).
+        _, refined = _fixture_group("descent")
+        gold = [c for c in refined if boundary_segment_source(c) == SEGMENT_CONNECTOR]
+        assert len(gold) == 12
+        assert len(refined) - len(gold) == 12

@@ -109,7 +109,10 @@ __all__ = [
     "BRIDGE_WARN_DEG",
     "MEETING_TOL_DEG",
     "METHODS",
+    "SEGMENT_CONNECTOR",
+    "SEGMENT_FIELD",
     "RefinedConnection",
+    "boundary_segment_source",
     "refine_connection",
     "refine_connections",
     "refinement_coverage",
@@ -1004,6 +1007,44 @@ def summarize_refined(
     }
 
 
+#: The two sources a drawn boundary segment can come from.
+SEGMENT_FIELD = "field"
+SEGMENT_CONNECTOR = "connector"
+
+
+def boundary_segment_source(conn: RefinedConnection) -> str:
+    """Who drew this segment: the field, or the connector?
+
+    The rule the operator asked for, verbatim: "the purpose of refining is to
+    improve on the basic connectors. If neither level of refinement is successful
+    then the boundary should default back to the connector as the link ... use the
+    gold color of the connector to indicate that segment failed refinement. But I
+    need a full boundary."
+
+    So the boundary is ALWAYS complete -- every matrix connection is drawn, at
+    every level -- and the hue carries the verdict:
+
+    * :data:`SEGMENT_FIELD` -- the field carried it: ``traced``,
+      ``traced_from_target``, or ``met``. Drawn in the group's own colour.
+    * :data:`SEGMENT_CONNECTOR` -- the CONNECTOR is the link: the seed aimed true
+      and the great circle IS the connection (``geodesic`` with the gate's status),
+      the field refused (``geodesic`` with any other status), or nothing worked
+      (``unrefined``). Drawn in the connector's gold.
+
+    Note that this is NOT ``is_geodesic_fallback``. A gate-passed geodesic is not
+    a failure -- it is the best answer available, and it is the connector -- so it
+    is gold too, and the group's hue comes to mean exactly one thing: the field
+    carried this segment.
+
+    Args:
+        conn: One refined connection.
+
+    Returns:
+        :data:`SEGMENT_FIELD` or :data:`SEGMENT_CONNECTOR`.
+    """
+    return SEGMENT_FIELD if conn.is_traced else SEGMENT_CONNECTOR
+
+
 def refinement_coverage(
     refined: Sequence[RefinedConnection],
     *,
@@ -1044,7 +1085,8 @@ def refinement_coverage(
         JSON-safe dict: ``n_connections``, ``n_refined``, ``n_skipped``,
         ``missing_labels``, ``n_traced_or_met``, ``n_geodesic_gate``,
         ``n_geodesic_fallback``, ``n_bridge_long``, ``bridge_labels``,
-        ``n_invisible_without_fallbacks``, ``invisible_labels``,
+        ``n_connector_segments``, ``n_invisible_without_fallbacks``,
+        ``invisible_labels``,
         ``targets_total``, ``targets_traced``, ``targets_untraced``.
     """
     by_label = {c.label: c for c in refined}
@@ -1084,6 +1126,10 @@ def refinement_coverage(
         "n_geodesic_fallback": len(fallback),
         "n_bridge_long": len(long_bridge),
         "bridge_labels": long_bridge,
+        # What the DRAWN boundary is made of. Every matrix connection is drawn, so
+        # this is the gold/field split the operator reads on screen: a segment is
+        # the CONNECTOR (gate-passed or refused) or the field carried it.
+        "n_connector_segments": n_gate + len(fallback),
         "n_invisible_without_fallbacks": len(fallback),
         "invisible_labels": fallback,
         "targets_total": len(targets),
