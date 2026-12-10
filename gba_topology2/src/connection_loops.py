@@ -76,10 +76,37 @@ azimuth (a snapshot saved before the field existed) falls back to it.
 
 A saddle with no target of the opposite kind feeds nothing, and its branches are
 reported as unassigned rather than forced into a ring.
+
+Completing a ring that failed to close
+--------------------------------------
+An open walk is a ring with one connection missing. Its two endpoints are the
+odd-degree nodes, and the trail between them is complete: ``min - saddle - min -
+saddle - ...`` running all the way round the basin and stopping short of the
+start. That shape is what :func:`complete_loops` looks for. When a CP of the
+enclosed polarity owns NO ring and owns exactly one open walk, the walk is that
+CP's boundary and the missing edge is the chord from the walk's last node back to
+its first, so the ring is completed with that one connection.
+
+This is not a repair of the matrix and it does not claim a tiling. The completed
+ring is a named, countable finding -- the chord is synthetic, it is drawn as
+such, and the CP it encloses is reported as COMPLETED, not as ringed. The
+count check keeps its teeth: ``loops == CPs`` is satisfied by the completions,
+and the summary says how many of them were needed to get there.
+
+Why the loops are drawn when a crossing gates them
+--------------------------------------------------
+A crossing vetoes the TILING CLAIM -- the assertion that these rings are the
+basins of a field that can exist. It cannot veto the connections themselves,
+which are the operator's own settled target table. So :class:`ConnectionReport`
+carries :attr:`ConnectionReport.ungated_loops`: the same chaining, without the
+claim. ``loops`` stays None when gated, which is what the export and the count
+check read; the viewer draws the ungated chaining, because "show me every
+connection" is a question about the table, not about planarity.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -99,10 +126,14 @@ __all__ = [
     "ConnectionEdge",
     "ConnectionLoops",
     "ConnectionReport",
+    "LoopCompletion",
     "LoopReport",
     "OpenWalk",
     "check_connections",
+    "complete_loops",
+    "connection_coverage",
     "connection_edges",
+    "feeds_of",
     "find_connection_loops",
     "summarize_connection_loops",
     "summarize_connections",
@@ -204,6 +235,48 @@ class ConnectionLoops:
 
 
 @dataclass(frozen=True)
+class LoopCompletion:
+    """A ring that failed to close, closed by the connection it was missing.
+
+    An open walk is a basin boundary that runs all the way round and stops short
+    of its start: its endpoints are the two odd-degree nodes. When a CP of the
+    enclosed polarity owns NO ring and owns exactly one such walk, the walk is
+    that CP's boundary, and the ring is completed by the connection that joins
+    the walk's last node back to its first.
+
+    The completion is a finding, not a repair. It is reported separately from
+    :attr:`LoopReport.loops` so the count check keeps its teeth -- the summary
+    says how many rings had to be completed to reach ``loops == CPs`` -- and the
+    viewer draws the closing connection in its own hue, because a synthetic chord
+    must never pass for a traced separatrix.
+
+    Attributes:
+        enclosed_id: The CP whose ring this completes.
+        node_ids: The completed ring's nodes, first node NOT repeated at the end.
+        edge_ids: The connections traversed, in order, closing edges last.
+        closer_ids: The saddles that supplied the closing connections; empty for
+            a purely synthetic chord.
+        synthetic: True when a great-circle chord closed the ring, i.e. the field
+            supplied no connection for the last step.
+        points: Polyline of the completed ring, for drawing.
+        walk_edges: The connections the open walk already had.
+    """
+
+    enclosed_id: str
+    node_ids: tuple[str, ...]
+    edge_ids: tuple[str, ...]
+    closer_ids: tuple[str, ...] = ()
+    synthetic: bool = False
+    points: tuple[Point, ...] = ()
+    walk_edges: tuple[str, ...] = ()
+
+    @property
+    def n_closing_edges(self) -> int:
+        """Connections added to close the ring (1 chord, or 2 through a saddle)."""
+        return len(self.edge_ids) - len(self.walk_edges)
+
+
+@dataclass(frozen=True)
 class LoopReport:
     """Loops, open walks, and the counts that make them actionable.
 
@@ -236,6 +309,7 @@ class LoopReport:
     n_unassigned: int = 0
     enclosed_by_loop: Mapping[int, str] = field(default_factory=dict)
     cp_ids_without_loop: tuple[str, ...] = ()
+    completions: tuple[LoopCompletion, ...] = ()
 
 
 def connection_edges(
@@ -691,6 +765,14 @@ def find_connection_loops(
     if cp_ids is not None:
         missing = tuple(sorted(set(cp_ids) - set(enclosed.values())))
 
+    completions = complete_loops(
+        edges=edges,
+        loops=loops,
+        walks=walks,
+        owners=feeds_of(targets, kind),
+        cp_ids=cp_ids,
+    )
+
     return LoopReport(
         kind=kind,
         enclosed_polarity=KINDS[kind],
@@ -702,7 +784,325 @@ def find_connection_loops(
         n_unassigned=len(unassigned),
         enclosed_by_loop=enclosed,
         cp_ids_without_loop=missing,
+        completions=completions,
     )
+
+
+def feeds_of(targets: Sequence[Any], kind: str) -> dict[str, tuple[str, ...]]:
+    """``saddle id -> the CPs of ``kind``'s enclosed polarity it feeds``.
+
+    The public form of :func:`_feeds_map`: it picks the kind from the enclosed
+    polarity itself, so a caller holding the vertex table and a ``kind`` can ask
+    "which saddles feed this extremum?" without knowing that the answer lives in
+    the OPPOSITE kind's targets.
+
+    Args:
+        targets: The vertex-target rows, both kinds.
+        kind: ``"descent"`` (answers with maxima) or ``"ascent"`` (minima).
+
+    Returns:
+        ``saddle id -> sorted target ids``; a saddle with no such target is absent.
+    """
+    return _feeds_map(targets, "ascent" if kind == "descent" else "descent")
+
+
+def _chord_points(a: Point, b: Point, n: int = 24) -> tuple[Point, ...]:
+    """The great-circle arc from ``a`` to ``b``, for drawing a synthetic chord.
+
+    A completion's closing step has no traced path -- the field offered no
+    connection -- so what gets drawn is the shortest arc between the two nodes.
+    It is a chord, and it is drawn as one: the caller marks the ring
+    :attr:`LoopCompletion.synthetic` so the operator can tell a completed ring
+    from a chained one.
+
+    Args:
+        a: Start position, world frame.
+        b: End position, world frame.
+        n: Number of segments.
+
+    Returns:
+        ``n + 1`` positions on the sphere through ``a`` and ``b``; the straight
+        segment when the two are antipodal (no unique shortest arc) or one is
+        degenerate.
+    """
+    ua = _unit(a)
+    ub = _unit(b)
+    if ua is None or ub is None:
+        return (a, b)
+    cos_w = max(-1.0, min(1.0, _dot(ua, ub)))
+    if cos_w <= -1.0 + 1e-12:
+        return (a, b)
+    omega = math.acos(cos_w)
+    radius = (_norm(a) + _norm(b)) / 2.0
+    if omega <= 1e-9:
+        return (a, b)
+    sin_w = math.sin(omega)
+    out: list[Point] = []
+    for k in range(n + 1):
+        t = k / n
+        s0 = math.sin((1.0 - t) * omega) / sin_w
+        s1 = math.sin(t * omega) / sin_w
+        out.append(
+            (
+                radius * (s0 * ua[0] + s1 * ub[0]),
+                radius * (s0 * ua[1] + s1 * ub[1]),
+                radius * (s0 * ua[2] + s1 * ub[2]),
+            )
+        )
+    return tuple(out)
+
+
+def _unit(p: Point) -> tuple[float, float, float] | None:
+    """Unit radial of ``p``; None when it is degenerate."""
+    n = _norm(p)
+    if n <= 0.0:
+        return None
+    return (p[0] / n, p[1] / n, p[2] / n)
+
+
+def _norm(p: Point) -> float:
+    """Euclidean length of ``p``."""
+    return math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+
+
+def _dot(a: Point, b: Point) -> float:
+    """Dot product of two 3-vectors."""
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def complete_loops(
+    *,
+    edges: Sequence[ConnectionEdge],
+    loops: Sequence[ConnectionLoops],
+    walks: Sequence[OpenWalk],
+    owners: Mapping[str, Sequence[str]],
+    cp_ids: Sequence[str] | None,
+) -> tuple[LoopCompletion, ...]:
+    """Close the rings that failed to close, with the connection they were missing.
+
+    The rule is narrow on purpose, because a completion is an assertion about a
+    basin and a wrong one is worse than an open walk. A CP is completed only when:
+
+    * it is of the enclosed polarity and owns NO ring, and
+    * it owns exactly ONE open walk, and
+    * that walk has at least two edges -- a one-edge walk is a dangling branch,
+      not a boundary that stopped short, and
+    * BOTH endpoints of the walk are extrema of the enclosed polarity.
+
+    That last condition is what separates "the boundary ran round and stopped
+    short of its start" from "a saddle's branch designates nothing". A walk that
+    ENDS at a saddle ends there because the table has no connection for it -- the
+    analysis is incomplete at that saddle -- and a chord drawn there invents a
+    separatrix at precisely the point the data says it does not know. A walk
+    between two extrema is the boundary of a basin; a walk that trails off into a
+    saddle is a hole in the table, and it stays an open walk.
+
+    Given such a walk, the closing step is looked for in the data before it is
+    invented. A saddle that feeds this CP and has ``kind`` connections to BOTH
+    endpoints of the walk closes the ring through itself, using two real
+    connections; that is a genuine ring the grouping merely failed to walk. Only
+    when no such saddle exists is the ring closed by a synthetic great-circle
+    chord between the endpoints, and then :attr:`LoopCompletion.synthetic` is set.
+
+    Args:
+        edges: Every connection of this kind (used to find closing connections
+            and to build polylines).
+        loops: The rings that chained.
+        walks: The trails that did not close.
+        owners: ``saddle id -> CPs of the enclosed polarity it feeds``, from
+            :func:`feeds_of`.
+        cp_ids: CP ids of the enclosed polarity. None completes nothing -- the
+            set of CPs with no ring is exactly what this function needs.
+
+    Returns:
+        One :class:`LoopCompletion` per completed CP, in CP-id order.
+    """
+    if not cp_ids:
+        return ()
+    ringed = {l.enclosed_id for l in loops if l.enclosed_id}
+    by_saddle: dict[str, list[ConnectionEdge]] = {}
+    for e in edges:
+        by_saddle.setdefault(e.saddle_id, []).append(e)
+    positions: dict[str, Point] = {}
+    for e in edges:
+        if e.arc_points:
+            positions.setdefault(e.saddle_id, e.arc_points[0])
+            positions.setdefault(e.target_id, e.arc_points[-1])
+    # The extrema this kind's connections run TO: minima for descent, maxima for
+    # ascent. A walk endpoint that is not one of these is a saddle.
+    extrema = {e.target_id for e in edges}
+
+    out: list[LoopCompletion] = []
+    for cp in sorted(set(cp_ids) - ringed):
+        group = [w for w in walks if w.enclosed_id == cp]
+        if len(group) != 1:
+            continue
+        walk = group[0]
+        if len(walk.node_ids) < 3 or not walk.edge_ids:
+            continue
+        start, end = walk.node_ids[0], walk.node_ids[-1]
+        if start not in extrema or end not in extrema:
+            continue
+        closer = _closing_saddle(cp, start, end, owners, by_saddle)
+        if closer is not None:
+            to_start, to_end = closer
+            node_ids = (*walk.node_ids, to_start.saddle_id)
+            edge_ids = (*walk.edge_ids, to_end.edge_id, to_start.edge_id)
+            # The walk arrives at `end`; the ring leaves it along to_end BACKWARDS
+            # (end -> saddle) and returns to `start` along to_start forwards
+            # (saddle -> start). Arcs are stored saddle-first, hence the reverse.
+            pts = _walk_points(edges, walk.node_ids)
+            pts += list(reversed(_arc_of(to_end)))[1:] + _arc_of(to_start)[1:]
+            out.append(
+                LoopCompletion(
+                    enclosed_id=cp,
+                    node_ids=node_ids,
+                    edge_ids=edge_ids,
+                    closer_ids=(to_start.saddle_id,),
+                    synthetic=False,
+                    points=tuple(pts),
+                    walk_edges=tuple(walk.edge_ids),
+                )
+            )
+            continue
+        pa, pb = positions.get(end), positions.get(start)
+        if pa is None or pb is None:
+            continue
+        out.append(
+            LoopCompletion(
+                enclosed_id=cp,
+                node_ids=tuple(walk.node_ids),
+                edge_ids=(*walk.edge_ids, f"chord:{end}->{start}"),
+                synthetic=True,
+                points=tuple(
+                    _walk_points(edges, walk.node_ids) + list(_chord_points(pa, pb)[1:])
+                ),
+                walk_edges=tuple(walk.edge_ids),
+            )
+        )
+    return tuple(out)
+
+
+def _closing_saddle(
+    cp: str,
+    start: str,
+    end: str,
+    owners: Mapping[str, Sequence[str]],
+    by_saddle: Mapping[str, Sequence[ConnectionEdge]],
+) -> tuple[ConnectionEdge, ConnectionEdge] | None:
+    """The saddle that closes a walk by connecting to both its endpoints.
+
+    Args:
+        cp: The CP whose ring is being completed; the saddle must feed it.
+        start: The walk's first node.
+        end: The walk's last node.
+        owners: ``saddle id -> CPs it feeds``.
+        by_saddle: ``saddle id -> its connections of this kind``.
+
+    Returns:
+        ``(edge_to_start, edge_to_end)``, or None when no saddle qualifies. A
+        saddle whose two connections land on the SAME endpoint does not qualify.
+    """
+    for _saddle, feeds in sorted(owners.items()):
+        if cp not in feeds:
+            continue
+        group = by_saddle.get(_saddle, ())
+        to_start = next((e for e in group if e.target_id == start), None)
+        to_end = next((e for e in group if e.target_id == end), None)
+        if to_start is not None and to_end is not None:
+            return (to_start, to_end)
+    return None
+
+
+def _arc_of(edge: ConnectionEdge) -> list[Point]:
+    """``edge``'s polyline, saddle-first; empty when it has none."""
+    return list(edge.arc_points)
+
+
+def _walk_points(edges: Sequence[ConnectionEdge], nodes: Sequence[str]) -> list[Point]:
+    """Concatenated polyline of the trail through ``nodes``.
+
+    Arcs are stored saddle-first, so a step that leaves a node which is an arc's
+    ENDPOINT traverses the next arc backwards. Mirrors :meth:`_Graph.polyline`
+    for the caller that has the edge list rather than the graph.
+    """
+    out: list[Point] = []
+    for src, dst in pairwise(nodes):
+        pts: list[Point] = []
+        for e in edges:
+            if e.saddle_id == src and e.target_id == dst and len(e.arc_points) >= 2:
+                pts = list(e.arc_points)
+                break
+            if e.saddle_id == dst and e.target_id == src and len(e.arc_points) >= 2:
+                pts = list(reversed(e.arc_points))
+                break
+        if not pts:
+            continue
+        out.extend(pts if not out else pts[1:])
+    return out
+
+
+def connection_coverage(
+    targets: Sequence[Any],
+    kind: str,
+    *,
+    report: LoopReport | None = None,
+) -> dict[str, Any]:
+    """Which connections of one kind are represented in the chained rings.
+
+    "Show all maximum connections" is a question about the operator's target
+    table: every saddle's uphill connection should be on screen. The ring
+    chaining is a claim about the tiling, and it can leave a connection out --
+    it lands in an open walk, or its saddle feeds no basin -- so a viewer that
+    draws only ring edges draws a subset and calls it all. This function is the
+    check the operator asked for: it names the connections, and the TARGETS,
+    that the rings do not carry.
+
+    Args:
+        targets: The vertex-target rows, both kinds.
+        kind: ``"descent"`` (saddle -> minimum) or ``"ascent"`` (saddle -> maximum).
+        report: A precomputed :class:`LoopReport` for this kind; None chains one.
+
+    Returns:
+        JSON-safe dict: ``n_connections``, ``n_in_loops``, ``n_in_walks``,
+        ``n_unrepresented``, ``unrepresented_edges``, ``targets_total``,
+        ``targets_in_loops``, ``targets_unrepresented`` (targets that have a
+        connection but appear in no ring edge), ``n_completions``,
+        ``completed_ids``, and ``completions``.
+    """
+    loop_report = report if report is not None else find_connection_loops(targets, kind)
+    edges = connection_edges(targets, kind)
+    in_loops = {eid for loop in loop_report.loops for eid in loop.edge_ids}
+    in_loops |= {eid for c in loop_report.completions for eid in c.edge_ids}
+    in_walks = {eid for w in loop_report.open_walks for eid in w.edge_ids}
+    by_id = {e.edge_id: e for e in edges}
+    missing = sorted(eid for eid in by_id if eid not in in_loops)
+    targets_loops = {by_id[eid].target_id for eid in in_loops if eid in by_id}
+    targets_all = {e.target_id for e in edges}
+    return {
+        "kind": kind,
+        "n_connections": len(edges),
+        "n_in_loops": len([eid for eid in by_id if eid in in_loops]),
+        "n_in_walks": len([eid for eid in by_id if eid in in_walks]),
+        "n_unrepresented": len(missing),
+        "unrepresented_edges": missing,
+        "targets_total": len(targets_all),
+        "targets_in_loops": len(targets_loops),
+        "targets_unrepresented": sorted(targets_all - targets_loops),
+        "n_completions": len(loop_report.completions),
+        "completed_ids": sorted(c.enclosed_id for c in loop_report.completions),
+        "completions": [
+            {
+                "enclosed_id": c.enclosed_id,
+                "synthetic": c.synthetic,
+                "n_edges": len(c.edge_ids),
+                "n_closing_edges": c.n_closing_edges,
+                "closer_ids": list(c.closer_ids),
+                "edge_ids": list(c.edge_ids),
+            }
+            for c in loop_report.completions
+        ],
+    }
 
 
 def _feeds_map(targets: Sequence[Any], other_kind: str) -> dict[str, tuple[str, ...]]:
@@ -864,12 +1264,28 @@ def summarize_connection_loops(
     """
     label = report.enclosed_polarity
     warnings: list[str] = []
+    completed = {c.enclosed_id: c for c in report.completions}
 
     if report.open_walks:
         for w in report.open_walks[:20]:
             owner = (
                 f" of {w.enclosed_id}" if w.enclosed_id else " (saddle feeds no basin)"
             )
+            done = completed.get(w.enclosed_id or "")
+            if done is not None:
+                # The walk IS the ring, and the ring was completed: saying "did
+                # not close" next to a ring that is on screen is the contradiction
+                # the operator has to resolve, so name the completion instead.
+                how = (
+                    "a great-circle chord"
+                    if done.synthetic
+                    else "the connection through " + ", ".join(done.closer_ids)
+                )
+                warnings.append(
+                    f"{label} ring of {w.enclosed_id} completed with {how}: "
+                    f"{w.start_id} -> {w.end_id} was one connection short of closing"
+                )
+                continue
             warnings.append(
                 f"open {label} connection walk{owner}: "
                 f"{w.start_id} -> {w.end_id} ({w.n_edges} connection(s) did not close)"
@@ -884,17 +1300,28 @@ def summarize_connection_loops(
 
     count_matches: bool | None = None
     if n_cps is not None:
+        # A completed ring is a ring the operator can see, so the count that
+        # answers "is every extremum ringed?" counts it. `count_matches` is the
+        # chained count, which is what the tiling theorem is about; the
+        # COMPLETED count is reported next to it, never merged into it silently.
         count_matches = len(report.loops) == n_cps
+        # A completed CP is not "without a loop" any more -- it has one, on
+        # screen, and naming it in both breaths is the contradiction the operator
+        # has to resolve. The completion warning above owns its name.
+        unringed = [c for c in report.cp_ids_without_loop if c not in completed]
         if not count_matches:
+            tail = (
+                f", {len(report.completions)} completed" if report.completions else ""
+            )
             warnings.append(
                 f"{len(report.loops)} connection loop(s) for {n_cps} {label} CPs "
-                "-- the connections do not tile the sphere"
+                f"-- the connections do not tile the sphere{tail}"
             )
-            if report.cp_ids_without_loop:
-                extra = len(report.cp_ids_without_loop) - 20
+            if unringed:
+                extra = len(unringed) - 20
                 warnings.append(
                     f"no {label} loop for: "
-                    + ", ".join(report.cp_ids_without_loop[:20])
+                    + ", ".join(unringed[:20])
                     + (f" (+{extra} more)" if extra > 0 else "")
                 )
 
@@ -911,6 +1338,21 @@ def summarize_connection_loops(
         "count_matches": count_matches,
         "n_enclosed_known": len(report.enclosed_by_loop),
         "cp_ids_without_loop": list(report.cp_ids_without_loop),
+        "n_completions": len(report.completions),
+        "n_loops_completed": len(report.loops) + len(report.completions),
+        "completed_ids": sorted(c.enclosed_id for c in report.completions),
+        "completions": [
+            {
+                "enclosed_id": c.enclosed_id,
+                "synthetic": c.synthetic,
+                "n_edges": len(c.edge_ids),
+                "n_closing_edges": c.n_closing_edges,
+                "closer_ids": list(c.closer_ids),
+                "edge_ids": list(c.edge_ids),
+                "node_ids": list(c.node_ids),
+            }
+            for c in report.completions
+        ],
         "open_walks": [
             {
                 "start_id": w.start_id,
@@ -988,6 +1430,15 @@ class ConnectionReport:
             matrix planar. Reported with the crossings, never gating.
         n_crossings_unresolved: Crossings whose arcs are all unresolved stubs.
         loops: The :class:`LoopReport`, or None when crossings stopped discovery.
+        ungated_loops: The SAME chaining as :attr:`loops`, without the tiling
+            claim. A crossing vetoes the assertion that these rings are the
+            basins of a field that can exist; it cannot veto the connections,
+            which are the operator's own target table. So a gated report keeps
+            :attr:`loops` None -- the export and the count check read that, and
+            they must not publish a topology built on a crossed matrix -- and
+            carries the chaining here for the viewer, whose "show me every
+            connection" is a question about the table, not about planarity.
+            Always set when the chaining ran, gated or not.
     """
 
     kind: str
@@ -995,11 +1446,24 @@ class ConnectionReport:
     observations: tuple[Crossing, ...] = ()
     n_crossings_unresolved: int = 0
     loops: LoopReport | None = None
+    ungated_loops: LoopReport | None = None
 
     @property
     def blocked(self) -> bool:
         """True when crossings prevented loop discovery."""
         return self.loops is None and bool(self.crossings)
+
+    @property
+    def drawable(self) -> LoopReport | None:
+        """The chaining to put on screen: the claimed one, else the ungated one.
+
+        The viewer draws rings; it is not the place that decides whether a
+        matrix is a valid topology, and a crossed matrix whose connections are
+        on screen is more informative than an empty screen. The gate stays in
+        force everywhere the tiling is ASSERTED -- :attr:`loops` is what
+        ``export_overlay`` and the count check read.
+        """
+        return self.loops if self.loops is not None else self.ungated_loops
 
 
 def vertex_arcs(targets: Sequence[Any], kind: str) -> tuple[list[Arc], int]:
@@ -1150,14 +1614,19 @@ def check_connections(
             observations=tuple(among_resolved),
             n_crossings_unresolved=unresolved,
             loops=loops,
+            ungated_loops=loops,
         )
     if real:
+        # Gated: the tiling is NOT claimed, so `loops` stays None. The chaining
+        # is still carried, because the connections are the operator's table and
+        # a crossing says nothing about which saddle feeds which extremum.
         return ConnectionReport(
             kind=kind,
             crossings=tuple(real),
             observations=tuple(observations),
             n_crossings_unresolved=unresolved,
             loops=None,
+            ungated_loops=loops,
         )
     return ConnectionReport(
         kind=kind,
@@ -1165,6 +1634,7 @@ def check_connections(
         observations=tuple(observations),
         n_crossings_unresolved=unresolved,
         loops=loops,
+        ungated_loops=loops,
     )
 
 
@@ -1272,14 +1742,29 @@ def summarize_connections(
             warnings.append(
                 f"... and {len(report.observations) - 20} more reported meetings"
             )
-    if report.loops is not None:
-        loop_summary = summarize_connection_loops(report.loops, n_cps=n_cps)
+    drawable = report.drawable
+    out["gated"] = report.blocked
+    out["drawn_from_ungated"] = report.blocked and drawable is not None
+    if drawable is not None:
+        loop_summary = summarize_connection_loops(drawable, n_cps=n_cps)
         # The loop summary carries its own ``warnings`` key, and the two sets now
         # coexist: a report can hold non-gating findings AND loops, which the
         # original never produced (findings meant no loops). Update() would drop
         # the findings, so the lists are concatenated -- crossings and reported
         # meetings first, then the open walks and the extrema with no ring.
         out.update(loop_summary)
+        if report.blocked:
+            # The chaining is on screen while the crossings gate the CLAIM. Say
+            # exactly that, or the operator reads a ring count next to a warning
+            # that says the rings do not exist.
+            warnings.append(
+                f"{len(drawable.loops)} {report.kind} ring(s) are DRAWN from the "
+                "connection table, and the tiling is NOT claimed: the crossings "
+                "above say this matrix is not the boundary of a field that can "
+                "exist. The connections themselves are the operator's target "
+                "table, and they are shown; adjust the topology parameters to "
+                "make the tiling a claim worth asserting."
+            )
         warnings.extend(loop_summary.get("warnings", []))
     out["warnings"] = warnings
     return out

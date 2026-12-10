@@ -7,6 +7,7 @@ odd node opens a walk, and the enclosed CP comes from the OTHER kind's targets.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import pathlib
@@ -17,9 +18,14 @@ import pytest
 
 from gba_topology2.src.connection_loops import (
     ConnectionEdge,
+    ConnectionLoops,
     LoopReport,
+    OpenWalk,
     check_connections,
+    complete_loops,
+    connection_coverage,
     connection_edges,
+    feeds_of,
     find_connection_loops,
     summarize_connection_loops,
     summarize_connections,
@@ -1166,3 +1172,468 @@ class TestArwenAtom8Regression:
         assert summary["n_observations"] > 0
         assert summary["n_loops"] == 4
         assert "loop discovery was stopped" not in " ".join(summary["warnings"])
+
+
+# --------------------------------------------------------------------------
+# Completing the rings that failed to close, and drawing the connections the
+# rings left out. The operator's report on arwen.plt atom 4: "all maximum
+# connection loops is not showing anything" (one crossing gated the whole
+# matrix) and a connection that "is missing" from the maximum boundary loops
+# (its CP owns no closed ring -- its connections chain into an open walk).
+# --------------------------------------------------------------------------
+
+
+def _unit(az_deg: float, el_deg: float = 0.0) -> list[float]:
+    """A node position on the unit sphere, for hand-built arcs."""
+    return _sph(az_deg, el_deg)
+
+
+def _great_arc(a: Sequence[float], b: Sequence[float], n: int = 5) -> list[list[float]]:
+    """The shortest arc from ``a`` to ``b`` on the unit sphere."""
+    ax, ay, az = a
+    bx, by, bz = b
+    dot = max(-1.0, min(1.0, ax * bx + ay * by + az * bz))
+    omega = math.acos(dot)
+    if omega < 1e-9:
+        return [list(a), list(b)]
+    so = math.sin(omega)
+    out: list[list[float]] = []
+    for i in range(n):
+        t = i / (n - 1)
+        s0 = math.sin((1 - t) * omega) / so
+        s1 = math.sin(t * omega) / so
+        out.append([s0 * ax + s1 * bx, s0 * ay + s1 * by, s0 * az + s1 * bz])
+    return out
+
+
+# Node positions, spread round the equator so no two are antipodal.
+_NODE_AZ: dict[str, float] = {
+    "A": 0.0,
+    "B": 60.0,
+    "C": 120.0,
+    "D": 180.0,
+    "E": 240.0,
+    "S1": 30.0,
+    "S2": 90.0,
+    "S9": 150.0,
+    "MAX": 300.0,
+}
+
+
+def _geo_row(saddle: str, target: str, kind: str, branch: int = 0) -> dict[str, Any]:
+    """A vertex-target row whose arc is a real great-circle polyline.
+
+    The completion code reads ``arc_points`` for both the closing geometry and
+    the node positions, so the completion tests need coordinates on a sphere
+    rather than the two-point placeholder the chaining tests use.
+    """
+    pts = _great_arc(_unit(_NODE_AZ[saddle]), _unit(_NODE_AZ[target]))
+    return _arc_row(saddle, target, kind, branch, pts)
+
+
+def _edges_of(*specs: tuple[str, str, int]) -> list[ConnectionEdge]:
+    """Real :class:`ConnectionEdge` objects with spherical arcs."""
+    return [
+        connection_edges([_geo_row(s, t, "descent", b)], "descent")[0]
+        for s, t, b in specs
+    ]
+
+
+def _walk(nodes: Sequence[str], edge_ids: Sequence[str], enclosed: str) -> OpenWalk:
+    return OpenWalk(
+        node_ids=tuple(nodes),
+        edge_ids=tuple(edge_ids),
+        start_id=nodes[0],
+        end_id=nodes[-1],
+        enclosed_id=enclosed,
+    )
+
+
+class TestCompleteLoops:
+    """The rule that closes a ring that failed to close.
+
+    A completion asserts a basin, so these are the rule's edges: it fires only
+    for a CP of the enclosed polarity that owns no ring and exactly one open
+    walk, it prefers a real closure through a saddle over an invented chord, and
+    a chord is never allowed to pass for traced data.
+    """
+
+    _WALK_NODES = ("A", "S1", "B", "S2", "C")
+    _WALK_EDGES = ("S1[0]", "S1[1]", "S2[0]", "S2[1]")
+
+    def _walk(self) -> OpenWalk:
+        return _walk(self._WALK_NODES, self._WALK_EDGES, "MAX")
+
+    def _edges(self) -> list[ConnectionEdge]:
+        return _edges_of(("S1", "A", 0), ("S1", "B", 1), ("S2", "B", 0), ("S2", "C", 1))
+
+    def test_walk_of_a_ringless_cp_is_completed_with_a_chord(self) -> None:
+        """One walk, no ring, no closing saddle -> a synthetic chord."""
+        comps = complete_loops(
+            edges=self._edges(),
+            loops=(),
+            walks=(self._walk(),),
+            owners={"S1": ("MAX",), "S2": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert len(comps) == 1
+        comp = comps[0]
+        assert comp.enclosed_id == "MAX"
+        assert comp.synthetic is True
+        assert comp.closer_ids == ()
+        assert comp.n_closing_edges == 1
+        assert comp.edge_ids == (*self._WALK_EDGES, "chord:C->A")
+        assert comp.walk_edges == self._WALK_EDGES
+        assert len(comp.points) > len(self._WALK_EDGES)
+
+    def test_a_cp_that_already_has_a_ring_is_not_completed(self) -> None:
+        """The rule is for CPs with NO ring; a ringed CP keeps its open walk."""
+        ring = ConnectionLoops(
+            node_ids=("D", "E"), edge_ids=("S3[0]", "S3[1]"), enclosed_id="MAX"
+        )
+        comps = complete_loops(
+            edges=self._edges(),
+            loops=(ring,),
+            walks=(self._walk(),),
+            owners={"S1": ("MAX",), "S2": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert comps == ()
+
+    def test_two_walks_for_one_cp_are_not_completed(self) -> None:
+        """Two walks do not identify ONE boundary, so nothing is asserted."""
+        comps = complete_loops(
+            edges=self._edges(),
+            loops=(),
+            walks=(
+                _walk(("A", "S1", "B"), ("S1[0]", "S1[1]"), "MAX"),
+                _walk(("B", "S2", "C"), ("S2[0]", "S2[1]"), "MAX"),
+            ),
+            owners={"S1": ("MAX",), "S2": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert comps == ()
+
+    def test_a_one_edge_walk_is_not_completed(self) -> None:
+        """A single connection is a dangling branch, not a boundary."""
+        comps = complete_loops(
+            edges=self._edges(),
+            loops=(),
+            walks=(_walk(("S1", "A"), ("S1[0]",), "MAX"),),
+            owners={"S1": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert comps == ()
+
+    def test_a_walk_between_two_saddles_is_not_completed(self) -> None:
+        """Two nodes, one edge: nothing ran round, so nothing is asserted."""
+        comps = complete_loops(
+            edges=self._edges(),
+            loops=(),
+            walks=(_walk(("S1", "S2"), ("S1[0]",), "MAX"),),
+            owners={"S1": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert comps == ()
+
+    def test_a_walk_ending_at_a_saddle_is_not_completed(self) -> None:
+        """A walk that trails off into a saddle is a hole in the table.
+
+        The endpoint is a saddle whose branch designates nothing, so a chord from
+        it would invent a separatrix at exactly the point the analysis is
+        incomplete. This is the ``SAD_3`` case: three of four branches present,
+        the ring opens at the missing one, and the finding is the missing branch
+        -- not a basin boundary.
+        """
+        edges = _edges_of(("S1", "A", 0), ("S1", "B", 1), ("S2", "B", 0))
+        comps = complete_loops(
+            edges=edges,
+            loops=(),
+            walks=(_walk(("A", "S1", "B", "S2"), ("S1[0]", "S1[1]", "S2[0]"), "MAX"),),
+            owners={"S1": ("MAX",), "S2": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert comps == ()
+
+    def test_a_real_closing_saddle_is_preferred_over_a_chord(self) -> None:
+        """When the field supplies the last connection, use it: two real edges."""
+        edges = self._edges() + _edges_of(("S9", "A", 0), ("S9", "C", 1))
+        comps = complete_loops(
+            edges=edges,
+            loops=(),
+            walks=(self._walk(),),
+            owners={"S1": ("MAX",), "S2": ("MAX",), "S9": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert len(comps) == 1
+        comp = comps[0]
+        assert comp.synthetic is False
+        assert comp.closer_ids == ("S9",)
+        assert comp.n_closing_edges == 2
+        assert comp.edge_ids[-2:] == ("S9[1]", "S9[0]")
+        assert comp.node_ids[-1] == "S9"
+
+    def test_a_saddle_touching_one_endpoint_only_does_not_close(self) -> None:
+        """Both endpoints, or it is not a closure."""
+        edges = self._edges() + _edges_of(("S9", "A", 0))
+        comps = complete_loops(
+            edges=edges,
+            loops=(),
+            walks=(self._walk(),),
+            owners={"S1": ("MAX",), "S2": ("MAX",), "S9": ("MAX",)},
+            cp_ids=["MAX"],
+        )
+        assert comps[0].synthetic is True
+
+    def test_a_saddle_that_feeds_another_cp_does_not_close(self) -> None:
+        """The closing saddle must feed the CP whose ring is completed."""
+        edges = self._edges() + _edges_of(("S9", "A", 0), ("S9", "C", 1))
+        comps = complete_loops(
+            edges=edges,
+            loops=(),
+            walks=(self._walk(),),
+            owners={"S1": ("MAX",), "S2": ("MAX",), "S9": ("OTHER",)},
+            cp_ids=["MAX"],
+        )
+        assert comps[0].synthetic is True
+
+    def test_no_cp_ids_completes_nothing(self) -> None:
+        """Without the enclosed CP set there is no 'CP with no ring' to complete."""
+        assert (
+            complete_loops(
+                edges=self._edges(),
+                loops=(),
+                walks=(self._walk(),),
+                owners={},
+                cp_ids=None,
+            )
+            == ()
+        )
+
+    def test_completed_polyline_is_continuous_and_closes(self) -> None:
+        """The chord starts where the walk ended and ends where it began."""
+        comp = complete_loops(
+            edges=self._edges(),
+            loops=(),
+            walks=(self._walk(),),
+            owners={"S1": ("MAX",), "S2": ("MAX",)},
+            cp_ids=["MAX"],
+        )[0]
+        pts = list(comp.points)
+        assert len(pts) >= 3
+        for a, b in itertools.pairwise(pts):
+            assert math.dist(a, b) < 0.25, "polyline jumped between vertices"
+        expected = _unit(_NODE_AZ["A"])
+        assert math.dist(pts[-1], expected) < 1e-9
+        assert math.dist(pts[0], _unit(_NODE_AZ["A"])) < 1e-9
+
+    def test_find_connection_loops_reports_completions(self) -> None:
+        """The chaining entry point carries the completions to its callers."""
+        targets = [
+            _geo_row("S1", "A", "descent", 0),
+            _geo_row("S1", "B", "descent", 1),
+            _geo_row("S2", "B", "descent", 0),
+            _geo_row("S2", "C", "descent", 1),
+            _geo_row("S1", "MAX", "ascent", 0),
+            _geo_row("S2", "MAX", "ascent", 0),
+        ]
+        report = find_connection_loops(targets, "descent", cp_ids=["MAX"])
+        assert report.loops == ()
+        assert len(report.open_walks) == 1
+        assert [c.enclosed_id for c in report.completions] == ["MAX"]
+
+    def test_feeds_of_answers_with_the_enclosed_polarity(self) -> None:
+        """Descent's answer lives in the ASCENT rows, and vice versa."""
+        targets = [
+            _row("S1", "MIN_A", "descent"),
+            _row("S1", "MAX_B", "ascent"),
+        ]
+        assert feeds_of(targets, "descent") == {"S1": ("MAX_B",)}
+        assert feeds_of(targets, "ascent") == {"S1": ("MIN_A",)}
+
+
+class TestConnectionCoverage:
+    """The check the operator asked for: name what the rings left out."""
+
+    _TARGETS = (
+        ("S1", "A", 0),
+        ("S1", "B", 1),
+        ("S2", "B", 0),
+        ("S2", "C", 1),
+    )
+
+    def test_a_connection_in_no_ring_is_named(self) -> None:
+        targets = [_geo_row(s, t, "descent", b) for s, t, b in self._TARGETS]
+        cov = connection_coverage(targets, "descent")
+        assert cov["n_connections"] == 4
+        assert cov["n_in_loops"] == 0
+        assert cov["n_in_walks"] == 4
+        assert cov["n_unrepresented"] == 4
+        assert set(cov["unrepresented_edges"]) == {"S1[0]", "S1[1]", "S2[0]", "S2[1]"}
+        assert sorted(cov["targets_unrepresented"]) == ["A", "B", "C"]
+
+    def test_a_completed_ring_represents_its_connections(self) -> None:
+        """Completion is what makes the coverage check come out clean."""
+        targets = [
+            *[_geo_row(s, t, "descent", b) for s, t, b in self._TARGETS],
+            _geo_row("S1", "MAX", "ascent", 0),
+            _geo_row("S2", "MAX", "ascent", 0),
+        ]
+        report = find_connection_loops(targets, "descent", cp_ids=["MAX"])
+        cov = connection_coverage(targets, "descent", report=report)
+        assert cov["n_unrepresented"] == 0
+        assert cov["targets_unrepresented"] == []
+        assert cov["n_completions"] == 1
+        assert cov["completed_ids"] == ["MAX"]
+
+
+class TestDrawableWhenGated:
+    """A crossed matrix must still put the connections on screen."""
+
+    def test_gated_report_keeps_loops_none_and_carries_ungated(self) -> None:
+        """The gate is preserved for the export; the viewer gets the chaining."""
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B", "MAX_C"])
+        assert report.blocked
+        assert report.loops is None
+        assert report.ungated_loops is not None
+        assert report.drawable is report.ungated_loops
+        assert len(report.drawable.loops) == 2
+
+    def test_ungated_report_draws_the_claimed_loops(self) -> None:
+        rows = _tiling()
+        for r in rows:
+            r["arc_points"] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B"])
+        assert not report.blocked
+        assert report.drawable is report.loops
+
+    def test_summary_states_what_is_drawn_when_gated(self) -> None:
+        rows = _tiling_with_crossing()
+        report = check_connections(rows, "descent", cp_ids=["MAX_A", "MAX_B", "MAX_C"])
+        summary = summarize_connections(report, n_cps=3)
+        assert summary["gated"] is True
+        assert summary["drawn_from_ungated"] is True
+        assert summary["n_loops"] == 2
+        text = " ".join(summary["warnings"])
+        assert "DRAWN" in text
+        assert "tiling is NOT claimed" in text
+
+
+def _arwen_atom4_snapshot() -> dict[str, Any]:
+    """The committed arwen atom 4 basin-vertex-target snapshot."""
+    global _ARWEN_ATOM4
+    if _ARWEN_ATOM4 is None:
+        path = (
+            pathlib.Path(__file__).resolve().parents[1]
+            / "tests"
+            / "fixtures"
+            / "params"
+            / "arwen_atom4_connection_loops.json"
+        )
+        _ARWEN_ATOM4 = json.loads(path.read_text())
+    return _ARWEN_ATOM4
+
+
+_ARWEN_ATOM4: dict[str, Any] | None = None
+
+
+class TestArwenAtom4Regression:
+    """The reported defect, on the data that produced it.
+
+    ``arwen.plt`` atom 4 (C4): "all maximum connection loops is not showing
+    anything" and a connection to a maximum that "is missing" from the maximum
+    boundary loops. Two causes, both in the fixture:
+
+    * the DESCENT matrix carries one 47.1 deg crossing, which GATED discovery,
+      so the switch drew nothing at all;
+    * ``MAX_5084`` and ``MIN_1928`` own no closed ring -- their connections
+      chain into an open walk -- so their connections, including E-SAD_MC7's,
+      appeared in no ring.
+    """
+
+    def test_descent_is_still_gated_and_still_draws(self) -> None:
+        snap = _arwen_atom4_snapshot()
+        cp_ids = list(snap["maximum_basin_ids"])
+        report = check_connections(snap["basin_vertex_list"], "descent", cp_ids=cp_ids)
+        assert report.blocked, "the fixture must keep the crossing that caused this"
+        assert report.loops is None
+        drawable = report.drawable
+        assert drawable is not None
+        assert len(drawable.loops) == 7
+        assert len(cp_ids) == 8
+
+    def test_descent_completes_the_ringless_maximum(self) -> None:
+        snap = _arwen_atom4_snapshot()
+        cp_ids = list(snap["maximum_basin_ids"])
+        report = check_connections(snap["basin_vertex_list"], "descent", cp_ids=cp_ids)
+        drawable = report.drawable
+        assert drawable is not None
+        assert [c.enclosed_id for c in drawable.completions] == ["MAX_5084"]
+        comp = drawable.completions[0]
+        assert comp.synthetic is True
+        assert comp.edge_ids[:4] == (
+            "E-SAD_MC8[1]",
+            "E-SAD_MC8[0]",
+            "SAD_6144[1]",
+            "SAD_6144[0]",
+        )
+
+    def test_ascent_completion_carries_the_mc7_connections(self) -> None:
+        """The connections the operator said were missing are in the completed ring."""
+        snap = _arwen_atom4_snapshot()
+        cp_ids = list(snap["minimum_basin_ids"])
+        report = check_connections(snap["basin_vertex_list"], "ascent", cp_ids=cp_ids)
+        assert not report.blocked
+        drawable = report.drawable
+        assert drawable is not None
+        assert [c.enclosed_id for c in drawable.completions] == ["MIN_1928"]
+        comp = drawable.completions[0]
+        assert "E-SAD_MC7[0]" in comp.edge_ids
+        assert "E-SAD_MC7[1]" in comp.edge_ids
+        assert comp.synthetic is True
+
+    def test_every_connection_of_both_kinds_is_represented(self) -> None:
+        """The completeness check the operator asked for, on the real table."""
+        snap = _arwen_atom4_snapshot()
+        rows = snap["basin_vertex_list"]
+        for kind, key in (
+            ("descent", "maximum_basin_ids"),
+            ("ascent", "minimum_basin_ids"),
+        ):
+            report = check_connections(rows, kind, cp_ids=list(snap[key]))
+            drawable = report.drawable
+            assert drawable is not None
+            cov = connection_coverage(rows, kind, report=drawable)
+            assert cov["n_connections"] == 24
+            assert cov["n_unrepresented"] == 0, cov["unrepresented_edges"]
+            assert cov["targets_unrepresented"] == []
+
+    def test_completion_polyline_is_on_the_sphere_and_continuous(self) -> None:
+        """A chord is drawn on the analysis sphere, not through its interior."""
+        snap = _arwen_atom4_snapshot()
+        rows = snap["basin_vertex_list"]
+        report = check_connections(
+            rows, "ascent", cp_ids=list(snap["minimum_basin_ids"])
+        )
+        drawable = report.drawable
+        assert drawable is not None
+        comp = drawable.completions[0]
+        radii = [math.dist(p, (0.0, 0.0, 0.0)) for p in comp.points]
+        assert min(radii) > 0.5, "the chord cut through the sphere's interior"
+        pts = list(comp.points)
+        for a, b in itertools.pairwise(pts):
+            assert math.dist(a, b) < 0.5
+
+    def test_summary_names_the_completed_ring(self) -> None:
+        snap = _arwen_atom4_snapshot()
+        rows = snap["basin_vertex_list"]
+        cp_ids = list(snap["minimum_basin_ids"])
+        report = check_connections(rows, "ascent", cp_ids=cp_ids)
+        summary = summarize_connections(report, n_cps=len(cp_ids))
+        assert summary["n_completions"] == 1
+        assert summary["completed_ids"] == ["MIN_1928"]
+        assert summary["n_loops_completed"] == summary["n_loops"] + 1
+        text = " ".join(summary["warnings"])
+        assert "MIN_1928" in text
+        assert "one connection short of closing" in text
