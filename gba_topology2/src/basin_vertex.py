@@ -32,10 +32,14 @@ first is the principal determinant:
 The rule, in order
 ------------------
 1. Pool the ``POOL_SIZE`` nearest same-polarity extrema that lie OUTSIDE the
-   saddle's own excision boundary and inside the branch's forward cone
-   (``DIRECTION_CONE_DEG``), the cone being measured at the SADDLE CENTRE. The
-   direction gate is what makes this "the nearest minimum IN THAT DIRECTION"
-   rather than "the nearest minimum".
+   saddle's own excision boundary and inside the branch's forward cone, the cone
+   being measured at the SADDLE CENTRE. The direction gate is what makes this
+   "the nearest minimum IN THAT DIRECTION" rather than "the nearest minimum".
+   The cone's half-angle is ``direction_cone_deg_for_fold(seed.fold_order)`` --
+   ``max(DIRECTION_CONE_DEG, 180/k)`` -- because a k-fold saddle's ports are
+   360/k deg apart and a narrower cone cannot cover the directions its branches
+   own. A fixed 45 deg cone blinded every k = 2 saddle on ``arwen.plt``; see
+   :func:`direction_cone_deg_for_fold`.
 2. **Distance decides.** If the nearest candidate beats the runner-up by at
    least ``TIE_MARGIN_DEG``, it is the target: ``status="unique"``,
    ``decider="distance"``. On a clean field this is the whole rule -- the
@@ -175,11 +179,13 @@ __all__ = [
     "POOL_SIZE",
     "SEPARATION_EPS_DEG",
     "TIE_MARGIN_DEG",
+    "VERTEX_HORIZON_DEG",
     "VERTEX_STATUSES",
     "VertexCandidate",
     "VertexTarget",
     "branch_port_azimuth_deg",
     "designate_basin_vertices",
+    "direction_cone_deg_for_fold",
     "prepare_vertex_pool",
     "rank_branch_targets",
     "summarize_vertex_targets",
@@ -228,11 +234,91 @@ SEPARATION_EPS_DEG = 0.05
 # high-order saddle rather than by one dataset: a k-fold saddle's ports are
 # 360/k deg apart, so the gate must stay at least 180/k deg wide for the branch
 # at port i to see the extremum straight ahead of port i+1. At k = 4 that floor
-# is 45 deg, at k = 3 it is 60 deg. A cone narrower than the floor is not
-# "stricter", it is blind: the branch keeps only the extrema on its own
-# meridian, and a saddle whose neighbours sit between the ports designates
-# nothing. Re-measure both Pd systems before changing it.
+# is 45 deg, at k = 3 it is 60 deg, at k = 2 it is 90 deg. A cone narrower than
+# the floor is not "stricter", it is blind: the branch keeps only the extrema on
+# its own meridian, and a saddle whose neighbours sit between the ports
+# designates nothing. Re-measure both Pd systems before changing it.
+#
+# The floor is therefore a function of the saddle, and DIRECTION_CONE_DEG is the
+# FLOOR OF THE FLOOR -- the widest value that is always safe, being the floor of
+# the highest-order saddle the rule was measured on. Applying it to every saddle
+# is what blinded the k = 2 saddles: two ascent branches behind a 45 deg cone
+# cover 180 of the 360 deg around the saddle, so half the directions on the
+# sphere belong to no branch. See :func:`direction_cone_deg_for_fold`.
 DIRECTION_CONE_DEG = 45.0
+
+
+def direction_cone_deg_for_fold(fold_order: int) -> float:
+    """The cone half-angle a ``k``-fold saddle needs to see every direction, degrees.
+
+    A k-fold saddle's ascent ports are ``360/k`` deg apart, so the directions
+    nearer to port ``i`` than to any other port form a wedge of half-angle
+    ``180/k``: 90 deg at k = 2, 60 at k = 3, 45 at k = 4. A cone narrower than
+    that wedge cannot cover the directions its branches own -- two k = 2
+    branches behind a 45 deg cone see 180 of the 360 deg around the saddle, so
+    half the sphere belongs to no branch.
+
+    This is the width of the FULLY COVERING cone, and it is deliberately NOT the
+    width the rule gates at. Gating at 90 deg for a k = 2 saddle lets a maximum
+    78 deg off the branch's aim into the pool, and on a square lattice the
+    diagonal neighbour is both nearer and abeam, so it beats the maximum the
+    branch points straight at. Measured on
+    ``Pd_06_10k_rotated_dissociated_params.json``, widening the gate to the
+    k = 2 floor flips four branches (``E-SAD_MC39..MC42`` ascent 0) off targets
+    at bearing 0.42 deg onto maxima at bearing 78.2 deg, all four landing
+    ``status="ambiguous"``. Aim is the whole point of the gate, so the gate
+    stays at ``DIRECTION_CONE_DEG``.
+
+    The width is used as a FALLBACK ceiling instead: a branch whose cone is
+    empty re-scores out to this angle, which can only ever ADD a target to a
+    branch that had none. See :func:`_score_candidates`.
+
+    Args:
+        fold_order: The seed's observed fold order ``k``. Values below 2 (an
+            unobservable or degenerate seed) are treated as 2, the lowest order
+            a saddle can have.
+
+    Returns:
+        ``max(DIRECTION_CONE_DEG, 180 / max(2, k))`` degrees.
+    """
+    k = max(2, int(fold_order))
+    return max(DIRECTION_CONE_DEG, 180.0 / k)
+
+
+# A candidate this far from the saddle is OVER THE HORIZON of the branch, and
+# cannot be the vertex of the basin the branch is a separatrix of: the branch
+# climbs away from the saddle and comes back down on the far side of it.
+#
+# The horizon is a PREFERENCE among the pooled candidates, not a gate, and it
+# exists because the cone gate measures AIM AS A BEARING AT THE SADDLE -- the
+# angle in the tangent plane between the branch and the great circle that runs
+# to the candidate. That angle is only a statement about aim while the geodesic
+# is well-conditioned. Past a quarter sphere the candidate is approaching the
+# antipode, where (as ``max_connection.ANTIPODAL_BAND_RING_MULTIPLE`` documents
+# for the connector geometry) the shortest great circle stops expressing WHICH
+# way a branch travelled: at 180 deg infinitely many geodesics join the two
+# points, so the bearing of a near-antipodal candidate is a number about a
+# degenerate construction, and a branch can "point at" it while the basin it
+# bounds lies in the opposite direction.
+#
+# Measured on ``arwen_atom10_20261210T210733Z_params.json``, ``SAD_1171`` (the
+# operator's MC30) ascent branch 1: it named ``E-MAX_MC5`` at 160.59 deg --
+# 19.4 deg from the antipode, bearing 27.2 deg -- and beat ``MAX_784`` (MC28) at
+# 57.22 deg, bearing 58.1 deg, on distance. The operator read the panel, saw
+# MC30 claiming MC5, and correctly pointed out that MC28 is "the much closer
+# (and correct)" target. With the horizon the near candidate wins.
+#
+# 90 deg is the horizon, not a tuned number, and it is what keeps the Pd fields
+# untouched: every target the rule chose on the two Pd_06_10K systems and on
+# arwen atom 4 sits at 9-78 deg, i.e. inside the horizon, so the preference
+# never fires there. Widening the CONE to cover a k = 2 saddle's directions
+# instead (see :func:`direction_cone_deg_for_fold`) is NOT equivalent and was
+# rejected: it admits maxima 78 deg off the branch's aim, and on the Pd square
+# lattice the abeam diagonal neighbour is nearer than the maximum the branch
+# points straight at, so four branches (``E-SAD_MC39..MC42`` ascent 0 in
+# ``Pd_06_10k_rotated_dissociated_params.json``) flip off targets at bearing
+# 0.42 deg onto maxima at bearing 78.2 deg, all four landing ambiguous.
+VERTEX_HORIZON_DEG = 90.0
 
 # The four verdicts a branch can receive, in decreasing order of confidence.
 VERTEX_STATUSES: tuple[str, ...] = (
@@ -734,7 +820,7 @@ def rank_branch_targets(
     prepared: Sequence[_PreparedTarget],
     pool_size: int = POOL_SIZE,
     tie_margin_deg: float = TIE_MARGIN_DEG,
-    cone_deg: float = DIRECTION_CONE_DEG,
+    cone_deg: float | None = None,
     sphere_radius: float = 1.0,
     center: tuple[float, float, float] | None = None,
     core_radius_deg: float | None = None,
@@ -751,7 +837,10 @@ def rank_branch_targets(
         pool_size: How many nearest same-polarity extrema to pool.
         tie_margin_deg: Distance gap that makes the nearest candidate a decision.
         cone_deg: Forward-cone half-angle of "the general direction", measured
-            at the saddle centre.
+            at the saddle centre. ``None`` -- the default -- derives it from the
+            seed's fold order via :func:`direction_cone_deg_for_fold`, which is
+            the only width that covers the directions a branch owns; pass a
+            number to override it, which is what the cone tests do.
         sphere_radius: Atom sphere radius, for the emitted arc.
         center: World-frame nucleus; the arc is emitted in the caller's frame.
         core_radius_deg: Caller's radius for the saddle's own excision boundary,
@@ -770,6 +859,17 @@ def rank_branch_targets(
     ray = connection_ray(seed, branch, "chord", 1.0)
     verified = bool(seed.index_agrees)
     port_azimuth = branch_port_azimuth_deg(seed, branch)
+    # The gate width stays DIRECTION_CONE_DEG -- aim is the point of the gate.
+    # The fold order sets the CEILING a branch with no reachable candidate may
+    # fall back to, the width that covers every direction the saddle owns. An
+    # explicit ``cone_deg`` is an exact override and disables the fallback, so
+    # a caller that names a width gets that width and nothing else.
+    cone = DIRECTION_CONE_DEG if cone_deg is None else float(cone_deg)
+    cone_full = (
+        max(cone, direction_cone_deg_for_fold(int(seed.fold_order)))
+        if cone_deg is None
+        else cone
+    )
 
     def _no_target(pool: tuple[VertexCandidate, ...] = ()) -> VertexTarget:
         return VertexTarget(
@@ -788,15 +888,45 @@ def rank_branch_targets(
     if centre_unit is None or ray is None or not polarity:
         return _no_target()
 
+    core = _saddle_boundary(seed.saddle_id, seed, prepared, core_radius_deg)
     scored = _score_candidates(
         seed,
         ray,
         polarity,
         centre_unit,
         prepared,
-        math.radians(cone_deg),
-        _saddle_boundary(seed.saddle_id, seed, prepared, core_radius_deg),
+        math.radians(cone),
+        core,
     )
+    # Widen the cone when it admits nothing the branch could climb to.
+    #
+    # Two facts meet here. The cone's floor is 180/k for a k-fold saddle, so the
+    # 45 deg gate -- the k = 4 value, the only one the rule was measured on --
+    # leaves a k = 2 saddle's two branches covering half the sphere. And a
+    # bearing is only a statement about aim while the geodesic to the candidate
+    # is well-conditioned: past 90 deg the candidate is nearing the antipode,
+    # where the shortest great circle stops expressing which way a branch
+    # travelled, so a branch can "point at" a near-antipodal extremum whose
+    # basin lies in the opposite direction.
+    #
+    # So a branch whose cone holds no candidate INSIDE THE HORIZON is not
+    # resolved: re-score out to the width that covers every direction the
+    # saddle's branches own. This can only ever change a branch that had no
+    # reachable candidate, so every branch the narrow cone resolved on a target
+    # it could reach is bit-for-bit untouched -- which is why the Pd systems,
+    # whose targets all sit at 9-78 deg, do not move.
+    if cone < cone_full and not any(
+        c.distance_deg <= VERTEX_HORIZON_DEG for c in scored
+    ):
+        scored = _score_candidates(
+            seed,
+            ray,
+            polarity,
+            centre_unit,
+            prepared,
+            math.radians(cone_full),
+            core,
+        )
     pool = tuple(scored[: max(0, int(pool_size))])
     if not pool:
         return _no_target(pool)
@@ -868,7 +998,7 @@ def designate_basin_vertices(
     center: tuple[float, float, float] | None = None,
     pool_size: int = POOL_SIZE,
     tie_margin_deg: float = TIE_MARGIN_DEG,
-    cone_deg: float = DIRECTION_CONE_DEG,
+    cone_deg: float | None = None,
 ) -> list[VertexTarget]:
     """Designate the basin vertex of every launch branch of every saddle.
 
@@ -889,7 +1019,10 @@ def designate_basin_vertices(
         center: World-frame nucleus when ``targets`` carry world positions.
         pool_size: How many nearest same-polarity extrema to pool per branch.
         tie_margin_deg: Distance gap that makes a nearest candidate a decision.
-        cone_deg: Forward-cone half-angle of "the general direction".
+        cone_deg: Forward-cone half-angle of "the general direction". ``None``
+            -- the default -- sizes it per saddle from that saddle's fold order
+            (see :func:`direction_cone_deg_for_fold`), which is what the viewer
+            and the replay use.
 
     Returns:
         One :class:`VertexTarget` per (seed, branch), in input order.

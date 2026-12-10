@@ -24,6 +24,7 @@ from gba_topology2.src.basin_vertex import (
     DIRECTION_CONE_DEG,
     POOL_SIZE,
     TIE_MARGIN_DEG,
+    VERTEX_HORIZON_DEG,
     VERTEX_STATUSES,
     VertexTarget,
     designate_basin_vertices,
@@ -275,7 +276,14 @@ def test_extremum_behind_the_centre_is_not_a_candidate() -> None:
 
 
 def test_extremum_outside_the_forward_cone_is_not_a_candidate() -> None:
-    """The cone gate is what makes this "in that direction", not "nearest"."""
+    """The cone gate is what makes this "in that direction", not "nearest".
+
+    The gate is pinned to ``DIRECTION_CONE_DEG`` here: the fixture saddle is
+    k = 2, and a k = 2 branch whose 45 deg cone is EMPTY re-scores out to the
+    90 deg that covers its half of the sphere (see
+    :func:`direction_cone_deg_for_fold`). Testing the gate in isolation means
+    asking it not to fall back.
+    """
     # cross-track = asin(sin(60) * sin(60)) = 48.6 deg, outside the 45 deg cone.
     wide = _max("MAX_WIDE", 60.0, 60.0)
     assert (
@@ -285,10 +293,79 @@ def test_extremum_outside_the_forward_cone_is_not_a_candidate() -> None:
         > DIRECTION_CONE_DEG
     )
 
-    target = _rank([wide])
+    target = _rank([wide], cone_deg=DIRECTION_CONE_DEG)
     assert target.status == "no_target"
     assert target.target_id is None
     assert target.n_candidates == 0
+
+
+def test_an_empty_cone_falls_back_to_the_fold_order_coverage() -> None:
+    """A k = 2 branch whose cone is empty is not a branch with no vertex.
+
+    The 45 deg gate is the floor for a k = 4 saddle, whose ports are 90 deg
+    apart. A k = 2 saddle has TWO ports 180 deg apart, so two branches behind a
+    45 deg cone cover 180 of the 360 deg around it and a maximum sitting between
+    the ports is designated by nobody. This is ``SAD_8009`` (the operator's
+    MC34) ascent branch 1 on ``arwen_atom10_20261210T210733Z_params.json``: its
+    maximum ``E-MAX_MC9`` sits at bearing 55.9 deg, and the branch reported
+    ``no_target`` while the three candidates the cone refused were at 145.8,
+    154.9 and 71.7 deg.
+
+    The fallback widens to ``180/k`` only when the narrow cone admits nothing,
+    so it can only ever ADD a target to a branch that had none.
+    """
+    wide = _max("MAX_WIDE", 60.0, 60.0)
+
+    assert _rank([wide], cone_deg=DIRECTION_CONE_DEG).target_id is None
+    target = _rank([wide])
+    assert target.target_id == "MAX_WIDE"
+    assert target.status == "unique"
+    assert target.decider == "distance"
+    # The evidence: it was reached through the wider cone, not the narrow one.
+    bearing = target.bearing_deg
+    assert bearing == pytest.approx(60.0, abs=1e-6)
+    assert bearing is not None and bearing > DIRECTION_CONE_DEG
+
+
+def test_the_fallback_never_overrides_a_cone_the_caller_named() -> None:
+    """An explicit ``cone_deg`` is an exact override, not a floor.
+
+    The cone tests below pin the gate's behaviour at a given width; a silent
+    widening behind them would make them measure something else. A caller that
+    names a width gets that width and no fallback.
+    """
+    abeam = _max("MAX_ABEAM", 45.0, 90.0)
+
+    assert _rank([abeam], cone_deg=45.0).target_id is None
+    assert _rank([abeam], cone_deg=30.0).target_id is None
+    # The default (k = 2, empty cone) reaches it at bearing exactly 90 deg.
+    assert _rank([abeam]).target_id == "MAX_ABEAM"
+
+
+def test_the_fallback_reaches_a_near_antipodal_candidate_only_last() -> None:
+    """A candidate the branch climbs OVER loses to one it climbs TO.
+
+    A bearing is a statement about aim only while the geodesic to the candidate
+    is well-conditioned. Near the antipode the shortest great circle stops
+    expressing which way a branch travelled, so a branch can "point at" a
+    near-antipodal maximum whose basin lies in the opposite direction. This is
+    ``SAD_1171`` (the operator's MC30) ascent branch 1 on the same snapshot: it
+    named ``E-MAX_MC5`` at 160.59 deg -- 19.4 deg from the antipode, bearing
+    27.2 deg -- over ``MAX_784`` (MC28) at 57.22 deg, bearing 58.1 deg, because
+    the near candidate was 103 deg CLOSER and the narrow cone refused it.
+    """
+    far = _max("MAX_ANTIPODAL", 160.0, 27.0)
+    near = _max("MAX_NEAR", 57.0, 58.0)
+
+    # The narrow cone admits the near-antipodal candidate and refuses the one
+    # the branch climbs to, which is exactly how the bug was reached.
+    assert _rank([far, near], cone_deg=DIRECTION_CONE_DEG).target_id == "MAX_ANTIPODAL"
+    # The fallback admits both, and the nearer, reachable one wins.
+    target = _rank([far, near])
+    assert target.target_id == "MAX_NEAR"
+    distance = target.distance_deg
+    assert distance == pytest.approx(57.0, abs=1e-6)
+    assert distance is not None and distance <= VERTEX_HORIZON_DEG
 
 
 def test_cone_gate_is_configurable() -> None:
@@ -314,11 +391,15 @@ def test_the_cone_measures_bearing_not_latitude() -> None:
     45 deg -- inside a 45 deg LATITUDE gate -- while its bearing is 90 deg:
     the branch points nowhere near it. The latitude version of the gate admits
     it, which is the bug; the bearing version refuses it.
+
+    The gate is pinned to ``DIRECTION_CONE_DEG``: the fixture saddle is k = 2,
+    and a k = 2 branch whose cone is empty falls back to the 90 deg that covers
+    its half of the sphere, which would admit this candidate.
     """
     abeam = _max("MAX_ABEAM", 45.0, 90.0)
     assert abs(abeam_cross_track(abeam)) == pytest.approx(45.0, abs=1e-9)
 
-    target = _rank([abeam])
+    target = _rank([abeam], cone_deg=DIRECTION_CONE_DEG)
     assert target.status == "no_target"
     assert target.n_candidates == 0
 
@@ -583,8 +664,15 @@ def test_corridor_core_exclusion_uses_the_fitted_ellipse_not_the_ring() -> None:
     corridor -- is what lets the neighbour through. Forcing the isotropic radius
     back in reproduces the bug, which is the evidence that the directional
     radius is load-bearing and not decoration.
+
+    The cone is pinned to ``DIRECTION_CONE_DEG`` so the test measures the CORE.
+    Unpinned, the k = 2 fallback widens the empty cone to 90 deg and the branch
+    lands on MC35 -- 3.6x farther and 37 deg off the arc -- which is a target,
+    but not the neighbour the ellipse exists to admit.
     """
-    isotropic = _rank_corridor(core_radius_deg=CORRIDOR_MAJOR_DEG)
+    isotropic = _rank_corridor(
+        core_radius_deg=CORRIDOR_MAJOR_DEG, cone_deg=DIRECTION_CONE_DEG
+    )
 
     # The core swallows MC71 and the cone already refuses MC35, so the branch
     # designates nothing: the neighbour is reachable ONLY through the ellipse.

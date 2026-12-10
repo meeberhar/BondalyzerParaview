@@ -8622,3 +8622,111 @@ the one with the right name, it is settable, and it does nothing.
 `mypy gba_topology2 tests tools`: clean. Browser end-to-end on the fixture and
 on the real `arwen.plt`: atom switch to H26, large off-centre drag, Reset
 Camera -- sphere disc stays centred, zero page errors.
+
+## 2026-12-10 (late) — MC34 had no uphill target and MC30 named the antipode: the cone floor is 180/k, not 45
+
+### The report
+
+"I am wondering why MC34 has only three connectors and does not show an uphill
+connection to MC9. This might be related to the fact that MC30 shows a
+connection to MC5 instead of the much closer (and correct) MC28."
+
+The operator reads designations by clicking a point and reading the Step 2
+panel, so the labels are ground truth. Two symptoms, one snapshot
+(`arwen_atom10_20261210T210733Z_params.json`, C10 of `arwen.plt`).
+
+### Mapping the labels to the ids
+
+The panel speaks in `MC<n>`; the data speaks in `SAD_*` / `MAX_*` / `MIN_*` and
+reduced `E-MAX_*`. Reading the emitted arcs out of the snapshot's
+`basin_vertex_list` recovers the mapping, and it is not guesswork:
+
+| Panel | Data id | Evidence |
+|---|---|---|
+| MC34 | `SAD_8009` | the only branch in the file with `status="no_target"` |
+| MC30 | `SAD_1171` | its `ascent/1` names `E-MAX_MC5`, the exact complaint |
+| MC31 | `SAD_1750` | the remaining raw saddle |
+| MC28 | `MAX_784` | the target the operator says is correct |
+
+Every arwen atom 10 saddle is `k = 2`.
+
+### The root cause
+
+`rank_branch_targets` gated every branch at `DIRECTION_CONE_DEG = 45.0`. The
+module docstring already states the rule the gate has to respect: a `k`-fold
+saddle's ascent ports are `360/k` deg apart, so the directions belonging to one
+port are a wedge of half-angle `180/k` -- 90 deg at k = 2. A cone narrower than
+that wedge is not stricter, it is **blind**: two k = 2 branches behind a 45 deg
+cone cover 180 of the 360 deg around the saddle, so half the sphere belongs to
+no branch. 45 deg is the k = 4 value, and it was the only width the rule had
+been measured on.
+
+Replaying the snapshot headlessly (`diagnose_params.py --only vertices`, 148 of
+149 branches reproduced) and printing a per-candidate gate verdict for the two
+branches in question:
+
+* `SAD_8009` (MC34) `ascent/1` -- `E-MAX_MC9` sits at 83.89 deg, **bearing
+  55.93 deg**, 10.9 deg outside the cone. The other candidates are at bearings
+  145.8, 154.9, 71.7. The cone is empty: `no_target`, `ncand = 0`. That is the
+  missing connector.
+* `SAD_1171` (MC30) `ascent/1` -- `E-MAX_MC5` was accepted at **160.59 deg**,
+  19.4 deg from the antipode, bearing 27.18 deg, and beat `MAX_784` (MC28) at
+  57.22 deg / bearing 58.10 deg on distance. The bearing of a near-antipodal
+  candidate is a number about a degenerate construction -- past 90 deg the
+  shortest great circle stops expressing *which way* a branch travelled, the
+  same degeneracy `max_connection.ANTIPODAL_BAND_RING_MULTIPLE` documents for
+  the connector geometry. MC28 was cone-rejected, so the antipode won by default.
+
+### The fix that was rejected first
+
+The obvious change -- gate at `max(45, 180/k)` -- fixes arwen atom 10 (32 of 32
+targeted branches) and **breaks `Pd_06_10k_rotated_dissociated`**. At a 90 deg
+gate a square lattice lets the abeam diagonal maximum into the pool, and it is
+nearer than the maximum the branch points straight at: four branches
+(`E-SAD_MC39..MC42` `ascent/0`) flip off targets at bearing 0.42 deg onto maxima
+at bearing 78.2 deg, all four landing `ambiguous`. arwen atom 4 flips one branch
+too. Aim is the entire point of the gate, so the gate stays at 45 deg.
+
+### The fix that shipped
+
+Keep the gate; add a **fallback ceiling** and a **horizon**.
+
+* `direction_cone_deg_for_fold(k) -> max(45, 180/k)` -- the width that fully
+  covers the directions a k-fold saddle's branches own.
+* `VERTEX_HORIZON_DEG = 90.0` -- a candidate past a quarter sphere is over the
+  branch's horizon and cannot be the vertex of the basin the branch bounds.
+* In `rank_branch_targets`: score at the narrow cone as before. Only if the
+  result contains **no candidate inside the horizon** does the branch re-score
+  out to `cone_full`. The trigger is emptiness, not preference, so a branch the
+  narrow cone resolved on a reachable target is bit-for-bit untouched -- which
+  is why the Pd fields (targets at 9-78 deg) do not move.
+* An explicit `cone_deg` argument is an exact override and disables the
+  fallback, so a caller that names a width gets that width and nothing else.
+
+### Validation
+
+`diff_cone.py` (old = explicit 45 deg, new = the policy) over four snapshots:
+**exactly 2 of 344 branches changed, and both are the reported bugs.** Zero
+changes on `Pd_06_10k_-3saddle` (128 branches), `Pd_06_10k_rotated_dissociated`
+(136), arwen atom 4 (48).
+
+`diff_loops.py` on arwen atom 10: the tiling theorem now closes exactly. Descent
+loops 4/4 (was 2/4), ascent 6/6 (was 2/6), open walks 0 (was 7),
+`cp_without_loop` empty. All other datasets unchanged.
+
+`uv run pytest`: 1830 passed, 7 skipped (three new tests: an empty cone falls
+back to the fold-order coverage; the fallback never overrides a cone the caller
+named; a near-antipodal candidate is reached only last). Three pre-existing
+cone-gate isolation tests are pinned to `cone_deg=DIRECTION_CONE_DEG` with a
+docstring saying why -- they use k = 2 seeds and are testing the gate, not the
+policy. `ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+
+### What this changes about the rule
+
+The cone's floor is a property of the saddle's fold order, not a tunable. Any
+future dataset whose saddles are k = 2 was always at risk of silent blindness,
+and the failure mode is quiet: the branch reports `no_target` and the connector
+is simply absent from the drawing. The horizon is the second half of the lesson
+-- a bearing is a statement about aim only while the geodesic is
+well-conditioned, so a rule that ranks on bearing must not treat a near-antipodal
+candidate as evidence of anything.
