@@ -8730,3 +8730,44 @@ is simply absent from the drawing. The horizon is the second half of the lesson
 -- a bearing is a statement about aim only while the geodesic is
 well-conditioned, so a rule that ranks on bearing must not treat a near-antipodal
 candidate as evidence of anything.
+
+## 2026-12-10 — Consolidation: `feat/atom-discovery` lands on `main` (15 commits, fast-forward)
+
+Branch lineage, recorded before the merge as the rollback record.
+
+`feat/atom-discovery` branched from `main` at `8359531`
+(`feat(basin_overlay): list and label overlays from sibling datasets`) and ran
+15 linear commits -- no side branches, `main` never moved, so the merge is
+`--ff-only` and cannot conflict. `git cherry -v main HEAD` prints no `-` lines,
+so nothing was cherry-picked and there is no double-apply risk.
+
+Three legs, in the order they landed:
+
+**1. Atom discovery (4 commits) -- `1748eff..0225c1b`.**
+`arwen.plt` analyses only 4 of its ~33 atoms, so the viewer died with
+"Could not find AtomSphereData for Atom #1". `atom_inventory` asks the `.plt`
+header which atoms it has (the cheap path -- no point-cloud read), `--atom`
+resolves against that inventory, and the atom selector became the first control
+so switching atoms is one swap for every reload.
+
+**2. Connection completeness (9 commits) -- `7857320..a46bfeb`.**
+Step 3 drew only the connections that happened to form a ring, so a real
+connection to a target was invisible. A crossing now gates loops only when it
+proves non-planarity; rings that fail to close are completed and reported
+through `connection_coverage`; every connection of a polarity is drawn, not only
+ringed ones. Step 4 is checked against the connection matrix, refused
+connections are drawn in grey with completeness stated, the refined boundary is
+COMPLETE with gold marking the segments the connector still carries, and the
+unrefined-segments switch marks without removing geometry. Closes with the blank
+screen: an unterminated `{{` in the Step 4 card.
+
+**3. Two geometry fixes (2 commits) -- `f439923`, `40dea79`.**
+H26 orbited a point in space because the camera was framed on the scene, not the
+atom. And MC34 had no uphill target while MC30 named the antipode, because the
+direction cone's floor is 180/k, not a fixed 45 deg.
+
+Rollback point: tag `consolidation/atom-discovery`.
+
+Validation at the merge point: `uv run pytest` 1830 passed / 7 skipped,
+`ruff format` / `ruff check` / `mypy gba_topology2 tests tools` clean, all four
+pre-commit gates green on every commit in the range.
