@@ -228,8 +228,17 @@ def _report_loops(args: argparse.Namespace, derived: dict[str, Any]) -> None:
         print("-" * 72)
         print(f"crossings: {summary['n_crossings']}")
         if summary["blocked"]:
-            print("  matrix is NOT PLANAR -> loop discovery stopped")
-        else:
+            # The tiling CLAIM is vetoed; the chaining is not, and the viewer
+            # draws it. Say which of the two this report is talking about.
+            print(
+                "  matrix is NOT PLANAR -> the tiling is not claimed"
+                + (
+                    " (the chaining below is what the viewer draws)"
+                    if summary.get("drawn_from_ungated")
+                    else " -> loop discovery stopped"
+                )
+            )
+        if summary.get("n_loops") is not None:
             print(
                 f"loops: {summary['n_loops']}   open walks: "
                 f"{summary['n_open_walks']}   odd nodes: {summary['n_odd']}   "
@@ -239,8 +248,18 @@ def _report_loops(args: argparse.Namespace, derived: dict[str, Any]) -> None:
                 f"{plural} with a loop: {summary['n_loops']}/{len(cps[pol])}"
                 + ("  <-- TILING" if summary["count_matches"] else "")
             )
-            if summary["cp_ids_without_loop"]:
-                missing = summary["cp_ids_without_loop"]
+            completed = list(summary.get("completed_ids", []))
+            if completed:
+                print(
+                    f"  rings completed (one connection short of closing): "
+                    f"{', '.join(completed[: args.limit])}"
+                )
+            # A completed CP has a ring on screen, so naming it here too would
+            # contradict the completion line two lines above.
+            missing = [
+                c for c in summary["cp_ids_without_loop"] if c not in set(completed)
+            ]
+            if missing:
                 shown = ", ".join(missing[: args.limit])
                 extra = (
                     f" ... {len(missing) - args.limit} more"

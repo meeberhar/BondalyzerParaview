@@ -136,6 +136,8 @@ from gba_topology2.src.catastrophe_classifier import (
 from gba_topology2.src.connection_loops import (
     ConnectionReport,
     check_connections,
+    connection_coverage,
+    connection_edges,
 )
 from gba_topology2.src.connection_loops import (
     summarize_connections as summarize_connection_loops_report,
@@ -2311,6 +2313,20 @@ LOOP_MAX_RGB = (1.00, 0.80, 0.10)
 LOOP_MIN_RGB = (0.10, 0.80, 0.95)
 LOOP_OPACITY = 0.95
 
+# Basin Step 3, "show all ... connections": the whole set of connections of one
+# polarity, drawn under the rings. Same hues as the rings, much fainter, so a
+# connection that belongs to a ring reads as one bright line (the ring drawn over
+# the connection) and a connection in NO ring reads as a faint orphan. Giving the
+# show-all set its own colour would hide exactly that distinction.
+CONN_ALL_OPACITY = 0.30
+
+# A ring the chaining could not close and the completion rule had to close with a
+# great-circle chord. The ring hue of the ENCLOSED CP, desaturated toward white:
+# the family stays recognisable, and a synthetic closure is never mistaken for a
+# separatrix the field supplied.
+LOOP_DONE_MAX_RGB = (1.00, 0.92, 0.62)
+LOOP_DONE_MIN_RGB = (0.66, 0.92, 0.98)
+
 # Basin Step 4 REFINEMENT LEVEL 1: the connection after the field has been asked
 # what its path is. Two actors, one per boundary group -- a MAXIMUM's boundary is
 # made of descent connections and a MINIMUM's of ascent ones. The hues are the two
@@ -2949,6 +2965,29 @@ def run_sphere_viewer(
     )
     loop_min_poly, loop_min_actor = _make_seed_actor(
         renderer, LOOP_MIN_RGB, opacity=LOOP_OPACITY
+    )
+
+    # 10c-2. The CONNECTIONS themselves, and the rings that had to be COMPLETED.
+    # "Show all maximum connections" is a question about the target table -- every
+    # saddle's uphill connection should be on screen -- and the ring chaining is a
+    # claim about the tiling, which can leave a connection out. So the show-all
+    # switch draws the whole set of connections on its own dim pair of actors,
+    # under the rings, and the rings keep their bright pair. A connection that is
+    # in no ring is therefore visible instead of silently dropped.
+    #
+    # The completed rings get a third pair: a ring closed by a chord the field did
+    # not supply must not be drawn in the same hue as one the chaining produced.
+    conn_all_max_poly, conn_all_max_actor = _make_seed_actor(
+        renderer, LOOP_MAX_RGB, opacity=CONN_ALL_OPACITY
+    )
+    conn_all_min_poly, conn_all_min_actor = _make_seed_actor(
+        renderer, LOOP_MIN_RGB, opacity=CONN_ALL_OPACITY
+    )
+    loop_done_max_poly, loop_done_max_actor = _make_seed_actor(
+        renderer, LOOP_DONE_MAX_RGB, opacity=LOOP_OPACITY
+    )
+    loop_done_min_poly, loop_done_min_actor = _make_seed_actor(
+        renderer, LOOP_DONE_MIN_RGB, opacity=LOOP_OPACITY
     )
 
     # 10d. REFINED CONNECTIONS (Basin Locator Step 4, refinement level 1)
@@ -5078,54 +5117,94 @@ def run_sphere_viewer(
         """
         if not runtime_vertex_targets:
             return None
+
+        def _publish(rep: ConnectionReport) -> ConnectionReport:
+            """Push the findings of ``rep`` into the card, plus the coverage."""
+            summary = summarize_connection_loops_report(
+                rep, n_cps=len(_enclosed_cp_ids(kind))
+            )
+            # The completeness check the operator asked for: a connection that is
+            # in no ring is named here rather than silently absent from the view.
+            drawable = rep.drawable
+            if drawable is not None:
+                summary["coverage"] = connection_coverage(
+                    runtime_vertex_targets, kind, report=drawable
+                )
+            # The WHOLE dict is reassigned, not one key of it mutated. trame pushes
+            # a key when its value is replaced; a nested mutation of a dict already
+            # in state reaches the browser only by luck -- when some later
+            # top-level assignment flushes the state, which is what hid this during
+            # a rebuild. A ring toggle is a basin-only change, so nothing follows
+            # it, and the card would keep showing "-" next to rings on screen.
+            state.connection_loop_stats = {**state.connection_loop_stats, kind: summary}
+            return rep
+
         cached = runtime_connection_loops.get(kind)
         if cached is not None:
             # Same reason as the refinement: the stats describe the rings being
             # drawn, so a warm cache must be able to re-state them.
-            state.connection_loop_stats = {
-                **state.connection_loop_stats,
-                kind: summarize_connection_loops_report(
-                    cached, n_cps=len(_enclosed_cp_ids(kind))
-                ),
-            }
-            return cached
+            return _publish(cached)
         cp_ids = _enclosed_cp_ids(kind)
         report = check_connections(runtime_vertex_targets, kind, cp_ids=cp_ids)
         runtime_connection_loops[kind] = report
-        # The WHOLE dict is reassigned, not one key of it mutated. trame pushes a
-        # key when its value is replaced; a nested mutation of a dict already in
-        # state reaches the browser only by luck -- when some later top-level
-        # assignment flushes the state, which is what hid this during a rebuild.
-        # A ring toggle is a basin-only change, so nothing follows it, and the card
-        # would keep showing "-" next to rings that are on screen.
-        state.connection_loop_stats = {
-            **state.connection_loop_stats,
-            kind: summarize_connection_loops_report(report, n_cps=len(cp_ids)),
-        }
-        return report
+        return _publish(report)
+
+    def _all_connection_arcs(
+        kind: str,
+    ) -> list[tuple[str, list[tuple[float, float, float]]]]:
+        """Every connection of one polarity, as the arc that draws it.
+
+        The set the "show all ... connections" switch is asked for: one entry per
+        ``(saddle, branch)`` of this polarity, using the SAME arc geometry the rings
+        are chained from, so a connection that is part of a ring lies exactly under
+        it and only the orphans show as faint lines.
+
+        Returns:
+            ``(edge_id, points)`` pairs, empty without a vertex table.
+        """
+        if not runtime_vertex_targets:
+            return []
+        return [
+            (edge.edge_id, list(edge.arc_points))
+            for edge in connection_edges(runtime_vertex_targets, kind)
+            if len(edge.arc_points) >= 2
+        ]
 
     def _emit_connection_loops() -> None:
-        """Draw the Step 3 connection loops of one enclosed polarity.
+        """Draw the Step 3 connections and loops of one enclosed polarity.
 
-        Four switches, two actors. "Show all" draws every ring of the tiling;
-        "selected" draws the single ring around the CP on screen. A ring is drawn
-        in the hue of the CP it ENCLOSES, so a maximum's ring -- which is built
-        from the DESCENT arcs, drawn violet -- is gold, and the two are told apart
-        at a glance.
+        Four switches, three pairs of actors per polarity:
 
-        A crossed matrix draws nothing and says why: the report carries the
-        crossings and no loops, and a ring chained on top of a non-planar matrix
-        would be the boundary of a field that cannot exist. The warning lands in
-        ``state.connection_loop_stats``, which the card renders.
+        * the whole set of connections of the polarity, faint, on the show-all
+          switch -- the target table itself, which is what the switch asks for;
+        * the chained rings, bright, drawn over their own connections;
+        * the rings the chaining could not close and the completion rule closed,
+          in a desaturated hue, so a chord the field did not supply is visible as
+          one.
+
+        A ring is drawn in the hue of the CP it ENCLOSES, so a maximum's ring --
+        built from the DESCENT arcs, drawn violet -- is gold, and the two are told
+        apart at a glance.
+
+        A crossed matrix no longer draws nothing. The rings are taken from
+        ``report.drawable``, which falls back to the chained loops when the
+        crossing gate refused them, and the connections are drawn from the table
+        regardless; the card says the tiling is not claimed. The old behaviour --
+        one 14-degree geodesic crossing silencing every ring on the sphere --
+        destroyed the evidence the operator needs to judge the crossing.
 
         Selection-scoped rings are drawn only when a CP is selected; with nothing
         on screen the selected switches draw nothing rather than everything.
         """
-        for kind, poly, actor, all_key, sel_key, sel_id in (
+        for spec in (
             (
                 "descent",
                 loop_max_poly,
                 loop_max_actor,
+                loop_done_max_poly,
+                loop_done_max_actor,
+                conn_all_max_poly,
+                conn_all_max_actor,
                 "show_all_max_connection_loops",
                 "show_connection_loops_for_selected_maximum",
                 state.selected_maximum_id,
@@ -5134,26 +5213,60 @@ def run_sphere_viewer(
                 "ascent",
                 loop_min_poly,
                 loop_min_actor,
+                loop_done_min_poly,
+                loop_done_min_actor,
+                conn_all_min_poly,
+                conn_all_min_actor,
                 "show_all_min_connection_loops",
                 "show_connection_loops_for_selected_minimum",
                 state.selected_minimum_id,
             ),
         ):
+            (
+                kind,
+                poly,
+                actor,
+                done_poly,
+                done_actor,
+                all_poly,
+                all_actor,
+                all_key,
+                sel_key,
+                sel_id,
+            ) = spec
             pts, cells = vtkPoints(), vtkCellArray()
+            done_pts, done_cells = vtkPoints(), vtkCellArray()
+            all_pts, all_cells = vtkPoints(), vtkCellArray()
             show_all = bool(getattr(state, all_key))
             show_sel = bool(getattr(state, sel_key))
+            if show_all:
+                for _edge_id, arc in _all_connection_arcs(kind):
+                    _append_lifted_arc(all_pts, all_cells, arc, session.center)
             if show_all or show_sel:
                 report = _connection_loop_report(kind)
-                if report is not None and report.loops is not None:
-                    for loop in report.loops.loops:
+                loops = report.drawable if report is not None else None
+                if loops is not None:
+                    for loop in loops.loops:
                         if not show_all and loop.enclosed_id != sel_id:
                             continue
                         _append_lifted_arc(pts, cells, loop.points, session.center)
-            actor.SetVisibility(cells.GetNumberOfCells() > 0)
-            if cells.GetNumberOfCells() > 0:
-                poly.SetPoints(pts)
-                poly.SetLines(cells)
-                poly.Modified()
+                    for comp in loops.completions:
+                        if not show_all and comp.enclosed_id != sel_id:
+                            continue
+                        _append_lifted_arc(
+                            done_pts, done_cells, comp.points, session.center
+                        )
+            for poly_obj, pts_obj, cells_obj, actor_obj in (
+                (poly, pts, cells, actor),
+                (done_poly, done_pts, done_cells, done_actor),
+                (all_poly, all_pts, all_cells, all_actor),
+            ):
+                n = cells_obj.GetNumberOfCells()
+                actor_obj.SetVisibility(n > 0)
+                if n > 0:
+                    poly_obj.SetPoints(pts_obj)
+                    poly_obj.SetLines(cells_obj)
+                    poly_obj.Modified()
 
     def _branch_count(kind: str) -> int:
         """How many branches of one kind the current vertex table carries."""
@@ -5282,14 +5395,26 @@ def run_sphere_viewer(
         if enclosed_id is None:
             return set()
         report = _connection_loop_report(kind)
-        if report is None or report.loops is None:
+        loops = report.drawable if report is not None else None
+        if loops is None:
             return set()
-        return {
+        ids = {
             eid
-            for loop in report.loops.loops
+            for loop in loops.loops
             if loop.enclosed_id == enclosed_id
             for eid in loop.edge_ids
         }
+        # A completed ring is the selected CP's boundary too. Step 4 refines the
+        # connections of that boundary, so its edges must be in the set -- the
+        # chord has no edge id (the field supplied no connection there) and is
+        # simply not refinable, which is why only edge_ids are collected.
+        ids |= {
+            eid
+            for comp in loops.completions
+            if comp.enclosed_id == enclosed_id
+            for eid in comp.edge_ids
+        }
+        return ids
 
     def _emit_refined_connections() -> None:
         """Draw the Step 4 refined connections of one boundary group.
@@ -5854,6 +5979,10 @@ def run_sphere_viewer(
         vertex_ambig_actor.SetVisibility(False)
         loop_max_actor.SetVisibility(False)
         loop_min_actor.SetVisibility(False)
+        loop_done_max_actor.SetVisibility(False)
+        loop_done_min_actor.SetVisibility(False)
+        conn_all_max_actor.SetVisibility(False)
+        conn_all_min_actor.SetVisibility(False)
         # The imported layer is not reset -- it is data the operator loaded, not
         # an analysis control -- but its switches are, so the layer goes off
         # screen with the rest of the overlays.
@@ -8309,10 +8438,10 @@ def run_sphere_viewer(
                             classes="text-caption text-medium-emphasis mb-1 font-italic",
                         ):
                             html.Div(
-                                "Connection loops: the closed ring of connections around one extremum, chained from the vertex targets above. A maximum's ring is its saddle's DESCENT branches, a minimum's its ASCENT branches, and the enclosed CP is not a node of its own ring -- it is named by the branches of the OPPOSITE kind. The count is a theorem, not a heuristic: a ring per extremum, so a short count names the extrema whose ring failed to close."
+                                "Connection loops: the closed ring of connections around one extremum, chained from the vertex targets above. A maximum's ring is its saddle's DESCENT branches, a minimum's its ASCENT branches, and the enclosed CP is not a node of its own ring -- it is named by the branches of the OPPOSITE kind. The count is a theorem, not a heuristic: a ring per extremum, so a short count names the extrema whose ring failed to close. The two show-all switches draw EVERY connection of that polarity (faint) together with the rings chained from them (bright), so a connection the chaining left out of every ring is visible as a faint orphan instead of missing; a ring the chaining could not close is completed with a great-circle chord and drawn pale."
                             )
                         v3.VSwitch(
-                            label="Show All Maximum Connection Loops (Gold)",
+                            label="Show All Maximum Connections + Loops (Gold)",
                             v_model=("show_all_max_connection_loops",),
                             density="compact",
                             color="amber",
@@ -8320,7 +8449,7 @@ def run_sphere_viewer(
                             classes="mb-1",
                         )
                         v3.VSwitch(
-                            label="Show All Minimum Connection Loops (Cyan)",
+                            label="Show All Minimum Connections + Loops (Cyan)",
                             v_model=("show_all_min_connection_loops",),
                             density="compact",
                             color="cyan",
@@ -8356,6 +8485,51 @@ def run_sphere_viewer(
                             classes="mt-1",
                         ):
                             with html.Div(classes="mt-1 pa-2 rounded surface"):
+                                with v3.VRow(
+                                    dense=True,
+                                    classes="text-caption text-center",
+                                    v_if="show_all_max_connection_loops"
+                                    " || show_all_min_connection_loops",
+                                ):
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Max connections",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ connection_loop_stats.descent?.coverage?.n_connections ?? '-' }}"
+                                            " in {{ connection_loop_stats.descent?.coverage?.n_in_loops ?? '-' }} rings",
+                                            classes="text-subtitle-2 font-weight-bold text-amber",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Min connections",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ connection_loop_stats.ascent?.coverage?.n_connections ?? '-' }}"
+                                            " in {{ connection_loop_stats.ascent?.coverage?.n_in_loops ?? '-' }} rings",
+                                            classes="text-subtitle-2 font-weight-bold text-cyan",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Rings completed",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ (connection_loop_stats.descent?.coverage?.n_completions ?? 0) + (connection_loop_stats.ascent?.coverage?.n_completions ?? 0) }}",
+                                            classes="text-subtitle-2 font-weight-bold",
+                                        )
+                                with html.Div(
+                                    v_if="(connection_loop_stats.descent?.coverage?.targets_unrepresented?.length ?? 0) > 0"
+                                    " || (connection_loop_stats.ascent?.coverage?.targets_unrepresented?.length ?? 0) > 0",
+                                    classes="text-caption text-warning",
+                                ):
+                                    html.Div(
+                                        "Extrema with a connection but no ring: "
+                                        "max {{ (connection_loop_stats.descent?.coverage?.targets_unrepresented ?? []).join(', ') || 'none' }}; "
+                                        "min {{ (connection_loop_stats.ascent?.coverage?.targets_unrepresented ?? []).join(', ') || 'none' }}"
+                                    )
                                 with v3.VRow(
                                     dense=True, classes="text-caption text-center"
                                 ):

@@ -8034,3 +8034,170 @@ them. Auto-selecting the first extremum of the matching polarity on switch-on
 would make these switches behave like the show-all ones, and it would silently
 move a selection the operator may be inspecting for another card. Left as
 advice.
+
+---
+
+## 2026-12-09 — Step 3 "show all maximum connections" drew nothing, and a connection was missing from the rings
+
+**Snapshot:** `arwen_atom4_20261209T210151Z_params.json` (`arwen.plt`, atom C4,
+Electron Density). The operator's report:
+
+> effective saddle MC7 shows as a target the maximum mc22. Yet when we do the
+> maximum boundary loops this connection is missing. And again in this instance
+> all maximum connection loops is not showing anything. Though show all minimum
+> connections does show something. My thought is that we really need two things.
+> First the show all maximum connections should simply show all the uphill
+> targets. … then we need a check, if there is a connection to a target that does
+> not appear as an edge in the show all loops, you should go back and complete
+> this loops with the missing connection.
+
+("MC22" is not in the snapshot — the CP labels shift with the reduction — so the
+verifiable fact is the structural one: MC7's uphill connections appear in no
+closed ring.)
+
+### Two independent causes, one symptom
+
+Reproduced headlessly with `inspect_connection_matrix.py --loops --polarity both`
+and directly against the snapshot's `derived_metrics.basin_vertex_list` (48 rows,
+14 CPs, all `status=unique`).
+
+1. **The gate silenced the whole switch.** The descent matrix carries exactly one
+   gating finding — `crossing: SAD_6144[0] (SAD_6144 → MIN_8457) x E-SAD_MC7[0]
+   (E-SAD_MC7 → E-MIN_MC4) at 47.1 deg` — so `check_connections` returned
+   `loops=None`, and `_emit_connection_loops` iterated `report.loops.loops` and
+   drew **nothing**. The ascent matrix has only three `through_vertex`
+   observations, is not gated, and drew 5 rings. That asymmetry is the whole of
+   "all maximum connection loops is not showing anything … show all minimum
+   connections does show something".
+2. **Two extrema own no closed ring.** `MAX_5084`'s descent edges and
+   `MIN_1928`'s ascent edges each chain into one OPEN WALK — a basin boundary that
+   runs round and stops short of its start. Every edge is present in loops ∪
+   walks (24/24 of each kind), so nothing was dropped; what was missing is the
+   CLOSING connection, and with it the ring. `E-SAD_MC7[0]` and `E-SAD_MC7[1]` —
+   the connections the operator named — live in `MIN_1928`'s open walk and in no
+   ring. Before this work `open_walks` and `n_unassigned` were computed and never
+   drawn.
+
+### Fix 1 — the connections are the operator's target table, so draw them
+
+`ConnectionReport` gained `ungated_loops` and the property `drawable`:
+
+* `loops` stays `None` when gated. `export_overlay.py` raises on
+  `report.loops is None` and the count check reads `loops`; neither may publish a
+  topology built on a crossed matrix. The gate is a claim about the FIELD.
+* `ungated_loops` carries the same chaining without the claim, and `drawable` is
+  "the claimed one, else the ungated one". The viewer draws `drawable`. A crossing
+  vetoes the assertion; it cannot veto the connections, which are the operator's
+  own table.
+
+`_emit_connection_loops` now draws three layers per polarity: every connection of
+the polarity (all `kind` arcs from `connection_edges`, faint,
+`CONN_ALL_OPACITY = 0.30`, same hue as its rings), the chained rings bright over
+them, and the completed rings in a desaturated hue. A connection that is in a ring
+reads as one bright line; a connection in no ring reads as a faint orphan. Giving
+the show-all layer its own colour would hide exactly that distinction. This is the
+operator's request (a): the switch is a question about the table, not about
+planarity.
+
+`_boundary_edge_ids` (Step 4's "show for selected") reads `drawable` too and now
+includes a completion's real edges, so a completed ring's boundary is refinable.
+The synthetic chord has no edge id — the field supplied no connection there — and
+is simply not refinable.
+
+### Fix 2 — complete the ring that failed to close, with the connection it was missing
+
+`complete_loops()` returns a `LoopCompletion` per CP, reported separately from
+`LoopReport.loops` so the count check keeps its teeth. The rule is deliberately
+narrow, because a completion asserts a basin:
+
+* the CP is of the enclosed polarity and owns NO ring;
+* it owns exactly ONE open walk;
+* the walk has ≥ 3 nodes and ≥ 1 edge;
+* **both endpoints of the walk are extrema of the enclosed polarity.**
+
+That last condition is the one that matters, and a test drove it in. The first
+version completed any single walk, and it broke
+`TestTilingTheorem.test_removing_one_branch_breaks_the_tiling`: with `SAD_3`'s
+second branch deleted, the walk is `MIN_2 → SAD_2 → MIN_3 → SAD_3` and the rule
+happily closed it with a chord `SAD_3 → MIN_2`. A walk that ENDS at a saddle ends
+there because the table has no connection for it — the analysis is incomplete at
+that saddle — and a chord there invents a separatrix at precisely the point the
+data says it does not know. A walk between two extrema is a basin boundary that
+stopped short; a walk that trails off into a saddle is a hole in the table, and it
+stays an open walk.
+
+The closing step is looked for in the data before it is invented: a saddle that
+feeds this CP and has `kind` connections to BOTH endpoints closes the ring through
+itself with two real edges (`synthetic=False`, `closer_ids=(S,)`). Only when no
+such saddle exists is the ring closed by a synthetic great-circle chord
+(`_chord_points`, slerp, with a straight-segment fallback for antipodal nodes) and
+`synthetic=True`. On atom 4 both completions are synthetic — no saddle feeds the
+owner and touches both endpoints — which is why the chord gets its own hue.
+
+Arc orientation is the easy thing to get backwards: arcs are stored saddle-first,
+so a ring closing through S runs `end → S` along `to_end` REVERSED, then `S →
+start` along `to_start` forwards.
+
+### Fix 3 — the coverage check, named
+
+`connection_coverage(targets, kind, report=)` answers "which connections do the
+rings not carry": `n_connections`, `n_in_loops`, `n_in_walks`,
+`n_unrepresented`, `unrepresented_edges`, `targets_total`, `targets_in_loops`,
+`targets_unrepresented`, `n_completions`, `completed_ids`. The viewer publishes it
+under `connection_loop_stats[kind]["coverage"]`, and the Step 3 card prints a
+connections row plus an explicit "Extrema with a connection but no ring: …" line.
+`summarize_connections` adds `gated` / `drawn_from_ungated` and, when gated, says
+"7 descent ring(s) are DRAWN from the connection table, and the tiling is NOT
+claimed" — the operator sees rings and the reason the count is not a theorem.
+`summarize_connection_loops` replaces "did not close" with the completion sentence
+("maximum ring of MAX_5084 completed with a great-circle chord: MIN_1928 →
+MIN_8457 was one connection short of closing") and excludes completed CPs from the
+"no loop for:" list, which would otherwise contradict the completion sentence two
+lines above it.
+
+### On the real snapshot
+
+| | before | after |
+|---|---|---|
+| descent (8 maxima) | nothing drawn | 24 connections + 7 rings + 1 completed ring (`MAX_5084`, chord `MIN_8457 → MIN_1928`, 121 pts) |
+| ascent (6 minima) | 5 rings | 24 connections + 5 rings + 1 completed ring (`MIN_1928`, 9 nodes, contains `E-SAD_MC7[0]` and `E-SAD_MC7[1]`, 217 pts) |
+| unrepresented connections / targets | 0 / 0 (of what was drawn: 24 / 2) | 0 / 0 |
+
+The emitter was exercised headlessly against real `vtkPolyData` (no render window,
+which throws `NSException` headless): 24/7/1 and 24/5/1 lines, all cells valid.
+
+### Files
+
+* `gba_topology2/src/connection_loops.py` — `LoopCompletion`,
+  `LoopReport.completions`, `complete_loops`, `_closing_saddle`, `_arc_of`,
+  `_walk_points`, `_chord_points`, `feeds_of`, `connection_coverage`,
+  `ConnectionReport.ungated_loops` / `.drawable`, `check_connections` sets
+  `ungated_loops`, completion keys and wording in both summarisers.
+* `gba_topology2/src/sphere_viewer.py` — `CONN_ALL_OPACITY`,
+  `LOOP_DONE_MAX_RGB` / `LOOP_DONE_MIN_RGB`, four new actors (reset with the other
+  overlays), `_all_connection_arcs`, the three-layer `_emit_connection_loops`,
+  `_connection_loop_report` publishes `coverage`, `_boundary_edge_ids` on
+  `drawable` + completions, Step 3 card labels and stats rows.
+* `tests/fixtures/params/arwen_atom4_connection_loops.json` — 48-row vertex table
+  + CP ids, cut from the snapshot (documented in `tests/fixtures/README.md`).
+* `tests/test_connection_loops.py` — `TestCompleteLoops`,
+  `TestConnectionCoverage`, `TestDrawableWhenGated`, `TestArwenAtom4Regression`.
+* `tests/test_sphere_viewer_basin_groups.py` — the crossing gate guard is replaced
+  by `test_a_crossed_matrix_still_draws`, plus guards for the show-all arcs, the
+  four actors, and Step 4's completed-ring boundary.
+
+### Validation
+
+`uv run pytest`: 1774 passed, 7 skipped (27 new tests).
+`ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+
+### Open
+
+* The chord is drawn on the sphere, in a distinguishable hue, and named in the
+  warnings. It is not a separatrix. If the operator wants the field to supply the
+  missing connection, the fix is upstream in the vertex-target designation, not
+  here — the completion is a report of the gap, not a repair of it.
+* `n_unassigned` edges (a saddle that feeds no basin) are still counted and
+  reported as walks, and are not completed: with no owner there is no ring to
+  complete. They now appear in the faint connection layer, so they are at least
+  on screen.

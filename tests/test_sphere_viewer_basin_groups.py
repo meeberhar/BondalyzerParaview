@@ -782,21 +782,82 @@ class TestConnectionLoopWiring:
         ):
             assert forbidden not in body, forbidden
 
-    def test_the_crossing_check_gates_the_rings(self) -> None:
-        """A crossed matrix draws no ring: the report carries crossings, no loops.
+    def test_a_crossed_matrix_still_draws(self) -> None:
+        """A crossed matrix draws the connections and the chaining; the gate stays.
 
-        The gate lives in connection_loops.check_connections, not in the viewer,
-        so the viewer's job is to trust it -- drawing `report.loops.loops` only
-        when `report.loops` is not None.
+        The old contract -- draw `report.loops.loops`, which is None when the
+        crossing check gated discovery -- meant one 47-degree polyline meeting
+        switched off every ring on the sphere, and the operator saw an empty
+        screen with no evidence to judge. The viewer now draws
+        ``report.drawable`` (the chaining, without the tiling claim) and the
+        connections themselves, while ``report.loops`` stays None so the export
+        and the count check keep the gate.
         """
         src = SOURCE.read_text(encoding="utf-8")
         body = src[
-            src.index("def _emit_connection_loops") : src.index(
-                "def select_basin_center"
+            src.index("def _emit_connection_loops") : src.index("def _branch_count")
+        ]
+        assert "report.drawable" in body
+        assert "_all_connection_arcs(kind)" in body
+        assert "loops.completions" in body
+        # The gate is not bypassed by reading the gated field directly.
+        assert "report.loops" not in body
+
+    def test_show_all_draws_every_connection_of_the_polarity(self) -> None:
+        """The show-all switch is a question about the target table, not the tiling.
+
+        Every connection of the polarity must reach the screen, so the helper
+        builds its arcs from ``connection_edges`` -- the whole table -- and not
+        from the ring edges.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        body = src[
+            src.index("def _all_connection_arcs") : src.index(
+                "def _emit_connection_loops"
             )
         ]
-        assert "report.loops is not None" in body
-        assert "report.loops.loops" in body
+        assert "connection_edges(runtime_vertex_targets, kind)" in body
+        assert "edge.arc_points" in body
+        emitter = src[
+            src.index("def _emit_connection_loops") : src.index("def _branch_count")
+        ]
+        assert "if show_all:" in emitter
+
+    def test_the_completed_rings_have_their_own_actors(self) -> None:
+        """A chord the field did not supply must not be drawn as traced data.
+
+        Four new actors: the faint whole-connection layer per polarity, and a
+        desaturated ring layer per polarity. All four are reset with the rest of
+        the overlays, so a rebuild cannot leave a stale ring on screen.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        for name in (
+            "conn_all_max_actor",
+            "conn_all_min_actor",
+            "loop_done_max_actor",
+            "loop_done_min_actor",
+        ):
+            assert f"{name} = _make_seed_actor(" in src, name
+            assert f"{name}.SetVisibility(False)" in src, name
+        assert "CONN_ALL_OPACITY" in src
+        assert "LOOP_DONE_MAX_RGB" in src
+        assert "LOOP_DONE_MIN_RGB" in src
+
+    def test_step4_boundary_of_a_completed_ring_is_refinable(self) -> None:
+        """Step 4's "show for selected" must cover a completed ring's connections.
+
+        The ring around the selected CP is the definition of "its boundary", so
+        the completion's real edges belong to the set; the synthetic chord has no
+        edge id and is simply not refinable.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        body = src[
+            src.index("def _boundary_edge_ids") : src.index(
+                "def _emit_refined_connections"
+            )
+        ]
+        assert "report.drawable" in body
+        assert "loops.completions" in body
 
     def test_the_loop_stats_metric_is_exported(self) -> None:
         from gba_topology2.src.params_schema import PARAM_METRIC_KEYS
