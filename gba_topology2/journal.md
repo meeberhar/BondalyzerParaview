@@ -8538,3 +8538,87 @@ open devtools to find. Balance is a compiler invariant and now has a test.
 `uv run pytest`: 1810 passed, 7 skipped. `ruff format` / `ruff check` /
 `mypy gba_topology2 tests tools`: clean. Viewer relaunched on `arwen.plt` and
 the page mounts (verified in the browser).
+
+## 2026-12-10 — H26 orbited a point in space: the camera pivot was the scene, not the atom
+
+### The report
+
+"Last little thing to fix and then we will commit. When rotating the atoms via
+the track pad all atoms appear to rotate around the sphere centre with the
+exception of H26, which appears to rotate around a point far from the atom
+sphere center."
+
+### The hunt, and the two wrong turns
+
+The sphere data is clean. Every `AtomSphereData` zone in `arwen.plt` has its
+bounds centre within 0.0005-0.0031 Å of the mean of its points, H26 included
+(mean (2.1970, 4.2646, -0.0016), bounds centre (2.1972, 4.2641, -0.0018),
+R = 0.233 Å, 10083 points). Nothing is wrong with the atom.
+
+**Wrong turn 1: the interactor style's centre of rotation.**
+`vtkInteractorStyle` has `SetCenterOfRotation`, which is exactly the phrase in
+the bug report, so it looks like the knob. It is a decoy. Measured in a minimal
+VTK harness: with a distant prop visible and a bare `ResetCamera()`, setting the
+style's centre of rotation to the nucleus changes the drag drift by **zero** --
+88.5 px before, 88.5 px after. `vtkInteractorStyleTrackballCamera` rotates about
+the camera's **focal point** and ignores the style's centre of rotation. The
+test `test_the_interactor_style_centre_of_rotation_is_not_the_pivot` locks that
+fact in so nobody reaches for this knob again.
+
+**Wrong turn 2: the browser.** The view is a `VtkRemoteView`, so it is tempting
+to blame the client. Reading the trame-vtk bundle shows the remote view's
+component exposes only `render`, `resetCamera`, `resize`, the quality/ratio
+getters and setters, and `captureImage` -- there is no `setCamera`, and its
+interactor style carries only the box-selection manipulator. Rotation happens
+on the **server**: the browser forwards mouse events over
+`viewport.mouse.interaction`, and the server's VTK trackball style moves the
+camera. A `js_call(ref, "setCamera", ...)` push throws
+`TypeError: i[e] is not a function` in the browser. The fix is entirely
+server-side.
+
+### The cause
+
+`vtkRenderer.ResetCamera()` with no arguments frames on the bounds of **every
+visible prop**. The viewer keeps overlay props in the scene, so the focal point
+-- which is what the trackball rotates about -- lands wherever the props average
+to, not on the nucleus. Measured in the harness, with one prop at (60, 60, 60):
+the nucleus sweeps **88.5 px** across the frame under a trackball drag.
+
+Why H26 and not its neighbours? Scale, not a special case. The pivot error is
+shared by every atom; what differs is how large the swing looks. The framing
+distance is set by the sphere radius, and H26 has the smallest sphere of the
+analysed set (0.233 Å vs C4's 0.416 Å), so its camera sits closest: the
+origin-relative offset is 2.68x the orbit radius for H26 against 1.68x for C4.
+The same pivot error is a visible orbit for one atom and a shrug for the other.
+
+### The fix
+
+`camera_state.frame_camera_on_atom(renderer, center, radius)` calls
+`renderer.ResetCamera(*bounds)` and `ResetCameraClippingRange(*bounds)` over a
+cube centred on the nucleus with half-extent `1.15 x sphere_radius`. The camera
+keeps its viewing direction and roll; only the target and distance change. The
+viewer frames on the atom at startup, on every atom switch, and from the new
+**Reset Camera** button (previously bound to a controller function that did not
+exist; the client-side `view.reset_camera` cannot be used because in remote mode
+the browser's renderer holds no props to frame on). A restored snapshot needs
+no re-framing -- `rebase_camera_state` already puts its focal point on the
+nucleus -- but it does need `ResetCameraClippingRange()`, which it now has.
+
+Measured after the fix: the same drag drifts **1.4 px** in the harness, and
+**5.7 px** for H26 in the real browser on `arwen.plt` (the residual is the
+sphere's own shading asymmetry as it rotates, not a pivot offset).
+
+### The lesson
+
+"Rotate around a point far from the centre" names a *pivot*, and a VTK scene
+has three candidate pivots: the renderer's reset bounds, the camera's focal
+point, and the interactor style's centre of rotation. Only the middle one is
+real for the trackball style. The style's centre of rotation is a trap -- it is
+the one with the right name, it is settable, and it does nothing.
+
+### Validation
+
+`uv run pytest`: 1827 passed, 7 skipped. `ruff format` / `ruff check` /
+`mypy gba_topology2 tests tools`: clean. Browser end-to-end on the fixture and
+on the real `arwen.plt`: atom switch to H26, large off-centre drag, Reset
+Camera -- sphere disc stays centred, zero page errors.

@@ -123,6 +123,7 @@ from gba_topology2.src.camera_state import (
     CameraState,
     apply_camera_state,
     capture_camera_state,
+    frame_camera_on_atom,
     rebase_camera_state,
 )
 from gba_topology2.src.catastrophe_classifier import (
@@ -3076,7 +3077,10 @@ def run_sphere_viewer(
         renderer, RIDGE_REFUSE_RGB, radius=0.004
     )
 
-    renderer.ResetCamera()
+    # Frame on the atom, not on the scene. A bare ResetCamera() targets the
+    # bounds of every visible prop, which puts the focal point -- and so the
+    # trackball's pivot -- wherever the overlays average to.
+    frame_camera_on_atom(renderer, session.center, session.sphere_radius)
 
     # Trame Server Setup
     server = get_server("sphere_viewer_step2")
@@ -3107,6 +3111,36 @@ def run_sphere_viewer(
                 ctrl.view_update()
             except (RuntimeError, Exception):
                 pass
+
+    def frame_on_atom() -> None:
+        """Frame the camera on the current atom and orbit about its nucleus.
+
+        Replaces the bare, argument-free ``ResetCamera`` the viewer used to
+        call. The view streams server-rendered images: the browser forwards
+        mouse events here and the server's ``vtkInteractorStyleTrackballCamera``
+        does the rotation, about the camera's focal point. A bare reset frames
+        on the bounds of every visible prop, so one overlay far from the atom
+        moves that focal point -- and with it the pivot the atom swings around.
+        Framing on the atom's own bounds keeps the pivot on the nucleus.
+
+        ``vtkInteractorStyle`` also carries a centre of rotation, but the
+        trackball style ignores it (only ``ResetCameraEvent`` refreshes it and
+        only the joystick/keyboard styles read it), so it is not touched.
+        """
+        frame_camera_on_atom(renderer, session.center, session.sphere_radius)
+        render_window.Render()
+
+    @ctrl.add("reset_camera")
+    def reset_camera() -> None:
+        """Re-frame the view on the atom the operator is looking at.
+
+        Bound to the "Reset Camera" button. The client-side
+        ``view.reset_camera`` is not used: in remote-rendering mode the
+        browser's renderer holds no props, so a client reset has nothing to
+        frame on.
+        """
+        frame_on_atom()
+        request_view_update()
 
     # Initial state. The Vuetify theme is not set here: ``trame__theme`` is read
     # by nothing in trame, so the palette is supplied to ``createVuetify()``
@@ -6138,6 +6172,8 @@ def run_sphere_viewer(
         """
         rebased = rebase_camera_state(camera_state, (0.0, 0.0, 0.0), session.center)
         apply_camera_state(active_camera(), rebased)
+        # The snapshot's focal point is rebased onto the nucleus, so the orbit
+        # pivot is right; the clipping range must follow the restored camera.
         renderer.ResetCameraClippingRange()
         render_window.Render()
         request_view_update()
@@ -6248,8 +6284,9 @@ def run_sphere_viewer(
             suppress_param_change = False
 
         update_field()
-        renderer.ResetCamera()
-        renderer.ResetCameraClippingRange()
+        # Re-frame on the NEW atom. Without this the camera keeps the previous
+        # atom's focal point and the freshly loaded atom swings around it.
+        frame_on_atom()
         render_window.Render()
         request_view_update()
 
@@ -10225,6 +10262,7 @@ def run_sphere_viewer(
                 variant="tonal",
                 density="compact",
                 color="primary",
+                tooltip="Frame the view on the atom and orbit about its nucleus",
             )
 
         # 3D Viewport with direct clicking

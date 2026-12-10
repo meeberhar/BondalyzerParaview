@@ -7,6 +7,8 @@ Covers ``gba_topology2.src.camera_state``:
 3. ``camera_state_from_dict`` validates every field strictly.
 4. ``apply_camera_state`` writes a snapshot back onto a camera.
 5. ``rebase_camera_state`` translates a snapshot onto another nucleus.
+6. ``atom_frame_bounds`` / ``frame_camera_on_atom`` frame the camera on ONE
+   atom, so a distant overlay prop cannot move the orbit centre.
 
 A ``vtkCamera`` can be created and read without an OpenGL context, so these
 tests run headless.
@@ -18,16 +20,25 @@ import dataclasses
 import math
 
 import pytest
-from vtkmodules.vtkRenderingCore import vtkCamera
+from vtkmodules.vtkFiltersSources import vtkSphereSource
+from vtkmodules.vtkRenderingCore import (
+    vtkActor,
+    vtkCamera,
+    vtkPolyDataMapper,
+    vtkRenderer,
+)
 
 from gba_topology2.src.camera_state import (
     CAMERA_STATE_KEYS,
+    DEFAULT_ATOM_FRAME_MARGIN,
     CameraState,
     apply_camera_state,
+    atom_frame_bounds,
     camera_reference_center,
     camera_section_to_dict,
     camera_state_from_dict,
     capture_camera_state,
+    frame_camera_on_atom,
     rebase_camera_state,
 )
 
@@ -288,3 +299,143 @@ def test_camera_state_is_immutable() -> None:
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         state.parallel_scale = 5.0  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Framing the camera on one atom
+#
+# ``vtkRenderer.ResetCamera()`` with no arguments frames on the bounds of
+# EVERY visible prop. The sphere viewer keeps dozens of overlay props in the
+# scene, so a plain reset moves the focal point away from the nucleus -- and
+# the focal point is the point the trackball rotates about. The operator sees
+# the atom swing around empty space instead of spinning in place.
+# ---------------------------------------------------------------------------
+
+
+def _sphere_actor(center: tuple[float, float, float], radius: float) -> vtkActor:
+    """Build a low-resolution sphere actor at ``center``.
+
+    Args:
+        center: Sphere centre in world coordinates.
+        radius: Sphere radius.
+
+    Returns:
+        The actor, ready to add to a renderer.
+    """
+    source = vtkSphereSource()
+    source.SetCenter(*center)
+    source.SetRadius(radius)
+    source.SetThetaResolution(6)
+    source.SetPhiResolution(6)
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputConnection(source.GetOutputPort())
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    return actor
+
+
+def test_atom_frame_bounds_is_a_cube_centred_on_the_nucleus() -> None:
+    """The framing box is centred on the atom and scales with its radius."""
+    bounds = atom_frame_bounds((2.0, -3.0, 0.5), 0.4)
+
+    assert bounds == (
+        2.0 - 0.4 * DEFAULT_ATOM_FRAME_MARGIN,
+        2.0 + 0.4 * DEFAULT_ATOM_FRAME_MARGIN,
+        -3.0 - 0.4 * DEFAULT_ATOM_FRAME_MARGIN,
+        -3.0 + 0.4 * DEFAULT_ATOM_FRAME_MARGIN,
+        0.5 - 0.4 * DEFAULT_ATOM_FRAME_MARGIN,
+        0.5 + 0.4 * DEFAULT_ATOM_FRAME_MARGIN,
+    )
+
+
+def test_atom_frame_bounds_accepts_an_explicit_margin() -> None:
+    """A caller can widen the box to leave room for rings on the sphere."""
+    tight = atom_frame_bounds((0.0, 0.0, 0.0), 1.0, margin=1.0)
+    wide = atom_frame_bounds((0.0, 0.0, 0.0), 1.0, margin=2.0)
+
+    assert tight == (-1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    assert wide == (-2.0, 2.0, -2.0, 2.0, -2.0, 2.0)
+
+
+def test_atom_frame_bounds_falls_back_on_a_non_positive_margin() -> None:
+    """A zero/negative margin would frame a point and divide by ~zero."""
+    assert atom_frame_bounds((0.0, 0.0, 0.0), 1.0, margin=0.0) == atom_frame_bounds(
+        (0.0, 0.0, 0.0), 1.0, margin=DEFAULT_ATOM_FRAME_MARGIN
+    )
+    assert atom_frame_bounds((0.0, 0.0, 0.0), 1.0, margin=-3.0) == atom_frame_bounds(
+        (0.0, 0.0, 0.0), 1.0, margin=DEFAULT_ATOM_FRAME_MARGIN
+    )
+
+
+@pytest.mark.parametrize("radius", [0.0, -0.5])
+def test_atom_frame_bounds_rejects_a_non_positive_radius(radius: float) -> None:
+    """A zero radius is a mesh that was never built; framing it is meaningless."""
+    with pytest.raises(ValueError, match="radius must be positive"):
+        atom_frame_bounds((0.0, 0.0, 0.0), radius)
+
+
+def test_frame_camera_on_atom_ignores_a_distant_visible_prop() -> None:
+    """The regression: an overlay far away must not move the orbit centre.
+
+    With a prop at (60, 60, 60) visible, a plain ``ResetCamera()`` puts the
+    focal point on the midpoint of the scene, roughly (31, 32, 30) -- 30 A
+    from the nucleus, which is what makes the atom swing. Framing on the atom
+    keeps the focal point on the nucleus.
+    """
+    nucleus = (2.1873, 4.2641, -0.0018)
+    radius = 0.233
+
+    renderer = vtkRenderer()
+    renderer.AddActor(_sphere_actor(nucleus, radius))
+    far = _sphere_actor((60.0, 60.0, 60.0), 0.1)
+    renderer.AddActor(far)
+
+    renderer.ResetCamera()
+    polluted = renderer.GetActiveCamera().GetFocalPoint()
+    assert max(abs(f - n) for f, n in zip(polluted, nucleus)) > 10.0
+
+    bounds = frame_camera_on_atom(renderer, nucleus, radius)
+    focal = renderer.GetActiveCamera().GetFocalPoint()
+
+    assert bounds == atom_frame_bounds(nucleus, radius)
+    assert max(abs(f - n) for f, n in zip(focal, nucleus)) < 1e-6
+
+
+def test_frame_camera_on_atom_keeps_the_viewing_direction() -> None:
+    """Re-framing moves the target; it must not spin the camera around."""
+    nucleus = (1.5, -2.25, 0.75)
+    renderer = vtkRenderer()
+    renderer.AddActor(_sphere_actor(nucleus, 0.4))
+    camera = renderer.GetActiveCamera()
+    camera.Azimuth(35.0)
+    camera.Elevation(20.0)
+    renderer.ResetCamera()
+
+    def direction() -> tuple[float, float, float]:
+        pos = camera.GetPosition()
+        focal = camera.GetFocalPoint()
+        mag = max(math.dist(pos, focal), 1e-12)
+        return tuple((p - f) / mag for p, f in zip(pos, focal))  # type: ignore[return-value]
+
+    before = direction()
+    frame_camera_on_atom(renderer, nucleus, 0.4)
+    after = direction()
+
+    assert max(abs(a - b) for a, b in zip(after, before)) < 1e-9
+    assert math.dist(camera.GetPosition(), camera.GetFocalPoint()) > 0.4
+
+
+def test_frame_camera_on_atom_sets_a_usable_clipping_range() -> None:
+    """A clipping range sized for the whole molecule clips the atom out."""
+    nucleus = (0.0, 0.0, 0.0)
+    renderer = vtkRenderer()
+    renderer.AddActor(_sphere_actor(nucleus, 0.4))
+    renderer.AddActor(_sphere_actor((60.0, 60.0, 60.0), 0.1))
+    renderer.ResetCamera()
+    wide_far = renderer.GetActiveCamera().GetClippingRange()[1]
+
+    frame_camera_on_atom(renderer, nucleus, 0.4)
+    near, far = renderer.GetActiveCamera().GetClippingRange()
+
+    assert 0.0 < near < far
+    assert far - wide_far < 0.0

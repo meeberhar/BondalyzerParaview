@@ -13,6 +13,13 @@ This module owns the *serialisable* form of that camera:
 - :func:`camera_state_from_dict` reads it back with strict validation,
 - :func:`apply_camera_state` puts it back onto a camera.
 
+It also owns framing the camera on one atom:
+
+- :func:`atom_frame_bounds` builds the box that contains a single atom,
+- :func:`frame_camera_on_atom` frames a renderer on that box, so the orbit
+  centre lands on the nucleus rather than on the average of every visible
+  overlay prop.
+
 Keeping the format here means the viewer never hand-rolls the field list, and
 the round trip can be tested without a browser, a render window or an OpenGL
 context -- a ``vtkCamera`` can be created and read headlessly.
@@ -39,14 +46,23 @@ from typing import Any
 
 __all__ = [
     "CAMERA_STATE_KEYS",
+    "DEFAULT_ATOM_FRAME_MARGIN",
     "CameraState",
     "apply_camera_state",
+    "atom_frame_bounds",
     "camera_reference_center",
     "camera_section_to_dict",
     "camera_state_from_dict",
     "capture_camera_state",
+    "frame_camera_on_atom",
     "rebase_camera_state",
 ]
+
+
+# Half-extent of the framing cube, as a multiple of the atom's sphere radius.
+# 1.15 leaves the sphere filling most of the view without letting an overlay
+# ring that grazes the sphere edge clip out of frame.
+DEFAULT_ATOM_FRAME_MARGIN: float = 1.15
 
 
 # The serialised field names, in a fixed order so the JSON is stable and
@@ -332,3 +348,78 @@ def rebase_camera_state(
         parallel_scale=state.parallel_scale,
         view_angle=state.view_angle,
     )
+
+
+def atom_frame_bounds(
+    center: tuple[float, float, float],
+    radius: float,
+    margin: float = DEFAULT_ATOM_FRAME_MARGIN,
+) -> tuple[float, float, float, float, float, float]:
+    """Axis-aligned box that frames one atom, ignoring everything else.
+
+    ``vtkRenderer.ResetCamera()`` with no arguments frames the camera on the
+    bounds of *every visible prop*. The viewer keeps dozens of overlay props
+    in the scene -- basin rings, connector arcs, probe glyphs -- so a plain
+    reset centres the camera on the average of the atom and those props. The
+    camera's focal point is what the trackball rotates about, so the atom then
+    swings across the screen instead of spinning in place. Framing on this box
+    instead puts the focal point on the nucleus.
+
+    Args:
+        center: The atom's nucleus in world coordinates.
+        radius: The atom's sphere radius in Angstrom.
+        margin: Half-extent of the box as a multiple of ``radius``. Must be
+            positive; a non-positive value is raised to
+            :data:`DEFAULT_ATOM_FRAME_MARGIN`.
+
+    Returns:
+        ``(xmin, xmax, ymin, ymax, zmin, zmax)`` centred on ``center``.
+
+    Raises:
+        ValueError: If ``radius`` is not positive.
+    """
+    if radius <= 0.0:
+        raise ValueError(f"Atom radius must be positive, got {radius}")
+    half = radius * (margin if margin > 0.0 else DEFAULT_ATOM_FRAME_MARGIN)
+    cx, cy, cz = center
+    return (cx - half, cx + half, cy - half, cy + half, cz - half, cz + half)
+
+
+def frame_camera_on_atom(
+    renderer: Any,
+    center: tuple[float, float, float],
+    radius: float,
+    margin: float = DEFAULT_ATOM_FRAME_MARGIN,
+) -> tuple[float, float, float, float, float, float]:
+    """Frame a renderer's camera on one atom, leaving other props out of it.
+
+    The camera keeps its viewing direction and roll; only its target and
+    distance change. The clipping range is reset against the same box, so the
+    atom is neither clipped by a near plane derived from a distant overlay nor
+    lost in a far plane sized for the whole molecule.
+
+    Framing on the atom rather than on the scene is also what fixes the orbit
+    pivot. ``vtkInteractorStyleTrackballCamera`` rotates the camera about its
+    focal point, and an argument-free ``vtkRenderer.ResetCamera`` puts that
+    focal point at the centre of the bounds of *every* visible prop -- so a
+    single overlay far from the atom makes the atom swing around a distant
+    point when the operator drags. Bounding the reset to the atom's own sphere
+    keeps the focal point, and therefore the pivot, on the nucleus.
+
+    Args:
+        renderer: The ``vtkRenderer`` whose active camera to frame.
+        center: The atom's nucleus in world coordinates.
+        radius: The atom's sphere radius in Angstrom.
+        margin: Half-extent of the framing box as a multiple of ``radius``.
+
+    Returns:
+        The bounds the camera was framed on, for callers that want to reuse
+        them (e.g. to render an overlay against the same box).
+
+    Raises:
+        ValueError: If ``radius`` is not positive.
+    """
+    bounds = atom_frame_bounds(center, radius, margin)
+    renderer.ResetCamera(*bounds)
+    renderer.ResetCameraClippingRange(*bounds)
+    return bounds
