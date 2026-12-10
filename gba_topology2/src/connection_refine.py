@@ -45,6 +45,30 @@ completion, not a measurement -- the field between the tips is not integrated --
 and its length is published as ``gap_deg`` so a connection carried mostly by a
 straight leg is visible as exactly that.
 
+What a refusal looks like
+-------------------------
+Five verdicts come back from :func:`refine_connection`, and one of them is easy
+to mistake for success. When the seed aims off-target, both legs are traced,
+neither arrives, and the tips never aim at each other, the connection is NOT
+lost: a great circle is drawn in the field's place, with
+``method="geodesic"`` and ``status="no_meet:<a>/<b>"``. That is a REFUSAL, and
+it is the field saying it could not find the separatrix -- typically
+``stalled`` (the gradient flattened) or ``budget`` (the leg ran out of pitches).
+
+It shares ``method`` with the gate's geodesics, which aimed true and are drawn
+on purpose, so the two are told apart by :attr:`RefinedConnection.is_geodesic_fallback`.
+For a while the viewer used that flag to HIDE refusals, and that is precisely how
+a complete connection matrix came to look like an incomplete boundary: on
+``arwen.plt`` atom 4 the field refused 4 of 24 descent connections and 1 of 24
+ascent ones, and with the switch off those connections were simply absent, with
+no warning in the summary. They are now drawn in grey and named by
+:func:`refinement_coverage` and by :func:`summarize_refined`.
+
+The other quiet verdict is ``met`` with a long closing leg. The meeting test asks
+the tips to AIM at each other; it says nothing about distance. A 48.9 deg closing
+leg (``SAD_6015[1] -> E-MIN_MC1``) is a straight line, not a traced path, and
+:func:`refinement_coverage` reports it as a BRIDGE above ``BRIDGE_WARN_DEG``.
+
 What this module deliberately is not
 ------------------------------------
 Not a smoother (level 2). Not a repairer of a crossed connection matrix --
@@ -82,11 +106,13 @@ from gba_topology2.src.sphere_frame import (
 __all__ = [
     "AIM_GATE_DEG",
     "ARRIVAL_MARGIN_PITCH",
+    "BRIDGE_WARN_DEG",
     "MEETING_TOL_DEG",
     "METHODS",
     "RefinedConnection",
     "refine_connection",
     "refine_connections",
+    "refinement_coverage",
     "summarize_refined",
 ]
 
@@ -164,6 +190,17 @@ _LEG_BUDGET_PITCH = 200.0
 #: a target converge by construction. That is the field, not the tracer, and it
 #: is level 2's to smooth.
 ARRIVAL_MARGIN_PITCH = 3.0
+
+#: Closing-leg length above which a ``met`` connection is a bridge, not a meeting.
+#:
+#: The meeting test asks the two tips to AIM at each other; it says nothing about
+#: how far apart they are. On arwen.plt atom 4 the two legs met with a 48.9 deg
+#: straight leg between them (SAD_6015[1] -> E-MIN_MC1) and a 50.8 deg one on the
+#: ascent side -- a path that is nearly half great circle, drawn in the field's
+#: colours, on a basin the operator then reads as "does not connect". A traced
+#: arrival leaves a completion of 6-13 deg on that dataset, so a gap of twice that
+#: is the field reporting that it never found the separatrix.
+BRIDGE_WARN_DEG = 25.0
 
 #: The five verdicts a connection can come back with.
 METHODS: tuple[str, ...] = (
@@ -928,6 +965,25 @@ def summarize_refined(
             f"{worst.gap_deg:.1f} deg ({worst.saddle_id}[{worst.branch_index}]"
             f"->{worst.target_id})"
         )
+    # The fallbacks. These are the connections the FIELD refused: the seed aimed
+    # off-target, both legs were traced, neither arrived and the tips never met,
+    # so a great circle is drawn in the field's place. They are NOT the gate's
+    # geodesics (those aimed true and are drawn on purpose), and until now they
+    # were the one verdict with no warning -- `unrefined` warns, `met` warns, and
+    # a no_meet connection simply vanished from the screen when the fallback
+    # switch was off. On arwen.plt atom 4 that hid 4 of 24 descent connections,
+    # and the operator's words were "the boundaries are incomplete".
+    fallbacks = [r for r in refined if r.is_geodesic_fallback]
+    if fallbacks:
+        warnings.append(
+            f"{len(fallbacks)} connection(s) could NOT be traced and are drawn as "
+            "great circles ONLY (hidden when great-circle fallbacks are off): "
+            + ", ".join(
+                f"{r.saddle_id}[{r.branch_index}]->{r.target_id} ({r.status})"
+                for r in fallbacks[:8]
+            )
+            + (f" ... {len(fallbacks) - 8} more" if len(fallbacks) > 8 else "")
+        )
     return {
         "on": True,
         "n_refined": len(refined),
@@ -939,5 +995,98 @@ def summarize_refined(
         "median_curvature_ratio": ratios[len(ratios) // 2] if ratios else 1.0,
         "max_curvature_ratio": ratios[-1] if ratios else 1.0,
         "max_gap_deg": gaps[0] if gaps else 0.0,
+        "n_geodesic_gate": sum(
+            1 for r in refined if r.method == "geodesic" and not r.is_geodesic_fallback
+        ),
+        "n_geodesic_fallback": len([r for r in refined if r.is_geodesic_fallback]),
+        "fallback_labels": [r.label for r in refined if r.is_geodesic_fallback],
         "warnings": warnings,
+    }
+
+
+def refinement_coverage(
+    refined: Sequence[RefinedConnection],
+    *,
+    edges: Sequence[Any],
+) -> dict[str, Any]:
+    """Check the refined paths against the CONNECTION MATRIX.
+
+    Step 3's ring chaining is checked against the matrix: every connection must
+    appear in a ring, and the ones that do not are named. Step 4 had no such
+    check, and that is the asymmetry the operator found -- "when I look at Show
+    all maximum connections the graph is complete ... however when I look at
+    refine maximum boundaries the boundaries are incomplete".
+
+    The two views are complete in different senses, and only one of them is
+    checked. "Show all connections" draws the matrix, so it is complete by
+    construction. Refinement takes each matrix ``1`` as given and asks the FIELD
+    where the separatrix goes; when the field refuses, the connection is drawn as
+    a great circle, and with the fallback switch off it is drawn at all. So the
+    refined view can be a strict subset of a matrix that the other switch just
+    showed in full, and nothing said so.
+
+    This is that check. It answers, for one polarity:
+
+    * how many matrix connections have NO refined row at all (a branch whose
+      saddle or target was missing from the CP table -- a skip, not a failure);
+    * how many are drawn only as a great circle because the field refused, i.e.
+      are INVISIBLE while great-circle fallbacks are off;
+    * how many are closed by a straight bridge longer than ``bridge_warn_deg``,
+      which is a connection the field met in name and not in fact;
+    * which TARGETS have no connection that the field actually traced.
+
+    Args:
+        refined: The refined connections of one kind.
+        edges: The matrix for that kind, as
+            :func:`connection_loops.connection_edges` returns it.
+
+    Returns:
+        JSON-safe dict: ``n_connections``, ``n_refined``, ``n_skipped``,
+        ``missing_labels``, ``n_traced_or_met``, ``n_geodesic_gate``,
+        ``n_geodesic_fallback``, ``n_bridge_long``, ``bridge_labels``,
+        ``n_invisible_without_fallbacks``, ``invisible_labels``,
+        ``targets_total``, ``targets_traced``, ``targets_untraced``.
+    """
+    by_label = {c.label: c for c in refined}
+    missing: list[str] = []
+    traced_targets: set[str] = set()
+    fallback: list[str] = []
+    long_bridge: list[str] = []
+    targets: set[str] = set()
+    n_gate = 0
+    for e in edges:
+        label = getattr(e, "edge_id", "")
+        target = str(getattr(e, "target_id", ""))
+        targets.add(target)
+        conn = by_label.get(label)
+        if conn is None:
+            missing.append(label)
+            continue
+        if conn.is_traced:
+            traced_targets.add(target)
+        if conn.is_geodesic_fallback:
+            fallback.append(label)
+        elif conn.method == "geodesic":
+            n_gate += 1
+        if conn.method == "met" and conn.gap_deg > BRIDGE_WARN_DEG:
+            long_bridge.append(label)
+    return {
+        "n_connections": len(edges),
+        "n_refined": len(refined),
+        "n_skipped": len(missing),
+        "missing_labels": missing,
+        # NOT the same as summarize_refined's ``n_traced``, which counts the
+        # ``traced`` method only. This counts is_traced -- anything the field drew
+        # any part of, ``met`` included -- because the question here is "is this
+        # target covered by a path the field carried", and a meeting covers it.
+        "n_traced_or_met": sum(1 for c in refined if c.is_traced),
+        "n_geodesic_gate": n_gate,
+        "n_geodesic_fallback": len(fallback),
+        "n_bridge_long": len(long_bridge),
+        "bridge_labels": long_bridge,
+        "n_invisible_without_fallbacks": len(fallback),
+        "invisible_labels": fallback,
+        "targets_total": len(targets),
+        "targets_traced": len(traced_targets),
+        "targets_untraced": sorted(targets - traced_targets),
     }

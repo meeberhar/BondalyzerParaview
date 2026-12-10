@@ -1,0 +1,826 @@
+{
+ "_provenance": "Replay of the operator's viewer snapshot arwen_atom4_20261210T030326Z_params.json (atom C4 of ../Data/PLT/arwen.plt) through `uv run python gba_topology2/diagnose_params.py <snapshot> --only refine`. `matrix` is the 48-row connection matrix (the Step 3 vertex-target table: one row per saddle branch, the target the vertex designates, and cross_track_deg the aim angle the Step 4 gate is applied to). `verdicts` is what Step 4's tracer said about each of those connections: method is the verdict, status the tracer's own word, gap_deg the closing leg. It is the evidence that a COMPLETE matrix yields an INCOMPLETE picture: 5 rows are method=geodesic with a no_meet status (the field refused, a great circle stands in, and the fallback switch hides it), and 2 rows met across a ~49-51 deg straight bridge. Floats rounded to 4 dp; the snapshot's absolute .plt path and the arc point lists are deliberately excluded.",
+ "aim_gate_deg": 5.0,
+ "atom_number": 4,
+ "bridge_warn_deg": 25.0,
+ "matrix": [
+  {
+   "branch_index": 0,
+   "cross_track_deg": 8.032,
+   "kind": "ascent",
+   "saddle_id": "SAD_108",
+   "status": "unique",
+   "target_id": "MAX_919"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 8.1501,
+   "kind": "ascent",
+   "saddle_id": "SAD_108",
+   "status": "unique",
+   "target_id": "E-MAX_MC6"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 8.7308,
+   "kind": "descent",
+   "saddle_id": "SAD_108",
+   "status": "unique",
+   "target_id": "MIN_1928"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 24.9822,
+   "kind": "descent",
+   "saddle_id": "SAD_108",
+   "status": "unique",
+   "target_id": "MIN_2133"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -11.4726,
+   "kind": "ascent",
+   "saddle_id": "SAD_2312",
+   "status": "unique",
+   "target_id": "MAX_5347"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 2.0604,
+   "kind": "ascent",
+   "saddle_id": "SAD_2312",
+   "status": "unique",
+   "target_id": "MAX_919"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 3.5961,
+   "kind": "descent",
+   "saddle_id": "SAD_2312",
+   "status": "unique",
+   "target_id": "E-MIN_MC3"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -10.4436,
+   "kind": "descent",
+   "saddle_id": "SAD_2312",
+   "status": "unique",
+   "target_id": "MIN_2133"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 0.3525,
+   "kind": "ascent",
+   "saddle_id": "SAD_2887",
+   "status": "unique",
+   "target_id": "MAX_4957"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -12.1137,
+   "kind": "ascent",
+   "saddle_id": "SAD_2887",
+   "status": "unique",
+   "target_id": "E-MAX_MC6"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -9.7526,
+   "kind": "descent",
+   "saddle_id": "SAD_2887",
+   "status": "unique",
+   "target_id": "E-MIN_MC1"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -8.0297,
+   "kind": "descent",
+   "saddle_id": "SAD_2887",
+   "status": "unique",
+   "target_id": "MIN_2133"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 6.6135,
+   "kind": "ascent",
+   "saddle_id": "SAD_6015",
+   "status": "unique",
+   "target_id": "E-MAX_MS11"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -1.111,
+   "kind": "ascent",
+   "saddle_id": "SAD_6015",
+   "status": "unique",
+   "target_id": "MAX_4957"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 3.3063,
+   "kind": "descent",
+   "saddle_id": "SAD_6015",
+   "status": "unique",
+   "target_id": "MIN_6717"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -5.5445,
+   "kind": "descent",
+   "saddle_id": "SAD_6015",
+   "status": "unique",
+   "target_id": "E-MIN_MC1"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 23.9171,
+   "kind": "ascent",
+   "saddle_id": "SAD_6144",
+   "status": "unique",
+   "target_id": "E-MAX_MS11"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -4.1643,
+   "kind": "ascent",
+   "saddle_id": "SAD_6144",
+   "status": "unique",
+   "target_id": "MAX_5084"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 25.0626,
+   "kind": "descent",
+   "saddle_id": "SAD_6144",
+   "status": "unique",
+   "target_id": "MIN_8457"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 3.1982,
+   "kind": "descent",
+   "saddle_id": "SAD_6144",
+   "status": "unique",
+   "target_id": "E-MIN_MC1"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 6.9,
+   "kind": "ascent",
+   "saddle_id": "SAD_8543",
+   "status": "unique",
+   "target_id": "MAX_9508"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 6.8006,
+   "kind": "ascent",
+   "saddle_id": "SAD_8543",
+   "status": "unique",
+   "target_id": "MAX_5347"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -18.9968,
+   "kind": "descent",
+   "saddle_id": "SAD_8543",
+   "status": "unique",
+   "target_id": "MIN_6717"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 18.678,
+   "kind": "descent",
+   "saddle_id": "SAD_8543",
+   "status": "unique",
+   "target_id": "E-MIN_MC3"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -3.028,
+   "kind": "ascent",
+   "saddle_id": "SAD_8569",
+   "status": "unique",
+   "target_id": "MAX_9508"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -1.2777,
+   "kind": "ascent",
+   "saddle_id": "SAD_8569",
+   "status": "unique",
+   "target_id": "MAX_5401"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 9.4428,
+   "kind": "descent",
+   "saddle_id": "SAD_8569",
+   "status": "unique",
+   "target_id": "MIN_8457"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -8.4504,
+   "kind": "descent",
+   "saddle_id": "SAD_8569",
+   "status": "unique",
+   "target_id": "E-MIN_MC3"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 1.5835,
+   "kind": "ascent",
+   "saddle_id": "SAD_9942",
+   "status": "unique",
+   "target_id": "MAX_9508"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 8.0911,
+   "kind": "ascent",
+   "saddle_id": "SAD_9942",
+   "status": "unique",
+   "target_id": "E-MAX_MS11"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -15.592,
+   "kind": "descent",
+   "saddle_id": "SAD_9942",
+   "status": "unique",
+   "target_id": "MIN_8457"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 35.0181,
+   "kind": "descent",
+   "saddle_id": "SAD_9942",
+   "status": "unique",
+   "target_id": "MIN_6717"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -6.8495,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC4",
+   "status": "unique",
+   "target_id": "MAX_4957"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 9.8802,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC4",
+   "status": "unique",
+   "target_id": "MAX_5347"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 1.4489,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC4",
+   "status": "unique",
+   "target_id": "MIN_6717"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 3.1879,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC4",
+   "status": "unique",
+   "target_id": "MIN_2133"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -6.4392,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC7",
+   "status": "unique",
+   "target_id": "MAX_5401"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -0.0591,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC7",
+   "status": "unique",
+   "target_id": "MAX_919"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -0.7641,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC7",
+   "status": "unique",
+   "target_id": "E-MIN_MC3"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -8.5594,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC7",
+   "status": "unique",
+   "target_id": "MIN_1928"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": -10.3833,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC8",
+   "status": "unique",
+   "target_id": "MAX_5084"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -3.7238,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC8",
+   "status": "unique",
+   "target_id": "E-MAX_MC6"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 8.2247,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC8",
+   "status": "unique",
+   "target_id": "E-MIN_MC1"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": -3.8241,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC8",
+   "status": "unique",
+   "target_id": "MIN_1928"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 0.2461,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC9",
+   "status": "unique",
+   "target_id": "E-MAX_MS11"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 6.6796,
+   "kind": "ascent",
+   "saddle_id": "E-SAD_MC9",
+   "status": "unique",
+   "target_id": "MAX_5401"
+  },
+  {
+   "branch_index": 0,
+   "cross_track_deg": 1.1041,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC9",
+   "status": "unique",
+   "target_id": "MIN_8457"
+  },
+  {
+   "branch_index": 1,
+   "cross_track_deg": 36.2177,
+   "kind": "descent",
+   "saddle_id": "E-SAD_MC9",
+   "status": "unique",
+   "target_id": "MIN_1928"
+  }
+ ],
+ "verdicts": [
+  {
+   "arc_length_deg": 3.3925,
+   "gap_deg": 7.2812,
+   "great_circle_deg": 51.0141,
+   "kind": "descent",
+   "label": "SAD_108[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 3.9115,
+   "gap_deg": 8.8001,
+   "great_circle_deg": 53.9123,
+   "kind": "descent",
+   "label": "SAD_108[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.7929,
+   "gap_deg": 0.0,
+   "great_circle_deg": 41.3462,
+   "kind": "descent",
+   "label": "SAD_2312[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 3.9584,
+   "gap_deg": 7.7484,
+   "great_circle_deg": 62.1089,
+   "kind": "descent",
+   "label": "SAD_2312[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 1.4885,
+   "gap_deg": 0.0,
+   "great_circle_deg": 30.8362,
+   "kind": "descent",
+   "label": "SAD_2887[0]",
+   "method": "geodesic",
+   "status": "no_meet:stalled/stalled"
+  },
+  {
+   "arc_length_deg": 0.7763,
+   "gap_deg": 7.3199,
+   "great_circle_deg": 31.5034,
+   "kind": "descent",
+   "label": "SAD_2887[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 1.7057,
+   "gap_deg": 0.0,
+   "great_circle_deg": 32.3324,
+   "kind": "descent",
+   "label": "SAD_6015[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 3.937,
+   "gap_deg": 48.9363,
+   "great_circle_deg": 51.1458,
+   "kind": "descent",
+   "label": "SAD_6015[1]",
+   "method": "met",
+   "status": "met"
+  },
+  {
+   "arc_length_deg": 4.0575,
+   "gap_deg": 0.0,
+   "great_circle_deg": 56.9751,
+   "kind": "descent",
+   "label": "SAD_6144[0]",
+   "method": "geodesic",
+   "status": "no_meet:budget/stalled"
+  },
+  {
+   "arc_length_deg": 4.2958,
+   "gap_deg": 0.0,
+   "great_circle_deg": 61.9275,
+   "kind": "descent",
+   "label": "SAD_6144[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 4.0715,
+   "gap_deg": 7.9512,
+   "great_circle_deg": 53.2666,
+   "kind": "descent",
+   "label": "SAD_8543[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 4.0557,
+   "gap_deg": 9.2932,
+   "great_circle_deg": 58.1408,
+   "kind": "descent",
+   "label": "SAD_8543[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 1.353,
+   "gap_deg": 7.197,
+   "great_circle_deg": 33.9477,
+   "kind": "descent",
+   "label": "SAD_8569[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.1072,
+   "gap_deg": 8.7591,
+   "great_circle_deg": 52.9196,
+   "kind": "descent",
+   "label": "SAD_8569[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 3.8468,
+   "gap_deg": 7.9788,
+   "great_circle_deg": 49.4535,
+   "kind": "descent",
+   "label": "SAD_9942[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 5.1333,
+   "gap_deg": 0.0,
+   "great_circle_deg": 70.1575,
+   "kind": "descent",
+   "label": "SAD_9942[1]",
+   "method": "geodesic",
+   "status": "no_meet:stalled/stalled"
+  },
+  {
+   "arc_length_deg": 1.1213,
+   "gap_deg": 0.0,
+   "great_circle_deg": 17.3308,
+   "kind": "descent",
+   "label": "E-SAD_MC4[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 2.6732,
+   "gap_deg": 0.0,
+   "great_circle_deg": 36.9311,
+   "kind": "descent",
+   "label": "E-SAD_MC4[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 3.1254,
+   "gap_deg": 0.0,
+   "great_circle_deg": 43.529,
+   "kind": "descent",
+   "label": "E-SAD_MC7[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 2.1417,
+   "gap_deg": 7.2811,
+   "great_circle_deg": 56.1513,
+   "kind": "descent",
+   "label": "E-SAD_MC7[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 3.0856,
+   "gap_deg": 11.5285,
+   "great_circle_deg": 39.0101,
+   "kind": "descent",
+   "label": "E-SAD_MC8[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.7217,
+   "gap_deg": 0.0,
+   "great_circle_deg": 38.7902,
+   "kind": "descent",
+   "label": "E-SAD_MC8[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 1.4256,
+   "gap_deg": 0.0,
+   "great_circle_deg": 18.505,
+   "kind": "descent",
+   "label": "E-SAD_MC9[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 4.6085,
+   "gap_deg": 0.0,
+   "great_circle_deg": 65.1086,
+   "kind": "descent",
+   "label": "E-SAD_MC9[1]",
+   "method": "geodesic",
+   "status": "no_meet:stalled/stalled"
+  },
+  {
+   "arc_length_deg": 2.8342,
+   "gap_deg": 7.1957,
+   "great_circle_deg": 47.1167,
+   "kind": "ascent",
+   "label": "SAD_108[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 0.8314,
+   "gap_deg": 8.5754,
+   "great_circle_deg": 19.0254,
+   "kind": "ascent",
+   "label": "SAD_108[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 3.1211,
+   "gap_deg": 7.9108,
+   "great_circle_deg": 44.3373,
+   "kind": "ascent",
+   "label": "SAD_2312[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 1.9508,
+   "gap_deg": 0.0,
+   "great_circle_deg": 28.7107,
+   "kind": "ascent",
+   "label": "SAD_2312[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 1.9992,
+   "gap_deg": 0.0,
+   "great_circle_deg": 25.9322,
+   "kind": "ascent",
+   "label": "SAD_2887[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 3.4757,
+   "gap_deg": 10.5075,
+   "great_circle_deg": 45.1045,
+   "kind": "ascent",
+   "label": "SAD_2887[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 3.7028,
+   "gap_deg": 12.4948,
+   "great_circle_deg": 57.9698,
+   "kind": "ascent",
+   "label": "SAD_6015[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 0.708,
+   "gap_deg": 0.0,
+   "great_circle_deg": 12.6597,
+   "kind": "ascent",
+   "label": "SAD_6015[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 4.0409,
+   "gap_deg": 12.2472,
+   "great_circle_deg": 49.5726,
+   "kind": "ascent",
+   "label": "SAD_6144[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 0.9794,
+   "gap_deg": 0.0,
+   "great_circle_deg": 13.4918,
+   "kind": "ascent",
+   "label": "SAD_6144[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 1.6559,
+   "gap_deg": 7.4933,
+   "great_circle_deg": 29.3082,
+   "kind": "ascent",
+   "label": "SAD_8543[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.3948,
+   "gap_deg": 6.8768,
+   "great_circle_deg": 42.3583,
+   "kind": "ascent",
+   "label": "SAD_8543[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.0762,
+   "gap_deg": 0.0,
+   "great_circle_deg": 26.8035,
+   "kind": "ascent",
+   "label": "SAD_8569[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 3.4427,
+   "gap_deg": 0.0,
+   "great_circle_deg": 44.8631,
+   "kind": "ascent",
+   "label": "SAD_8569[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 0.6649,
+   "gap_deg": 0.0,
+   "great_circle_deg": 14.7028,
+   "kind": "ascent",
+   "label": "SAD_9942[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 2.9861,
+   "gap_deg": 50.7837,
+   "great_circle_deg": 52.975,
+   "kind": "ascent",
+   "label": "SAD_9942[1]",
+   "method": "met",
+   "status": "met"
+  },
+  {
+   "arc_length_deg": 1.3233,
+   "gap_deg": 7.1966,
+   "great_circle_deg": 29.2392,
+   "kind": "ascent",
+   "label": "E-SAD_MC4[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.6161,
+   "gap_deg": 8.2766,
+   "great_circle_deg": 43.8556,
+   "kind": "ascent",
+   "label": "E-SAD_MC4[1]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 2.5705,
+   "gap_deg": 0.0,
+   "great_circle_deg": 49.6818,
+   "kind": "ascent",
+   "label": "E-SAD_MC7[0]",
+   "method": "geodesic",
+   "status": "no_meet:budget/stalled"
+  },
+  {
+   "arc_length_deg": 1.686,
+   "gap_deg": 0.0,
+   "great_circle_deg": 24.4408,
+   "kind": "ascent",
+   "label": "E-SAD_MC7[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 2.7142,
+   "gap_deg": 7.1808,
+   "great_circle_deg": 39.1433,
+   "kind": "ascent",
+   "label": "E-SAD_MC8[0]",
+   "method": "traced",
+   "status": "arrived"
+  },
+  {
+   "arc_length_deg": 1.4368,
+   "gap_deg": 0.0,
+   "great_circle_deg": 32.6944,
+   "kind": "ascent",
+   "label": "E-SAD_MC8[1]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 5.0014,
+   "gap_deg": 0.0,
+   "great_circle_deg": 65.3918,
+   "kind": "ascent",
+   "label": "E-SAD_MC9[0]",
+   "method": "geodesic",
+   "status": "geodesic"
+  },
+  {
+   "arc_length_deg": 1.4774,
+   "gap_deg": 7.6571,
+   "great_circle_deg": 42.6039,
+   "kind": "ascent",
+   "label": "E-SAD_MC9[1]",
+   "method": "traced",
+   "status": "arrived"
+  }
+ ]
+}

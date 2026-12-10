@@ -1081,10 +1081,20 @@ class TestRefineStage:
         from gba_topology2.src.connection_smooth import summarize_smoothed
 
         ctx = self._run()
-        assert ctx.refine_stats == {
-            k: summarize_refined(v, n_branches=len(v))
-            for k, v in ctx.refined_connections.items()
-        }
+        # The stage adds `coverage` on top of the summariser's verdicts, so the
+        # comparison is made with that key split out: the point of the test is
+        # that the shared keys carry the viewer's names, and the coverage is the
+        # stage's own contribution (checked by the next assertion).
+        for kind, stats in ctx.refine_stats.items():
+            assert "coverage" in stats
+            paths = ctx.refined_connections[kind]
+            assert {k: v for k, v in stats.items() if k != "coverage"} == (
+                summarize_refined(paths, n_branches=len(paths))
+            )
+        assert all(
+            s["coverage"]["n_connections"] == len(ctx.refined_connections[k])
+            for k, s in ctx.refine_stats.items()
+        )
         assert ctx.smooth_stats == {
             k: summarize_smoothed(v) for k, v in ctx.smoothed_connections.items()
         }

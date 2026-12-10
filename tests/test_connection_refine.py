@@ -22,8 +22,11 @@ Three behaviours matter most:
 
 from __future__ import annotations
 
+import json
 import math
+import pathlib
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -31,6 +34,7 @@ import pytest
 
 from gba_topology2.src.connection_refine import (
     AIM_GATE_DEG,
+    BRIDGE_WARN_DEG,
     MEETING_TOL_DEG,
     METHODS,
     RefinedConnection,
@@ -40,6 +44,7 @@ from gba_topology2.src.connection_refine import (
     _trace_leg,
     refine_connection,
     refine_connections,
+    refinement_coverage,
     summarize_refined,
 )
 
@@ -836,3 +841,321 @@ class TestSummarize:
             "S", "T", "descent", 0, "traced", arc_length_deg=5.0, great_circle_deg=0.0
         )
         assert r.curvature_ratio == 1.0
+
+
+# --------------------------------------------------------------------------
+# refinement_coverage: Step 4 checked against the connection matrix.
+# --------------------------------------------------------------------------
+
+
+class _Edge:
+    """The two fields of a ConnectionEdge the coverage check reads."""
+
+    def __init__(self, saddle_id: str, target_id: str, branch_index: int = 0) -> None:
+        self.edge_id = f"{saddle_id}[{branch_index}]"
+        self.target_id = target_id
+
+
+def _conn(
+    saddle_id: str = "SAD_1",
+    target_id: str = "MIN_1",
+    branch_index: int = 0,
+    method: str = "traced",
+    status: str = "arrived",
+    gap_deg: float = 0.0,
+    kind: str = "descent",
+) -> RefinedConnection:
+    return RefinedConnection(
+        saddle_id=saddle_id,
+        target_id=target_id,
+        kind=kind,
+        branch_index=branch_index,
+        method=method,
+        status=status,
+        gap_deg=gap_deg,
+    )
+
+
+class TestRefinementCoverage:
+    def test_a_fully_traced_group_is_clean(self) -> None:
+        edges = [_Edge("SAD_1", "MIN_1"), _Edge("SAD_1", "MIN_2", 1)]
+        refined = [
+            _conn("SAD_1", "MIN_1"),
+            _conn("SAD_1", "MIN_2", 1),
+        ]
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["n_connections"] == 2
+        assert cov["n_skipped"] == 0
+        assert cov["n_invisible_without_fallbacks"] == 0
+        assert cov["n_bridge_long"] == 0
+        assert cov["targets_untraced"] == []
+        assert cov["targets_total"] == 2
+        assert cov["targets_traced"] == 2
+
+    def test_a_branch_absent_from_the_refined_set_is_a_named_skip(self) -> None:
+        # refine_connections SKIPS a branch whose saddle or target is missing from
+        # the CP table. The connection is then in the matrix and in no refined row
+        # at all -- a hole in the boundary that is not the field's fault and must
+        # not be counted as a refusal.
+        edges = [_Edge("SAD_1", "MIN_1"), _Edge("SAD_9", "MIN_2")]
+        cov = refinement_coverage([_conn("SAD_1", "MIN_1")], edges=edges)
+        assert cov["n_skipped"] == 1
+        assert cov["missing_labels"] == ["SAD_9[0]"]
+
+    def test_a_field_refusal_is_named_and_counted_as_invisible(self) -> None:
+        # The arwen.plt atom 4 case: the seed aimed off-target, both legs stalled,
+        # and the great circle that stands in is hidden by default.
+        edges = [_Edge("SAD_2887", "E-MIN_MC1"), _Edge("SAD_1", "MIN_2", 1)]
+        refined = [
+            _conn(
+                "SAD_2887",
+                "E-MIN_MC1",
+                method="geodesic",
+                status="no_meet:stalled/stalled",
+            ),
+            _conn("SAD_1", "MIN_2", 1),
+        ]
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["n_geodesic_fallback"] == 1
+        assert cov["n_invisible_without_fallbacks"] == 1
+        assert cov["invisible_labels"] == ["SAD_2887[0]"]
+        # A refusal is not a trace, so its target is not covered by a traced path.
+        assert cov["targets_untraced"] == ["E-MIN_MC1"]
+
+    def test_a_gate_passed_geodesic_is_not_a_refusal(self) -> None:
+        # The regression that made "Refine Minimum Boundaries" draw nothing on
+        # Pd_5k_rotated_system: every ascent seed aims at its minimum, so every
+        # row is method="geodesic" with status="geodesic".
+        edges = [_Edge("SAD_1", "MIN_1")]
+        refined = [_conn("SAD_1", "MIN_1", method="geodesic", status="geodesic")]
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["n_geodesic_fallback"] == 0
+        assert cov["n_geodesic_gate"] == 1
+        assert cov["n_invisible_without_fallbacks"] == 0
+        assert cov["targets_traced"] == 0
+
+    def test_a_long_closing_leg_is_a_bridge(self) -> None:
+        # arwen atom 4: SAD_6015[1] -> E-MIN_MC1 "met" with a 48.9 deg straight leg.
+        edges = [_Edge("SAD_6015", "E-MIN_MC1")]
+        refined = [
+            _conn("SAD_6015", "E-MIN_MC1", method="met", status="met", gap_deg=48.9)
+        ]
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["n_bridge_long"] == 1
+        assert cov["bridge_labels"] == ["SAD_6015[0]"]
+        # A meeting IS a trace, so the target counts as covered.
+        assert cov["targets_traced"] == 1
+
+    def test_a_short_closing_leg_is_not_a_bridge(self) -> None:
+        edges = [_Edge("SAD_1", "MIN_1")]
+        refined = [_conn("SAD_1", "MIN_1", method="met", status="met", gap_deg=6.0)]
+        assert refinement_coverage(refined, edges=edges)["n_bridge_long"] == 0
+
+    def test_the_bridge_threshold_is_the_documented_one(self) -> None:
+        # A traced arrival leaves a 6-13 deg completion on arwen; the threshold
+        # must sit above that band and well below the 48.9 deg arwen bridge.
+        assert 15.0 < BRIDGE_WARN_DEG < 40.0
+        edges = [_Edge("SAD_1", "MIN_1")]
+        at = [
+            _conn("SAD_1", "MIN_1", method="met", status="met", gap_deg=BRIDGE_WARN_DEG)
+        ]
+        over = [
+            _conn(
+                "SAD_1",
+                "MIN_1",
+                method="met",
+                status="met",
+                gap_deg=BRIDGE_WARN_DEG + 0.1,
+            )
+        ]
+        assert refinement_coverage(at, edges=edges)["n_bridge_long"] == 0
+        assert refinement_coverage(over, edges=edges)["n_bridge_long"] == 1
+
+    def test_an_empty_matrix_is_clean_not_broken(self) -> None:
+        cov = refinement_coverage([], edges=[])
+        assert cov["n_connections"] == 0
+        assert cov["targets_total"] == 0
+        assert cov["targets_untraced"] == []
+
+
+class TestSummarizeNamesRefusals:
+    def test_a_refused_connection_is_warned_about_by_name(self) -> None:
+        # The reporting gap: `unrefined` warned, `met` warned, and a no_meet
+        # fallback -- the verdict that hides a connection -- warned about nothing.
+        refined = [
+            _conn(
+                "SAD_2887",
+                "E-MIN_MC1",
+                method="geodesic",
+                status="no_meet:stalled/stalled",
+            )
+        ]
+        summary = summarize_refined(refined, n_branches=1)
+        assert summary["n_geodesic_fallback"] == 1
+        assert summary["n_geodesic_gate"] == 0
+        assert summary["fallback_labels"] == ["SAD_2887[0]"]
+        text = " ".join(summary["warnings"])
+        assert "SAD_2887[0]->E-MIN_MC1" in text
+        assert "could NOT be traced" in text
+
+    def test_a_gate_passed_geodesic_raises_no_refusal_warning(self) -> None:
+        refined = [_conn(method="geodesic", status="geodesic")]
+        summary = summarize_refined(refined, n_branches=1)
+        assert summary["n_geodesic_fallback"] == 0
+        assert summary["fallback_labels"] == []
+        assert not [w for w in summary["warnings"] if "could NOT be traced" in w]
+
+    def test_many_refusals_are_truncated_not_endless(self) -> None:
+        refined = [
+            _conn(
+                f"SAD_{i}",
+                "MIN_1",
+                i,
+                method="geodesic",
+                status="no_meet:stalled/stalled",
+            )
+            for i in range(12)
+        ]
+        summary = summarize_refined(refined, n_branches=12)
+        assert summary["n_geodesic_fallback"] == 12
+        assert len(summary["fallback_labels"]) == 12
+        text = " ".join(summary["warnings"])
+        assert "4 more" in text
+
+
+# --------------------------------------------------------------------------
+# The operator's snapshot, replayed: a COMPLETE matrix, an INCOMPLETE picture.
+# --------------------------------------------------------------------------
+
+
+_FIXTURE = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "tests"
+    / "fixtures"
+    / "params"
+    / "arwen_atom4_refine_verdicts.json"
+)
+_VERDICTS: dict[str, Any] | None = None
+
+
+def _arwen_atom4_verdicts() -> dict[str, Any]:
+    """The committed replay of arwen atom 4's Step 4 (see the fixture's provenance)."""
+    global _VERDICTS
+    if _VERDICTS is None:
+        _VERDICTS = json.loads(_FIXTURE.read_text())
+    return _VERDICTS
+
+
+def _fixture_group(kind: str) -> tuple[list[_Edge], list[RefinedConnection]]:
+    snap = _arwen_atom4_verdicts()
+    edges = [
+        _Edge(r["saddle_id"], r["target_id"], r["branch_index"])
+        for r in snap["matrix"]
+        if r["kind"] == kind
+    ]
+    refined = [
+        RefinedConnection(
+            saddle_id=r["label"].split("[")[0],
+            target_id="",
+            kind=kind,
+            branch_index=int(r["label"].rsplit("[", 1)[1].rstrip("]")),
+            method=r["method"],
+            status=r["status"],
+            gap_deg=float(r["gap_deg"]),
+        )
+        for r in snap["verdicts"]
+        if r["kind"] == kind
+    ]
+    # The fixture's verdict rows carry the label, not the endpoints; the target is
+    # the matrix's, keyed by that same label, and the coverage check needs it.
+    target_of = {e.edge_id: e.target_id for e in edges}
+    refined = [replace(c, target_id=target_of.get(c.label, "")) for c in refined]
+    return edges, refined
+
+
+class TestArwenAtom4RefineRegression:
+    """The reported defect, on the data that produced it.
+
+    arwen.plt atom 4, snapshot ``arwen_atom4_20261210T030326Z_params.json``:
+    "when I look at Show all maximum connections the graph is complete with a
+    clear boundary and a single maximum in each basin. However when I look at
+    refine maximum boundaries at any level the boundaries are incomplete. For
+    example MC28 does not connect to MC1."
+
+    The matrix IS complete -- 24 connections per polarity, every saddle of degree
+    two, which is why the show-all view is complete. The refinement is not,
+    because the FIELD refused five of the 48 connections: both legs stalled (or
+    ran out of budget), the tips never met, and the great circle standing in for
+    the path was hidden by the fallback switch. Nothing said so.
+    """
+
+    def test_the_matrix_is_complete(self) -> None:
+        snap = _arwen_atom4_verdicts()
+        for kind in ("descent", "ascent"):
+            rows = [r for r in snap["matrix"] if r["kind"] == kind]
+            assert len(rows) == 24
+            by_saddle: dict[str, int] = {}
+            for r in rows:
+                by_saddle[r["saddle_id"]] = by_saddle.get(r["saddle_id"], 0) + 1
+            assert set(by_saddle.values()) == {2}, "every saddle has two branches"
+
+    def test_the_descent_boundary_has_four_named_refusals(self) -> None:
+        edges, refined = _fixture_group("descent")
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["n_connections"] == 24
+        assert cov["n_skipped"] == 0, "no branch was missing from the CP table"
+        assert cov["n_geodesic_fallback"] == 4
+        assert cov["n_invisible_without_fallbacks"] == 4
+        # 11 traced + 1 met: the coverage counts what the FIELD carried, so a
+        # meeting covers its target, and the key is named to say so.
+        assert cov["n_traced_or_met"] == 12
+        assert cov["invisible_labels"] == [
+            "SAD_2887[0]",
+            "SAD_6144[0]",
+            "SAD_9942[1]",
+            "E-SAD_MC9[1]",
+        ]
+        # The operator's first example, verbatim: a saddle that "does not connect"
+        # to the E-MIN_MC1 basin.
+        assert "SAD_2887[0]" in cov["invisible_labels"]
+
+    def test_the_ascent_boundary_has_one_named_refusal(self) -> None:
+        edges, refined = _fixture_group("ascent")
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["n_connections"] == 24
+        assert cov["invisible_labels"] == ["E-SAD_MC7[0]"]
+
+    def test_both_groups_meet_across_a_bridge_the_field_cannot_have_traced(
+        self,
+    ) -> None:
+        edges, refined = _fixture_group("descent")
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["bridge_labels"] == ["SAD_6015[1]"]
+        edges_a, refined_a = _fixture_group("ascent")
+        assert refinement_coverage(refined_a, edges=edges_a)["bridge_labels"] == [
+            "SAD_9942[1]"
+        ]
+
+    def test_the_refusals_are_warned_about_by_name(self) -> None:
+        _, refined = _fixture_group("descent")
+        text = " ".join(summarize_refined(refined, n_branches=24)["warnings"])
+        for label in ("SAD_2887[0]", "SAD_6144[0]", "SAD_9942[1]", "E-SAD_MC9[1]"):
+            assert label in text
+
+    def test_the_gate_is_what_separates_the_two_geodesic_verdicts(self) -> None:
+        # 12 descent rows are method="geodesic"; 8 of them aimed true (<= 5 deg)
+        # and are the gate doing its job. 12 - 8 = 4, which is exactly the number
+        # that vanished from the screen.
+        snap = _arwen_atom4_verdicts()
+        rows = [r for r in snap["matrix"] if r["kind"] == "descent"]
+        gate_passed = [
+            r for r in rows if abs(r["cross_track_deg"]) <= snap["aim_gate_deg"]
+        ]
+        geo = [
+            r
+            for r in snap["verdicts"]
+            if r["kind"] == "descent" and r["method"] == "geodesic"
+        ]
+        assert len(geo) == 12
+        assert len(gate_passed) == 8
+        assert len(geo) - len(gate_passed) == 4

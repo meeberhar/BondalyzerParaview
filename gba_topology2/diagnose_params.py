@@ -98,8 +98,10 @@ from gba_topology2.src.catastrophe_classifier import (
     EffectiveCatastrophe,
     classify_catastrophes,
 )
+from gba_topology2.src.connection_loops import connection_edges
 from gba_topology2.src.connection_refine import (
     RefinedConnection,
+    refinement_coverage,
 )
 from gba_topology2.src.connection_refine import (
     refine_connections as refine_boundary_connections,
@@ -1269,9 +1271,14 @@ def stage_refine(ctx: RunContext) -> dict[str, Any]:
             kinds=(kind,),
         )
         ctx.refined_connections[kind] = refined
-        ctx.refine_stats[kind] = summarize_boundary_refinement(
-            refined, n_branches=len(branches)
+        summary = summarize_boundary_refinement(refined, n_branches=len(branches))
+        # The same completeness check the viewer publishes: the matrix is the
+        # operator's expectation ("show all connections" draws it in full), so a
+        # refined boundary that is a strict subset of it must say so, by name.
+        summary["coverage"] = refinement_coverage(
+            refined, edges=connection_edges(ctx.vertex_targets, kind)
         )
+        ctx.refine_stats[kind] = summary
         ctx.smoothed_connections[kind] = smooth_boundary_connections(
             [list(c.points) for c in refined],
             inputs["positions"],
