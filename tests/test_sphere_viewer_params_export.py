@@ -371,9 +371,15 @@ def test_a_version_15_snapshot_loads_the_refinement_as_off() -> None:
         "refine_min_boundary",
         "show_refined_for_selected_maximum",
         "show_refined_for_selected_minimum",
-        "show_refined_geodesic_fallbacks",
     ):
         assert params[key] is False, key
+    # The fallback switch is the exception, and deliberately so. It used to be the
+    # only switch whose default deleted information: off, a connection the field
+    # refused was not drawn at all, and the boundary read as "incomplete" with no
+    # indication that anything was missing (arwen.plt atom 4, 5 of 48 connections).
+    # It is now a STYLE switch -- a refusal is drawn in grey -- so the faithful
+    # reading of a file that never had the key is "show me everything".
+    assert params["show_refined_geodesic_fallbacks"] is True
     # The loop stats the refinement builds on are a v15 metric and survive untouched.
     assert "connection_loop_stats" in payload["derived_metrics"]
 

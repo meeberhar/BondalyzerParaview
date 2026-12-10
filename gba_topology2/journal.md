@@ -8201,3 +8201,155 @@ which throws `NSException` headless): 24/7/1 and 24/5/1 lines, all cells valid.
   reported as walks, and are not completed: with no owner there is no ring to
   complete. They now appear in the faint connection layer, so they are at least
   on screen.
+
+---
+
+## 2026-12-10 — Step 4 is checked against the connection matrix; a refusal is drawn, not deleted
+
+**Reported.** `arwen_atom4_20261210T030326Z_params.json` (atom C4, `arwen.plt`):
+
+> "when I look at Show all maximum connections the graph is complete with a clear
+> boundary and a single maximum in each basin. However when I look at refine
+> maximum boundaries at any level the boundaries are incomplete. For example MC28
+> does not connect to MC1. The same is true of MC9 which does not complete its loop
+> to MC13 and MC30 does not complete its loop to MC18."
+
+The operator's proposed remedy was structural: build two 0/1 connection matrices
+(saddles × maxima, saddles × minima), read a maximum's saddles out of one column
+and the loop's minima out of the rows of the other.
+
+### The matrices already exist, and they are complete
+
+Built from the snapshot's own 48-row vertex-target table:
+
+| polarity | rows (saddles) | cols (targets) | ones | saddle degrees |
+|---|---|---|---|---|
+| descent | 12 | 6 | 24 | all 2 |
+| ascent | 12 | 8 | 24 | all 2 |
+
+That incidence structure IS the proposal, and Step 3 has had it since the loop
+work: `connection_edges(targets, kind)` is the matrix as an incidence list,
+`feeds_of(targets, kind)` is the cross-matrix lookup (the CP a ring ENCLOSES lives
+in the OPPOSITE polarity's targets, which is the "columns of the other matrix"
+step), and `find_connection_loops` walks the matrix into rings. Step 4
+deliberately does not re-derive adjacency: it takes each `1` as given, anchors
+both endpoints, and asks the FIELD for the path. Endpoints never move, so the
+adjacency the operator drew is preserved by construction.
+
+So the two views are complete in different senses, and only one of them was
+checked. "Show all connections" draws the matrix, so it is complete by
+construction. Refinement asks the field 48 questions and can be refused.
+
+### The cause: a refusal was invisible
+
+`uv run python gba_topology2/diagnose_params.py <snapshot> --only refine`
+reproduced the viewer's Step 4 field-for-field (24 branches per polarity,
+`n_geodesic` 12/11, `n_met` 1/1, `max_gap_deg` 48.94/50.78). Per-connection
+verdicts:
+
+| polarity | connection | verdict |
+|---|---|---|
+| descent | `SAD_2887[0] -> E-MIN_MC1` | `no_meet:stalled/stalled` |
+| descent | `SAD_6144[0] -> MIN_8457` | `no_meet:budget/stalled` |
+| descent | `SAD_9942[1] -> MIN_6717` | `no_meet:stalled/stalled` |
+| descent | `E-SAD_MC9[1] -> MIN_1928` | `no_meet:stalled/stalled` |
+| ascent | `E-SAD_MC7[0] -> MAX_5401` | `no_meet:budget/stalled` |
+| descent | `SAD_6015[1] -> E-MIN_MC1` | `met`, closing leg **48.9 deg** |
+| ascent | `SAD_9942[1] -> E-MAX_MS11` | `met`, closing leg **50.8 deg** |
+
+A `no_meet` row is `method="geodesic"` with a status that is not the gate's, i.e.
+`is_geodesic_fallback` — the field refused, a great circle stands in. The emitter
+`continue`d past those rows whenever `show_refined_geodesic_fallbacks` was off,
+and it is off in this snapshot. Five connections drew NOTHING. `summarize_refined`
+warned about `unrefined` and about `met` and said nothing about `no_meet`, so the
+card was silent. The arithmetic closes: 12 descent rows are `method="geodesic"`,
+8 of them aimed true (|cross_track| <= 5 deg) and are the gate doing its job,
+12 - 8 = 4 vanished.
+
+Two of the operator's three examples map exactly: "MC28 does not connect to MC1"
+is `SAD_2887[0] -> E-MIN_MC1`; "MC9 does not complete its loop to MC13" is
+`E-SAD_MC9[1] -> MIN_1928`. The third has no matching label in the snapshot (the
+viewer labels extrema `MAX_<vertex_id>` / `E-MAX_MC<n>`; MC28/MC13/MC30/MC18 are
+raw Paraview cluster indices), and the remaining refusals are the only candidates.
+
+### The fix
+
+1. **`refinement_coverage(refined, edges=...)`** — Step 4's analogue of Step 3's
+   `connection_coverage`, in `connection_refine.py`. For one polarity it reports
+   `n_skipped` / `missing_labels` (a branch absent from the refined set: the
+   saddle or target was not in the CP table), `n_geodesic_gate` vs
+   `n_geodesic_fallback` + `invisible_labels` (the gate's geodesics vs the
+   field's refusals), `n_bridge_long` + `bridge_labels` (a `met` whose closing leg
+   exceeds `BRIDGE_WARN_DEG = 25.0` — the meeting test asks the tips to AIM at
+   each other and says nothing about distance, so a 48.9 deg straight leg is a
+   bridge, not a meeting; a traced arrival leaves 6-13 deg on this dataset), and
+   `targets_untraced`. Its `n_traced_or_met` deliberately does NOT reuse the
+   summariser's `n_traced`: the coverage counts anything the field carried any
+   part of, `met` included, because its question is "is this target covered by a
+   path the field carried".
+2. **`summarize_refined` names the refusals** — the warning gap is closed, with
+   `n_geodesic_gate`, `n_geodesic_fallback` and `fallback_labels` published.
+3. **A refusal is drawn, in grey, on its own actor.** `show_refined_geodesic_fallbacks`
+   becomes a STYLE switch: it toggles the grey actor's visibility, it no longer
+   deletes connections, and it now defaults ON. The label is "Show Refused
+   Connections (grey)". Grey is the switch's colour and the one hue in the scene
+   that does not already mean a manifold, an extremum, a ring or a traced path.
+   The grey actor is accumulated across BOTH polarities and published once, after
+   the polarity loop — publishing inside the loop makes the ascent pass erase the
+   descent group.
+4. **The card says it out loud**: "N refused (grey), M long bridge, K skipped" and
+   "Boundaries are INCOMPLETE: the field refused the connections in grey" /
+   "Boundaries are complete vs the connection matrix".
+5. **`diagnose_params.py --only refine`** publishes the same `coverage` per kind,
+   so the headless replay and the viewer agree.
+
+### Files
+
+* `gba_topology2/src/connection_refine.py` — `BRIDGE_WARN_DEG`,
+  `refinement_coverage`, the refusal warning and keys in `summarize_refined`,
+  "What a refusal looks like" in the module docstring.
+* `gba_topology2/src/sphere_viewer.py` — `REFINE_FALLBACK_RGB` /
+  `REFINE_FALLBACK_OPACITY`, `refine_fallback_poly` / `refine_fallback_actor`
+  (reset with the other overlays), `_emit_refined_connections` routes refusals to
+  the grey actor, `_refined_connections` publishes `coverage` through a new local
+  `_publish` used on both the cache hit and the fresh run, Step 4 card rows.
+* `gba_topology2/src/params_schema.py` — the fallback switch defaults ON.
+* `gba_topology2/diagnose_params.py` — `stage_refine` publishes `coverage`.
+* `tests/fixtures/params/arwen_atom4_refine_verdicts.json` — 18 KB: the 48-row
+  matrix (with `cross_track_deg`) and the tracer's verdict per connection, cut
+  from the replay; provenance in the file and in `tests/fixtures/README.md`.
+* `tests/test_connection_refine.py` — `TestRefinementCoverage`,
+  `TestSummarizeNamesRefusals`, `TestArwenAtom4RefineRegression`.
+* `tests/test_sphere_viewer_basin_groups.py` — guards that a refusal is drawn and
+  not dropped, that the grey actor is reset and published once for both groups,
+  that the refinement is checked against the matrix, and that the card states
+  completeness.
+* `tests/test_sphere_viewer_params_export.py` — the v15 backfill test now expects
+  the fallback switch to fill ON, with the reason.
+
+### Validation
+
+`uv run pytest`: 1796 passed, 7 skipped (22 new tests).
+`ruff format` / `ruff check` / `mypy gba_topology2 tests tools`: clean.
+Replay of the operator's snapshot after the change
+(`uv run python gba_topology2/diagnose_params.py <snapshot> --only refine`):
+descent `n_geodesic_gate: 8`, `n_geodesic_fallback: 4`, `invisible_labels` =
+`SAD_2887[0]`, `SAD_6144[0]`, `SAD_9942[1]`, `E-SAD_MC9[1]`, `bridge_labels` =
+`SAD_6015[1]`; ascent `n_geodesic_gate: 10`, `n_geodesic_fallback: 1`
+(`E-SAD_MC7[0]`), `bridge_labels` = `SAD_9942[1]`. 12 - 8 = 4: the gate arithmetic
+closes on the exact number that vanished. The replay's reproduce check reports
+these new keys as DRIFT against the pre-fix snapshot, which is expected — the
+snapshot was saved before the keys existed.
+
+### Open
+
+* The refusals are now VISIBLE and NAMED; they are not fixed. Four stalled and one
+  budget exhaustion in 48 connections is the tracer, not the topology: candidates
+  are `_LEG_BUDGET_PITCH`, the arrival test, and `_STALL_PATIENCE`. That is the
+  next thread, and it is the operator's call.
+* The two ~49-51 deg bridges are reported, not rejected. They are drawn in the
+  group's own hue, so a basin whose column is carried by a bridge looks
+  authoritative. A hard failure (draw them grey too) is one line in
+  `refinement_coverage`'s consumer if the operator wants it.
+* `refinement_coverage` counts a `met` target as traced. A bridge is therefore not
+  in `targets_untraced`; it is in `bridge_labels`.

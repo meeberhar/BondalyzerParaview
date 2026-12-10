@@ -918,7 +918,14 @@ class TestRefinementWiring:
 
         assert key in PARAM_CONTROL_KEYS
         assert key in PARAM_BOOL_KEYS
-        assert DEFAULT_UI_STATE[key] is False
+        if key == "show_refined_geodesic_fallbacks":
+            # The one switch that must default ON. It is a STYLE switch, not a
+            # layer switch: off, a connection the field refused is not drawn at
+            # all, which is how a complete connection matrix came to look like an
+            # incomplete boundary on arwen.plt atom 4 (5 of 48 connections).
+            assert DEFAULT_UI_STATE[key] is True
+        else:
+            assert DEFAULT_UI_STATE[key] is False
 
     def test_every_refine_switch_is_subscribed(self) -> None:
         """In a ``@state.change`` list, or the handler never sees the toggle."""
@@ -1054,6 +1061,70 @@ class TestRefinementWiring:
             assert not ("method" in attrs and "geodesic" in strs), (
                 "the fallback switch must use is_geodesic_fallback"
             )
+
+    def test_a_refused_connection_is_drawn_not_dropped(self) -> None:
+        """The switch used to `continue` past a fallback; that is the reported bug.
+
+        arwen.plt atom 4: "when I look at Show all maximum connections the graph
+        is complete ... however when I look at refine maximum boundaries the
+        boundaries are incomplete." Five of the 48 connections had been traced
+        into `no_meet` refusals, the fallback switch was off, and the emitter
+        skipped them -- so the boundary had holes and nothing said why. A refusal
+        now goes on its own grey actor; the switch styles it, it does not delete
+        it.
+        """
+        body = _body_src("_emit_refined_connections")
+        assert "fb_cells" in body and "refine_fallback_poly" in body
+        # The switch may only gate the actor's VISIBILITY, which is published after
+        # the polarity loop. Any use of it inside the loop is a skip, and a skip is
+        # the bug.
+        loop_end = body.index("actor.SetVisibility(cells.GetNumberOfCells() > 0)")
+        assert "show_refined_geodesic_fallbacks" not in body[:loop_end]
+        assert "show_refined_geodesic_fallbacks" in body[loop_end:]
+        # The loop's only filter is the "for selected" narrowing.
+        assert body.count("if wanted is not None and conn.label not in wanted") == 1
+
+    def test_the_grey_fallback_actor_is_reset_with_the_other_overlays(self) -> None:
+        """A refused connection from the previous parameter set must not persist."""
+        src = SOURCE.read_text(encoding="utf-8")
+        assert "refine_fallback_actor.SetVisibility(False)" in src
+
+    def test_the_grey_actor_is_published_once_for_both_groups(self) -> None:
+        """One grey actor, two polarities: the ascent pass must not erase descent.
+
+        The accumulators are hoisted above the polarity loop and the actor is
+        published after it. Publishing inside the loop with a `kind == "ascent"`
+        guard works only while the pair stays in that order.
+        """
+        body = _body_src("_emit_refined_connections")
+        hoist = body.index("fb_pts, fb_cells = vtkPoints(), vtkCellArray()")
+        loop = body.index("for kind, poly, actor, all_key, sel_key, sel_id, l2_key")
+        publish = body.index("refine_fallback_poly.SetPoints(fb_pts)")
+        assert hoist < loop < publish
+
+    def test_the_refinement_is_checked_against_the_connection_matrix(self) -> None:
+        """Step 3 checks its rings against the matrix; Step 4 must too.
+
+        The asymmetry is the whole defect: "show all connections" draws the
+        matrix and is complete by construction, while refinement asks the field
+        for each matrix connection and can be refused. Without the check the
+        operator has to count holes to discover that.
+        """
+        calls = _calls_in("_refined_connections")
+        assert "refinement_coverage" in calls
+        assert "connection_edges" in calls
+        body = _body_src("_refined_connections")
+        assert 'summary["coverage"]' in body
+        # Reassigned, not nested-mutated: trame does not push a nested mutation.
+        assert "state.connection_refine_stats = {" in body
+        assert "state.connection_refine_stats[" not in body
+
+    def test_the_step4_card_states_completeness(self) -> None:
+        """The card must say INCOMPLETE and name the count, not just show counts."""
+        src = SOURCE.read_text(encoding="utf-8")
+        assert "?.n_invisible_without_fallbacks" in src
+        assert "Boundaries are INCOMPLETE" in src
+        assert "connection matrix" in src
 
     def test_the_refine_switches_bind_in_the_step4_card(self) -> None:
         """Every switch has a widget, in the card the operator reads it from."""

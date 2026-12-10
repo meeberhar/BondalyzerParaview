@@ -151,6 +151,7 @@ from gba_topology2.src.connection_loops import (
 # summarize_connections above.
 from gba_topology2.src.connection_refine import (
     RefinedConnection,
+    refinement_coverage,
 )
 from gba_topology2.src.connection_refine import (
     refine_connections as refine_boundary_connections,
@@ -2336,6 +2337,17 @@ REFINE_MAX_RGB = (1.00, 0.30, 0.65)
 REFINE_MIN_RGB = (0.35, 0.90, 0.35)
 REFINE_OPACITY = 0.95
 
+# A connection the FIELD refused: the seed aimed off-target, both legs were
+# traced, neither arrived and the tips never met, so a great circle is drawn in
+# the field's place. It goes on its own grey actor -- grey is the colour of the
+# switch that reveals it, and it is the one hue in the scene that does not mean a
+# manifold, an extremum, a ring or a traced path. Drawing it in the group's own
+# hue is what made "the boundaries are incomplete" the only honest reading: the
+# refused connections were invisible, and the ones that were drawn all looked
+# equally authoritative.
+REFINE_FALLBACK_RGB = (0.62, 0.62, 0.62)
+REFINE_FALLBACK_OPACITY = 0.85
+
 # The ridge probe's two glyph sets. Knots are BLACK: they mark a position on the
 # traced path (a sharp continuous bend), and black is the one hue that reads as
 # "a mark on the geometry" against the cyan path, the gold arcs and the sphere.
@@ -3001,6 +3013,12 @@ def run_sphere_viewer(
     )
     refine_min_poly, refine_min_actor = _make_seed_actor(
         renderer, REFINE_MIN_RGB, opacity=REFINE_OPACITY
+    )
+    # One grey actor for both groups: a refused connection is the same finding
+    # whichever boundary it belongs to, and the switch that reveals it is one
+    # switch.
+    refine_fallback_poly, refine_fallback_actor = _make_seed_actor(
+        renderer, REFINE_FALLBACK_RGB, opacity=REFINE_FALLBACK_OPACITY
     )
 
     # 10e. IMPORTED BOUNDARY OVERLAY
@@ -5290,6 +5308,26 @@ def run_sphere_viewer(
             The refined connections, empty when there is no vertex table or the
             refinement inputs were never staged.
         """
+
+        def _publish(paths: list[RefinedConnection], n_branches: int) -> None:
+            """Push the verdicts of ``paths`` into the Step 4 card.
+
+            The summary plus the MATRIX COVERAGE. Step 3 checks its rings against
+            the connection matrix; Step 4 asks the field for each matrix connection
+            and can be refused, so its view can be a strict subset of the graph the
+            "show all connections" toggle just drew in full. Coverage names the
+            refused connections instead of leaving the operator to count holes.
+            """
+            summary = summarize_boundary_refinement(paths, n_branches=n_branches)
+            summary["coverage"] = refinement_coverage(
+                paths, edges=connection_edges(runtime_vertex_targets, kind)
+            )
+            # Reassigned, not mutated -- see _connection_loop_report.
+            state.connection_refine_stats = {
+                **state.connection_refine_stats,
+                kind: summary,
+            }
+
         if not runtime_vertex_targets:
             return []
         inputs = runtime_refine_inputs
@@ -5302,12 +5340,7 @@ def run_sphere_viewer(
             # being drawn, so a warm cache must never leave the card showing "-"
             # next to a boundary that is on screen -- and the rebuild clears the
             # stats, which is exactly the state a warm cache outlives.
-            state.connection_refine_stats = {
-                **state.connection_refine_stats,
-                kind: summarize_boundary_refinement(
-                    cached, n_branches=_branch_count(kind)
-                ),
-            }
+            _publish(cached, _branch_count(kind))
             return cached
         branches = [
             v for v in runtime_vertex_targets if str(getattr(v, "kind", "")) == kind
@@ -5326,11 +5359,7 @@ def run_sphere_viewer(
             kinds=(kind,),
         )
         runtime_connection_refined[kind] = refined
-        # Reassigned, not mutated -- see _connection_loop_report.
-        state.connection_refine_stats = {
-            **state.connection_refine_stats,
-            kind: summarize_boundary_refinement(refined, n_branches=len(branches)),
-        }
+        _publish(refined, len(branches))
         return refined
 
     def _smoothed_connections(
@@ -5456,6 +5485,8 @@ def run_sphere_viewer(
         the line in place, and the level-1 switch stays the gate that produces the
         polyline level 2 smooths.
         """
+        # Accumulated across both polarities: one grey actor, two groups.
+        fb_pts, fb_cells = vtkPoints(), vtkCellArray()
         for kind, poly, actor, all_key, sel_key, sel_id, l2_key in (
             (
                 "descent",
@@ -5509,9 +5540,14 @@ def run_sphere_viewer(
                 for conn, points in zip(refined, curves):
                     if wanted is not None and conn.label not in wanted:
                         continue
-                    if conn.is_geodesic_fallback and not bool(
-                        state.show_refined_geodesic_fallbacks
-                    ):
+                    # The refused connections go on the grey actor, and they are
+                    # NEVER dropped: the switch that used to hide them produced
+                    # exactly the symptom the operator reported -- a boundary with
+                    # holes in it and no indication that anything was missing.
+                    # Hiding a connection is not a way of saying "the field
+                    # refused"; drawing it in grey is.
+                    if conn.is_geodesic_fallback:
+                        _append_lifted_arc(fb_pts, fb_cells, points, session.center)
                         continue
                     _append_lifted_arc(pts, cells, points, session.center)
             actor.SetVisibility(cells.GetNumberOfCells() > 0)
@@ -5519,6 +5555,16 @@ def run_sphere_viewer(
                 poly.SetPoints(pts)
                 poly.SetLines(cells)
                 poly.Modified()
+        # Published ONCE, after both groups: one grey actor, and the ascent pass
+        # must not erase the descent group's refused connections.
+        n_fallback = fb_cells.GetNumberOfCells()
+        refine_fallback_actor.SetVisibility(
+            n_fallback > 0 and bool(state.show_refined_geodesic_fallbacks)
+        )
+        if n_fallback > 0:
+            refine_fallback_poly.SetPoints(fb_pts)
+            refine_fallback_poly.SetLines(fb_cells)
+            refine_fallback_poly.Modified()
 
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
@@ -5979,6 +6025,7 @@ def run_sphere_viewer(
         vertex_ambig_actor.SetVisibility(False)
         loop_max_actor.SetVisibility(False)
         loop_min_actor.SetVisibility(False)
+        refine_fallback_actor.SetVisibility(False)
         loop_done_max_actor.SetVisibility(False)
         loop_done_min_actor.SetVisibility(False)
         conn_all_max_actor.SetVisibility(False)
@@ -8893,7 +8940,7 @@ def run_sphere_viewer(
                             classes="mb-1",
                         )
                         v3.VSwitch(
-                            label="Show Great-Circle Fallbacks",
+                            label="Show Refused Connections (grey)",
                             v_model=("show_refined_geodesic_fallbacks",),
                             density="compact",
                             color="grey",
@@ -8960,6 +9007,49 @@ def run_sphere_viewer(
                                                 f"{{{{ connection_refine_stats['{_kind}'] ? connection_refine_stats['{_kind}'].max_curvature_ratio.toFixed(2) : '-' }}}}",
                                                 classes="text-subtitle-2 font-weight-bold",
                                             )
+                                    # The matrix completeness line. "Show all
+                                    # connections" draws the connection matrix, so
+                                    # it is complete by construction; this view
+                                    # asks the field for each matrix connection and
+                                    # can be refused. Refused = drawn in grey, and
+                                    # a bridge is a "met" whose closing leg is
+                                    # longer than the field ever leaves between
+                                    # two traced tips.
+                                    with html.Div(
+                                        classes="text-caption text-center mt-1"
+                                    ):
+                                        html.Span(
+                                            f"{{{{ connection_refine_stats['{_kind}']"
+                                            "?.coverage"
+                                            "?.n_invisible_without_fallbacks ?? 0 }}}} "
+                                            "refused (grey), ",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Span(
+                                            f"{{{{ connection_refine_stats['{_kind}']"
+                                            "?.coverage?.n_bridge_long ?? 0 }}}} "
+                                            "long bridge, ",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Span(
+                                            f"{{{{ connection_refine_stats['{_kind}']"
+                                            "?.coverage?.n_skipped ?? 0 }}}} skipped",
+                                            classes="text-medium-emphasis",
+                                        )
+                                    html.Div(
+                                        (
+                                            f"{{{{ (connection_refine_stats['{_kind}']"
+                                            "?.coverage?.n_invisible_without_fallbacks"
+                                            " ?? 0) > 0"
+                                            " ? 'Boundaries are INCOMPLETE: the field"
+                                            " refused the connections in grey'"
+                                            " : 'Boundaries are complete vs the"
+                                            " connection matrix' }}}"
+                                        ),
+                                        classes=(
+                                            "text-caption font-weight-bold text-info"
+                                        ),
+                                    )
                                     # Every warning this group raised: the
                                     # connections that fell back to a great circle
                                     # and the ones that met short of a target, each
