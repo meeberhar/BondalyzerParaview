@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from gba_topology2.src.wedge_seeds import (
     DEFAULT_N_SEEDS_PER_SEGMENT,
@@ -507,6 +508,90 @@ class TestGenerateSeeds:
             )
 
 
+def _at_colatitude(
+    colatitude: float, azimuth: float = 0.0
+) -> tuple[float, float, float]:
+    """A unit radial at a colatitude and azimuth about +z."""
+    return (
+        math.sin(colatitude) * math.cos(azimuth),
+        math.sin(colatitude) * math.sin(azimuth),
+        math.cos(colatitude),
+    )
+
+
+def _notched_cap(
+    colatitude: float, n: int, notch: float
+) -> list[tuple[float, float, float]]:
+    """A constant-colatitude ring with one inward notch, so it is non-convex.
+
+    Args:
+        colatitude: Ring colatitude about +z, radians.
+        n: Number of vertices.
+        notch: How far inward (radians) vertex 0 is pulled.
+
+    Returns:
+        ``n`` unit radials, endpoints not repeated.
+    """
+    pts = []
+    for i in range(n):
+        az = 2.0 * math.pi * i / n
+        col = colatitude - notch if i == 0 else colatitude
+        pts.append(_at_colatitude(col, az))
+    return pts
+
+
+def _zigzag_ring(n: int, amplitude: float) -> list[tuple[float, float, float]]:
+    """A ring whose vertices alternate in colatitude, like a real basin boundary.
+
+    The vertices of an exported ring are minima and saddles at DIFFERENT
+    distances from the enclosed extremum, so the boundary zig-zags in
+    colatitude as it goes round. That is what makes the geodesic convex hull
+    test collapse: consecutive edges' half-planes point in alternating
+    directions and their intersection shrinks to nothing.
+
+    Args:
+        n: Number of vertices (even).
+        amplitude: Half the colatitude swing, radians.
+
+    Returns:
+        ``n`` unit radials about +z, endpoints not repeated.
+    """
+    return [
+        _at_colatitude(
+            1.0 + (amplitude if i % 2 else -amplitude), 2.0 * math.pi * i / n
+        )
+        for i in range(n)
+    ]
+
+
+def _convex_hull_inside(
+    ring: Sequence[tuple[float, float, float]],
+    target: tuple[float, float, float],
+    samples: Sequence[tuple[float, float, float]],
+) -> NDArray[np.bool_]:
+    """The edge-side (geodesic convex hull) predicate that ``inside_ring`` replaced.
+
+    Kept in the test file so the tests can show the two predicates disagreeing.
+    A point is "inside" when it is on the same side of every edge's great circle
+    as the target -- the intersection of ``n`` half-planes, which is a convex
+    polygon no matter how concave the ring is.
+    """
+    pts = np.asarray(ring, dtype=np.float64)
+    S = np.asarray(samples, dtype=np.float64)
+    inside = np.ones(len(S), dtype=bool)
+    tgt = np.asarray(target, dtype=np.float64)
+    for i in range(len(pts)):
+        a, b = pts[i], pts[(i + 1) % len(pts)]
+        normal = np.cross(a, b)
+        norm = float(np.linalg.norm(normal))
+        if norm <= 1e-12:
+            continue
+        normal /= norm
+        side = S @ normal
+        inside &= np.sign(side) == np.sign(float(np.dot(tgt, normal)))
+    return inside
+
+
 class TestInsideRing:
     def test_center_of_the_cap_is_inside(self) -> None:
         ring = small_circle(1.0, n=8)
@@ -538,6 +623,73 @@ class TestInsideRing:
     def test_all_ring_vertices_are_outside_by_definition(self) -> None:
         ring = small_circle(1.0, n=8)
         assert not inside_ring(ring, (0.0, 0.0, 1.0), ring).any()
+
+    def test_a_non_convex_ring_encloses_its_own_extremum(self) -> None:
+        """The reason the predicate is a winding number, not an edge-side test.
+
+        A half-plane (edge-side) test is the intersection of the edges'
+        half-planes, so it computes the geodesic CONVEX HULL. Where a ring is
+        concave the hull is SMALLER than the ring in the notch: the hull cuts
+        across the mouth of the concavity and drops everything in the dip. A
+        basin boundary is concave exactly there -- it dips toward the enclosed
+        extremum between saddles -- so seeds offset inward from that dip are
+        legal and the hull test rejects them. That is the warning the preview
+        tool printed for the eight-segment Pd rings.
+        """
+        ring = _notched_cap(colatitude=1.0, n=6, notch=0.7)
+        target = (0.0, 0.0, 1.0)
+        antipode = (0.0, 0.0, -1.0)
+        # The extremum itself, and a point well inside the cap: inside for both.
+        for p in (target, _at_colatitude(0.2, azimuth=math.pi)):
+            assert inside_ring(ring, target, [p])[0]
+            assert _convex_hull_inside(ring, target, [p])[0]
+        # The antipode: outside for both.
+        assert not inside_ring(ring, target, [antipode])[0]
+        assert not _convex_hull_inside(ring, target, [antipode])[0]
+        # The vertex of the notch is ON the ring, so it is not strictly inside
+        # it; the hull test agrees here, so this is not the disagreement.
+        assert not inside_ring(ring, target, [ring[0]])[0]
+        assert not _convex_hull_inside(ring, target, [ring[0]])[0]
+        # THE DISAGREEMENT. A point in the dip, shallower than the notched
+        # vertex (.3) at the notch's own azimuth: the hull, which cuts straight
+        # across the mouth of the notch, calls it outside. The ring's geodesic
+        # bulges past it, so it is inside -- and it is where an inward offset
+        # from that arc puts a seed.
+        dip = _at_colatitude(0.336, azimuth=math.pi / 12.0)
+        assert not _convex_hull_inside(ring, target, [dip])[0]
+        assert inside_ring(ring, target, [dip])[0]
+
+    def test_a_zigzag_ring_keeps_the_seed_region_inside(self) -> None:
+        """A second failure mode of the edge-side test, reproduced analytically.
+
+        A boundary's vertices are minima and saddles at different colatitudes,
+        so it zig-zags as it goes round. The edge-side test intersects one
+        half-plane per edge and alternating edges pull in alternating
+        directions, so near the ring -- the thin tube the inward offset puts
+        seeds in -- the intersection goes EMPTY: for a 16-vertex ring swinging
+        0.2 rad the hull test calls every point in that tube outside. The
+        winding number is unaffected.
+        """
+        ring = _zigzag_ring(n=16, amplitude=0.2)
+        target = (0.0, 0.0, 1.0)
+        # The tube just inside the ring, at the fractions an offset produces.
+        tube: list[tuple[float, float, float]] = []
+        for fraction in (0.02, 0.05, 0.10, 0.20):
+            v = np.asarray(ring) * (1.0 - fraction) + np.asarray(target) * fraction
+            tube.extend(
+                (float(x), float(y), float(z))
+                for x, y, z in v / np.linalg.norm(v, axis=1, keepdims=True)
+            )
+        assert _convex_hull_inside(ring, target, tube).sum() == 0
+        assert inside_ring(ring, target, tube).all()
+        # And it still says no to a point outside the ring.
+        assert not inside_ring(ring, target, [(0.0, 0.0, -1.0)])[0]
+
+    def test_rejects_a_target_sitting_on_the_ring(self) -> None:
+        """The interior is DEFINED by the target, so it cannot be on the edge."""
+        ring = small_circle(1.0, n=8)
+        with pytest.raises(ValueError, match="target lies on the ring"):
+            inside_ring(ring, ring[3], [(0.0, 0.0, 1.0)])
 
     def test_empty_sample_set(self) -> None:
         assert inside_ring(small_circle(1.0, n=6), (0.0, 0.0, 1.0), []).shape == (0,)

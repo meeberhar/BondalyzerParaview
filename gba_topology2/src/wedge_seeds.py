@@ -34,6 +34,7 @@ reads at import time, so the geometry is testable in isolation.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -533,6 +534,76 @@ def _to_world(
     return tuple(_pt(p) for p in _world(unit_points, center, radius))
 
 
+def _ring_winding(
+    unit_points: NDArray[np.float64], samples: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    """Winding number of a closed ring of great-circle arcs about each sample.
+
+    Each edge contributes the signed angle its endpoints sweep in the plane
+    perpendicular to the sample direction, so a ring that loops once about the
+    sample accumulates 2*pi. This is the point-in-polygon test on the sphere:
+    unlike a half-plane (edge-side) test it is exact for a NON-CONVEX ring,
+    which a real basin boundary is -- its vertices are minima and saddles at
+    different colatitudes, so it zig-zags as it goes round.
+
+    Args:
+        unit_points: ``(N, 3)`` unit radials, endpoints not repeated.
+        samples: ``(M, 3)`` unit radials to wind about.
+
+    Returns:
+        ``(winding, degenerate)``. ``winding`` is in turns; ``degenerate[k]`` is
+        True when some vertex is parallel or antiparallel to sample ``k``, which
+        makes that sample's winding undefined (it sits on a vertex).
+    """
+    closed = np.vstack([unit_points, unit_points[:1]])
+    total = np.zeros(len(samples), dtype=np.float64)
+    degenerate = np.zeros(len(samples), dtype=bool)
+    for a, b in itertools.pairwise(closed):
+        av = a[None, :] - np.einsum("i,ij->ij", samples @ a, samples)
+        bv = b[None, :] - np.einsum("i,ij->ij", samples @ b, samples)
+        na = np.linalg.norm(av, axis=1)
+        nb = np.linalg.norm(bv, axis=1)
+        ok = (na > _DEGENERATE_ARC) & (nb > _DEGENERATE_ARC)
+        degenerate |= ~ok
+        av = av / np.where(na[:, None] == 0.0, 1.0, na[:, None])
+        bv = bv / np.where(nb[:, None] == 0.0, 1.0, nb[:, None])
+        sweep = np.arctan2(
+            np.einsum("ij,ij->i", np.cross(av, bv), samples),
+            np.einsum("ij,ij->i", av, bv),
+        )
+        total += np.where(ok, sweep, 0.0)
+    return total / (2.0 * math.pi), degenerate
+
+
+def _on_ring(
+    unit_points: NDArray[np.float64], samples: NDArray[np.float64], tol: float
+) -> NDArray[np.bool_]:
+    """True for samples lying on the ring's arcs.
+
+    Args:
+        unit_points: ``(N, 3)`` unit radials, endpoints not repeated.
+        samples: ``(M, 3)`` unit radials.
+        tol: Distance from the edge's great circle plane that counts as on it.
+
+    Returns:
+        ``(M,)`` booleans.
+    """
+    closed = np.vstack([unit_points, unit_points[:1]])
+    on = np.zeros(len(samples), dtype=bool)
+    for a, b in itertools.pairwise(closed):
+        normal = np.cross(a, b)
+        if float(np.linalg.norm(normal)) <= _DEGENERATE_ARC:
+            on |= np.linalg.norm(samples - a[None, :], axis=1) <= tol
+            continue
+        normal = normal / float(np.linalg.norm(normal))
+        on |= (
+            (np.abs(samples @ normal) <= tol)
+            & (samples @ a > 0.0)
+            & (samples @ b > 0.0)
+        )
+    return on
+
+
 def inside_ring(
     unit_points: PointLike,
     target_unit: VecLike,
@@ -542,30 +613,33 @@ def inside_ring(
     """Strict inside/outside test for a ring of great-circle arcs.
 
     The ring is the boundary AS DRAWN: one geodesic per edge, closing from the
-    last vertex to the first. A point is inside when it is on the interior side
-    of every edge, and the interior side is the one the enclosed extremum is on
-    -- the same reference the inward offset uses, so the test and the offset
-    cannot disagree about which side is "in".
+    last vertex to the first. A sample is inside when it lies in the same region
+    of the sphere as ``target_unit`` -- the extremum the ring encloses -- decided
+    by the winding number of the ring about each point. Tying the answer to the
+    enclosed extremum is what makes the test agree with the inward offset by
+    construction: both define "in" as "where the basin's own extremum is".
 
-    This is the check the Step 2 checkpoint needs: a seed that is not strictly
-    inside its own boundary is a seed whose gradient path can leave the basin.
-    It is exact for a ring that is geodesically convex (a basin boundary around
-    one atom, well inside a hemisphere, is); for a ring with a concavity it
-    classifies points in the concavity by the edge test, which is the standard
-    behaviour of this predicate and is stated rather than hidden.
+    Winding, not edge-sides: a half-plane test is the geodesic CONVEX HULL, and a
+    real basin boundary is not convex -- its vertices are minima and saddles at
+    different colatitudes, and it can swing 44 deg to 81 deg in radius as it goes
+    round. The hull cuts across every concavity, so it is not the basin. See
+    ``tests/test_wedge_seeds.py::TestInsideRing`` for the two analytic cases where
+    the predicates disagree.
 
     Args:
         unit_points: The ring as unit radials, endpoints not repeated.
         target_unit: Unit radial of the extremum the ring encloses.
         samples: The points to classify, as unit radials.
-        tol: |det| below this counts as ON an edge, hence not strictly inside.
+        tol: Distance from an edge's great circle that counts as ON the ring,
+            hence not strictly inside.
 
     Returns:
         ``(M,)`` booleans, True when the sample is strictly inside.
 
     Raises:
-        ValueError: The ring, target or samples are not unit radials, or a
-            sample coincides with a vertex.
+        ValueError: The ring, target or samples are not unit radials, or the
+            target lies on the ring (its winding is undefined, so it cannot
+            define the interior).
     """
     pts = _as_unit_array(unit_points, "inside_ring ring")
     samples_arr: NDArray[np.float64] = np.asarray(samples, dtype=np.float64)
@@ -578,22 +652,17 @@ def inside_ring(
     t: NDArray[np.float64] = np.asarray(target_unit, dtype=np.float64)
     if t.shape != (3,) or abs(float(np.linalg.norm(t)) - 1.0) > UNIT_NORM_TOL:
         raise ValueError("inside_ring: target_unit must be a unit radial")
-    inside = np.ones(len(samples_arr), dtype=bool)
-    for i in range(len(pts)):
-        a, b = pts[i], pts[(i + 1) % len(pts)]
-        normal = np.cross(a, b)
-        norm = float(np.linalg.norm(normal))
-        if norm <= _DEGENERATE_ARC:
-            continue  # a zero-length edge bounds nothing
-        normal = normal / norm
-        side = np.dot(samples_arr, normal)
-        target_side = float(np.dot(t, normal))
-        if target_side == 0.0:
-            raise ValueError(
-                "inside_ring: enclosed target lies on a ring edge's great circle"
-            )
-        inside &= np.sign(side) == np.sign(target_side)
-        inside &= np.abs(side) > tol
+    w_target, target_degenerate = _ring_winding(pts, t[None, :])
+    if bool(target_degenerate.any()) or bool(_on_ring(pts, t[None, :], tol).any()):
+        raise ValueError(
+            "inside_ring: enclosed target lies on the ring; the interior of the "
+            "boundary is defined by the extremum it encloses, so that point "
+            "cannot be on the boundary itself"
+        )
+    w_samples, degenerate = _ring_winding(pts, samples_arr)
+    inside = np.abs(w_samples - float(w_target[0])) < 0.5
+    inside &= ~degenerate
+    inside &= ~_on_ring(pts, samples_arr, tol)
     return inside
 
 
@@ -724,16 +793,23 @@ def generate_seeds(
     # which is the one failure of this module that would not announce itself --
     # the path simply runs to the neighbouring basin. Tested with the exact
     # predicate and reported rather than silently accepted.
+    #
+    # A real boundary is deeply concave (the Pd basins swing 44 deg to 81 deg in
+    # radius as they go round), so a seed can also cross a NEARBY concavity --
+    # the perpendicular normal wraps around the tip of a petal. Raising
+    # offset_spacings does not fix that case, hence the wording.
     warnings: tuple[str, ...] = ()
     inside = inside_ring(pts, t_unit, np.asarray(inner, dtype=np.float64))
     n_outside = int((~inside).sum())
     if n_outside:
-        warnings = (
+        message = (
             f"{n_outside} of {len(inside)} seeds fall outside the boundary's "
-            f"geodesic arcs: the inward offset {distance:.6f} A does not clear "
-            + "the arcs' bulge toward the enclosed extremum. Increase "
-            "offset_spacings.",
+            f"geodesic arcs: the inward offset {distance:.6f} A crosses the "
+            "boundary, either because it does not clear the arcs' bulge toward "
+            "the enclosed extremum or because it wraps around a concavity. "
+            "Adjust offset_spacings."
         )
+        warnings = (message,)
 
     # Arc length along the ORIGINAL ring at each seed's parent point, so the
     # table can say where on the boundary a seed came from. The parent index is
