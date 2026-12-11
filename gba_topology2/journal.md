@@ -9076,3 +9076,41 @@ only mean the data is broken.
 from the deleted `atom_inventory` import). `ruff format`, `ruff check` and
 `mypy` clean on every file touched. Real data: 320/320 paths reach a critical
 point, all within 0.0063 A of the enclosed nucleus.
+
+---
+
+### [Entry 068] Consolidation: `feat/wedge-locator` lands on `main` (9 commits, fast-forward)
+
+- **Branch**: `feat/wedge-locator`, branched from `main`, linear (9 commits,
+  ancestry-path count equal to the total, no side branches, no cherry-picked
+  patches). `main` had not moved, so `git merge --ff-only` applies with no
+  conflicts possible. Rollback tag: `consolidation/wedge-locator-steps-2-3`.
+
+| Commit | Delivered |
+|---|---|
+| `813ac6f` | `wedge_seeds.py` -- resample, offset inward, smooth, label by segment |
+| `58af05f` | `gradient_paths.py` -- RK4 on the unit gradient through Zone 0 |
+| `bedcfa9` | Journal Entry 065 (steps 2 and 3, the overshoot-free step) |
+| `cf5055a` | Ring edges chained by geometry -- exported rings were not closed curves |
+| `f577b6e` | `inside_ring` as a winding number, not a convex-hull test |
+| `548711c` | `wedge_scene.py` + `tools/preview_wedge.py` -- headless checkpoints |
+| `6eb4894` | Journal Entry 066 (concatenation, the predicate, and a correction) |
+| `3dcd076` | `RotatedGridField` -- Step 3 runs on the rotated Pd lattices |
+| `b9bce24` | Journal Entry 067 (the gradient that pointed sideways) |
+
+- **State at merge**: 2010 passed, 12 skipped, 0 real failures on the committed
+  tip, verified in a detached worktree so the operator's in-flight
+  `atom_inventory` repair in the working tree was not involved. Three failures
+  appear only in a worktree and are artifacts of it: `test_repo_root_is_the_checkout_containing_the_module`
+  asserts the checkout directory is named `BondalyzerParaview`, and two
+  `test_densf_run` tests need `steps_ADF_to_bondalyzer/Examp_Densf.run`, which is
+  git-ignored (`*.run`) and so absent from a fresh worktree. `ruff format`,
+  `ruff check` and `mypy` are clean on the gated trees.
+- **Open, deliberately**: the inward-normal convention for the seed ring on
+  deeply concave (petalled) boundaries. The operator's direction is that the
+  ascending gradient direction is the radial, and that the outward-facing petal
+  paths are the object of interest -- so the seed normal should follow the field,
+  not `cross(radial, tangent)`. That is the next unit of work.
+- **Blocked, not mine**: the working-tree repair (deleted `atom_inventory`) still
+  breaks 15 test modules and 16 mypy errors in the checkout. The repo-wide gates
+  run clean once it lands.
