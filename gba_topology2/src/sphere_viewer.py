@@ -189,6 +189,25 @@ from gba_topology2.src.harmonic_nudge import (
     perfect_boundary_ports,
     reposition_ports_on_ring,
 )
+from gba_topology2.src.locator_workflow import (
+    DEFAULT_MODE as LOCATOR_DEFAULT_MODE,
+)
+from gba_topology2.src.locator_workflow import (
+    MODE_FIND_BASINS,
+    MODE_VIEW_WEDGE,
+    WedgeSelection,
+    basin_display_for_selection,
+    normalize_mode,
+    select_wedge_for_viewing,
+    wedge_panel_v_if,
+    wedge_status_message,
+)
+from gba_topology2.src.locator_workflow import (
+    MODE_ICONS as LOCATOR_MODE_ICONS,
+)
+from gba_topology2.src.locator_workflow import (
+    MODE_LABELS as LOCATOR_MODE_LABELS,
+)
 from gba_topology2.src.max_connection import (
     DiscGeometry,
     MaxConnection,
@@ -3146,6 +3165,18 @@ def run_sphere_viewer(
     # by nothing in trame, so the palette is supplied to ``createVuetify()``
     # through ``vuetify_config=`` on the layout below.
     default_field = field_items[0]["value"] if field_items else "Electron Density"
+    # The workflow mode, the very top of the drawer: "Find rho basins" is
+    # everything below, "View wedge" collapses it and shows the wedge panel.
+    # Bound to a Vuetify tab bar exactly as trame_viewer.py binds its Viewer /
+    # SCA Tools / GBA Tools selector, and the collapse is a v_if on this one key
+    # (see locator_workflow.basin_panel_v_if) so no parameter value is lost.
+    state.locator_mode = LOCATOR_DEFAULT_MODE
+    # The wedge the operator has picked, as a JSON-safe dict for the panel's
+    # readouts. The dataclass lives in locator_workflow; trame state carries the
+    # dict, because a dataclass is not JSON-safe and the template reads fields
+    # through mustache.
+    state.wedge_selection = WedgeSelection().to_dict()
+    state.wedge_status = wedge_status_message(WedgeSelection())
     state.plt_file = os.path.basename(session.plt_path)
     # The absolute path, for the overlay card's cross-system notice: an overlay
     # records its source as an absolute path, so comparing against a bare
@@ -4721,6 +4752,9 @@ def run_sphere_viewer(
         state.highlighted_cluster_id = cluster_id_for_cp(
             cp_item, _state_list(state.clusters_list, "clusters_list")
         )
+        # VIEW WEDGE: the glyph-click half of the wedge picker; the basin-centre
+        # half is in select_basin_center. Same gate, same effect.
+        _apply_wedge_pick(cp_item)
         render_window.Render()
         request_view_update()
 
@@ -5696,8 +5730,78 @@ def run_sphere_viewer(
         # basin Step 4: same for the refined boundary of the CP on screen, whose
         # connections ARE the ring's edges.
         _emit_refined_connections()
+        # VIEW WEDGE: the same click, when the wedge picker is armed, also
+        # selects the wedge basin. Placed last so it runs after the normal
+        # selection has settled, and it is the only wedge code that touches the
+        # scene -- the mode switch itself never gets here. The gate lives in
+        # locator_workflow: wedge mode, armed, an extremum. Everything else
+        # returns a selection that changes nothing, so orbiting the scene in
+        # wedge mode cannot replace the basin on screen.
+        _apply_wedge_pick(basin_item)
         render_window.Render()
         request_view_update()
+
+    def _apply_wedge_pick(picked_row: dict[str, Any] | None) -> None:
+        """Consume a scene click as a wedge selection, if one is armed.
+
+        Called from both selection paths, because a click on a maximum resolves
+        two ways in this viewer: on a CP glyph it lands in :func:`select_cp`,
+        and on a basin-centre marker in :func:`select_basin_center`. The wedge
+        must arm identically for either, so the gate is one function and both
+        callers pass the row they resolved.
+
+        Args:
+            picked_row: The CP or basin-centre row the click resolved to, or
+                ``None``.
+        """
+        armed = bool(state.wedge_selection.get("armed"))
+        if not armed:
+            return
+        selection = select_wedge_for_viewing(
+            picked_row, mode=state.locator_mode, armed=armed
+        )
+        state.wedge_selection = selection.to_dict()
+        state.wedge_status = wedge_status_message(selection)
+        if not selection.has_selection:
+            return
+        # The highlight IS the viewer's own single-basin rule: draw the boundary
+        # of the ONE centre named by the selection and turn every show-all switch
+        # off, so the selected ring is the only ring on screen.
+        for key, value in basin_display_for_selection(selection.polarity).items():
+            setattr(state, key, value)
+
+    @ctrl.add("arm_wedge_selection")
+    def arm_wedge_selection() -> None:
+        """Arm the wedge picker: the next click on an extremum picks the basin."""
+        selection = WedgeSelection(
+            cp_id=state.wedge_selection.get("cp_id"),
+            polarity=state.wedge_selection.get("polarity"),
+            armed=True,
+        )
+        state.wedge_selection = selection.to_dict()
+        state.wedge_status = wedge_status_message(selection)
+
+    @state.change("locator_mode")
+    def on_locator_mode_change(locator_mode: str | None = None, **kwargs: Any) -> None:
+        """Normalise the mode and keep the wedge panel's copy of it honest.
+
+        The collapse itself is Vue's: every basin card carries
+        ``v_if="locator_mode === 'find_basins'"`` and the wedge card carries the
+        complement, so nothing here draws or hides a panel. What this does is
+        refuse a mode the workflow does not know -- a mode that matches no card
+        would leave the drawer empty, which reads as a crash -- and refresh the
+        wedge panel's status line, which is worded for the mode it is shown in.
+
+        Args:
+            locator_mode: The mode the front end sent.
+            **kwargs: Unused trame change payload.
+        """
+        mode = normalize_mode(locator_mode)
+        if mode != locator_mode:
+            state.locator_mode = mode
+        state.wedge_status = wedge_status_message(
+            WedgeSelection.from_dict(state.wedge_selection)
+        )
 
     # 3D Direct Picking Ray-Caster
     picker = vtkCellPicker()
@@ -7320,6 +7424,33 @@ def run_sphere_viewer(
             # and edges come from VUE3_THEME_CONFIG (see the layout construction
             # above), which is the only mechanism that actually applies.
             with v3.VContainer(fluid=True, classes="pa-3"):
+                # -----------------------------------------------------------------
+                # WORKFLOW MODES: Find rho basins | View wedge
+                #
+                # The same construction trame_viewer.py uses for Viewer / SCA Tools
+                # / GBA Tools: a tab bar bound to one state key. The difference is
+                # what the switch drives. trame_viewer wraps each mode's controls
+                # in a VWindowItem, which here would mean re-indenting the ~2,800
+                # lines of basin controls; so every basin card carries
+                # v_if="locator_mode === 'find_basins'" instead, which collapses
+                # the same way and leaves each widget's state value intact.
+                # Switching mode touches no geometry: the 3D view keeps exactly the
+                # image the operator finished with.
+                # -----------------------------------------------------------------
+                with v3.VTabs(
+                    v_model=("locator_mode", LOCATOR_DEFAULT_MODE),
+                    density="compact",
+                    color="primary",
+                    grow=True,
+                    classes="mb-3 rounded elevation-1",
+                ):
+                    for _mode in (MODE_FIND_BASINS, MODE_VIEW_WEDGE):
+                        v3.VTab(
+                            LOCATOR_MODE_LABELS[_mode],
+                            value=_mode,
+                            prepend_icon=LOCATOR_MODE_ICONS[_mode],
+                        )
+
                 # Confirmation chip for the last "Save Parameters" write.
                 with html.Div(v_if="params_last_saved_path", classes="mb-2"):
                     v3.VChip(
@@ -7347,12 +7478,79 @@ def run_sphere_viewer(
                         classes="font-mono",
                     )
 
+                # -----------------------------------------------------------------
+                # VIEW WEDGE -- the wedge panel, and for now its ONLY control.
+                #
+                # The wedge viewer consumes what the basin locator produced, in
+                # this same process: the topology and the boundaries are already
+                # in memory, so no file and no subprocess sit between them. This
+                # step deliberately ships one button. Selecting a basin is the
+                # whole wedge UI until the wedge geometry itself is designed, and
+                # the scene changes only when the operator uses the button --
+                # switching to this tab leaves the basin image untouched.
+                # -----------------------------------------------------------------
+                with v3.VCard(
+                    v_if=wedge_panel_v_if(),
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center"
+                        ):
+                            v3.VIcon(
+                                LOCATOR_MODE_ICONS[MODE_VIEW_WEDGE],
+                                classes="mr-2",
+                                color="primary",
+                            )
+                            html.Span("View Wedge")
+                        v3.VCardSubtitle(
+                            "Pick a basin; its boundary is highlighted for wedge tracing"
+                        )
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-3 pb-2"):
+                        v3.VBtn(
+                            "Select wedge for viewing",
+                            prepend_icon="mdi-crosshairs-question",
+                            click=ctrl.arm_wedge_selection,
+                            variant="tonal",
+                            density="compact",
+                            color="primary",
+                            block=True,
+                            disabled=("wedge_selection.armed",),
+                        )
+                        v3.VAlert(
+                            "{{ wedge_status }}",
+                            type="info",
+                            variant="tonal",
+                            density="compact",
+                            classes="mt-2 text-caption",
+                        )
+                        with html.Div(v_if="wedge_selection.cp_id", classes="mt-2"):
+                            v3.VChip(
+                                "{{ wedge_selection.cp_id }}",
+                                size="x-small",
+                                color="primary",
+                                classes="font-mono mr-1",
+                            )
+                            v3.VChip(
+                                "{{ wedge_selection.polarity }}",
+                                size="x-small",
+                                variant="outlined",
+                            )
+
                 # Atom Selector -- the FIRST control, because which atom to
                 # work with is the operator's first decision. The list is the
                 # atoms the .plt carries AtomSphereData for, which on a
                 # partially analysed molecule is a subset of the molecule:
                 # arwen.plt has 33 atoms and data for 6.
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center"
@@ -7378,7 +7576,12 @@ def run_sphere_viewer(
                         )
 
                 # Atom & Mesh Geometry Card (Step 1 metrics)
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-1 font-weight-bold d-flex align-center"
@@ -7453,7 +7656,12 @@ def run_sphere_viewer(
                                 )
 
                 # Field Controls
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(classes="text-subtitle-2 font-weight-bold"):
                             html.Span("Condensed Field & Mesh")
@@ -7520,7 +7728,12 @@ def run_sphere_viewer(
                         )
 
                 # Step 1: Discrete Morse Detection
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -7634,7 +7847,12 @@ def run_sphere_viewer(
                             )
 
                 # Step 2: Micro-Clustering & Interactive 3D Picking
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -7754,7 +7972,7 @@ def run_sphere_viewer(
 
                 # Inspector Card: Selected Micro-Cluster
                 with v3.VCard(
-                    v_if="selected_cluster",
+                    v_if="locator_mode === 'find_basins' && selected_cluster",
                     elevation=3,
                     classes="mb-3 border-warning",
                     color="surface",
@@ -7857,7 +8075,12 @@ def run_sphere_viewer(
                                 )
 
                 # Step 4: Saddle String / Corridor Aggregation Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -7912,7 +8135,12 @@ def run_sphere_viewer(
                         )
 
                 # Step 5: Catastrophes (Monkey & Octupolar Saddles) & Boundary Ports Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -8051,7 +8279,12 @@ def run_sphere_viewer(
                                         )
 
                 # Step 6: Effective CP Reduction & Harmonic Nudge Assessment Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -8240,7 +8473,12 @@ def run_sphere_viewer(
                                         )
 
                 # Step 7: Basin Center Selection Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -8318,7 +8556,7 @@ def run_sphere_viewer(
 
                 # Inspector Card: Selected Basin Center
                 with v3.VCard(
-                    v_if="selected_basin_center",
+                    v_if="locator_mode === 'find_basins' && selected_basin_center",
                     elevation=3,
                     classes="mb-3 border-warning",
                     color="surface",
@@ -8381,7 +8619,12 @@ def run_sphere_viewer(
                                 )
 
                 # Basin Locator Step 2: Saddle Launch Seeds Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -8525,7 +8768,12 @@ def run_sphere_viewer(
                                 )
 
                 # Basin Locator Step 3: Basin Vertex Targets & Connection Loops Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -8935,7 +9183,12 @@ def run_sphere_viewer(
                 # the gate the connection stays a great circle; below it the path is
                 # traced from BOTH ends and any gap is closed with a great circle.
                 # The output is explicitly NOT smooth: smoothing is level 2.
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -9210,7 +9463,12 @@ def run_sphere_viewer(
                             )
 
                 # Basin Locator Step 4: Boundary Refinement (Additional Tools) Card
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
@@ -9765,7 +10023,12 @@ def run_sphere_viewer(
                 # loaded, not computed. Export is a pure state read -- the same
                 # overlay_from_sources the headless CLI calls -- so the file is a
                 # record of the pixels, not a re-derivation of them.
-                with v3.VCard(elevation=2, classes="mb-3", color="surface-variant"):
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
                             classes="text-subtitle-2 font-weight-bold d-flex align-center"
@@ -10026,7 +10289,7 @@ def run_sphere_viewer(
 
                 # Inspector Card: Selected Catastrophe
                 with v3.VCard(
-                    v_if="selected_catastrophe",
+                    v_if="locator_mode === 'find_basins' && selected_catastrophe",
                     elevation=3,
                     classes="mb-3 border-purple",
                     color="surface",
@@ -10107,7 +10370,7 @@ def run_sphere_viewer(
 
                 # Inspector Card: Selected Critical Point
                 with v3.VCard(
-                    v_if="selected_cp",
+                    v_if="locator_mode === 'find_basins' && selected_cp",
                     elevation=3,
                     classes="mb-3 border-primary",
                     color="surface",

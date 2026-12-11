@@ -1,0 +1,481 @@
+"""Unit tests for the locator workflow's mode state machine.
+
+The workflow is the top of the drawer: "Find rho basins" (everything the sphere
+viewer does today) and "View wedge" (the wedge viewer, which consumes the
+boundaries just located). Three behaviours are load-bearing and all three are
+pure, so they are tested here with no render window, no browser and no trame:
+
+1. **Collapse.** Basin panels are on screen in basin mode and off screen in
+   wedge mode, expressed as ``v_if`` strings -- the mechanism the drawer uses.
+2. **The scene survives the switch.** Nothing in this module touches geometry,
+   so the tests assert the module exposes no scene mutation: switching mode is
+   a panel event only.
+3. **The pick gate.** A click selects a basin only in wedge mode, only while
+   armed, and only on an extremum. A click on a saddle, a click while unarmed,
+   and a click in basin mode must all change nothing.
+
+The CP rows are the viewer's own flattened UI dicts, in both id spaces: a raw
+CP (``type == "maximum"``, ``id_label == "MAX_42"``) and an effective CP
+(``type == "E-MAX"``, ``id_label == "E-MAX_MC5"``).
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from gba_topology2.src.locator_workflow import (
+    DEFAULT_MODE,
+    MODE_FIND_BASINS,
+    MODE_ICONS,
+    MODE_LABELS,
+    MODE_VIEW_WEDGE,
+    PICK_ARMED_MESSAGE,
+    PICK_IDLE_MESSAGE,
+    PICK_REJECTED_MESSAGE,
+    PICK_SELECTED_MESSAGE,
+    WORKFLOW_MODES,
+    WedgeSelection,
+    basin_display_for_selection,
+    basin_panel_v_if,
+    cp_label,
+    is_basin_mode,
+    is_valid_mode,
+    is_wedge_mode,
+    mode_label,
+    normalize_mode,
+    polarity_of,
+    select_wedge_for_viewing,
+    wedge_panel_v_if,
+    wedge_status_message,
+)
+
+
+def _raw_cp(vertex_id: int, cp_type: str) -> dict[str, Any]:
+    prefix = {"maximum": "MAX", "minimum": "MIN", "saddle": "SAD"}[cp_type]
+    return {
+        "vertex_id": vertex_id,
+        "type": cp_type,
+        "id_label": f"{prefix}_{vertex_id}",
+        "is_effective": False,
+    }
+
+
+def _eff_cp(id_label: str, cp_type: str) -> dict[str, Any]:
+    kind = {"maximum": "E-MAX", "minimum": "E-MIN", "saddle": "E-SAD"}[cp_type]
+    return {
+        "vertex_id": -1,
+        "type": kind,
+        "id_label": id_label,
+        "is_effective": True,
+    }
+
+
+def _basin_row(center_id: str, polarity: str) -> dict[str, Any]:
+    """A basin-centre row: it names its polarity outright, and has no ``type``.
+
+    Clicking a basin-centre marker resolves here rather than to a CP row, so the
+    wedge picker must gate this shape too.
+    """
+    return {
+        "id": center_id,
+        "polarity": polarity,
+        "is_effective": True,
+        "vertex_id": -1,
+    }
+
+
+# --- mode identity -----------------------------------------------------------
+
+
+def test_the_two_modes_are_the_operators_two_words() -> None:
+    """The tab labels are the operator's own phrasing, in tab order."""
+    assert WORKFLOW_MODES == (MODE_FIND_BASINS, MODE_VIEW_WEDGE)
+    assert MODE_LABELS[MODE_FIND_BASINS] == "Find rho basins"
+    assert MODE_LABELS[MODE_VIEW_WEDGE] == "View wedge"
+    assert set(MODE_ICONS) == set(WORKFLOW_MODES)
+
+
+def test_the_drawer_opens_in_the_basin_locator() -> None:
+    """A wedge needs a basin, so the locator is the entry mode."""
+    assert DEFAULT_MODE == MODE_FIND_BASINS
+    assert is_basin_mode(DEFAULT_MODE)
+    assert not is_wedge_mode(DEFAULT_MODE)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [None, "", "sca", "gba", 0, "find_basins ", "FIND_BASINS"],
+)
+def test_an_unknown_mode_degrades_to_the_entry_mode(raw: Any) -> None:
+    """Trame can hand back None or a stale string; neither may blank the drawer.
+
+    A mode that matches no panel's ``v_if`` shows an empty drawer, which looks
+    like a crash to the operator.
+    """
+    assert normalize_mode(raw) == DEFAULT_MODE
+    assert is_basin_mode(raw)
+    assert not is_wedge_mode(raw)
+    assert mode_label(raw) == MODE_LABELS[DEFAULT_MODE]
+
+
+def test_the_two_modes_are_exclusive_and_exhaustive() -> None:
+    """Every mode is exactly one of the two, so exactly one panel set shows."""
+    for mode in WORKFLOW_MODES:
+        assert is_valid_mode(mode)
+        assert is_basin_mode(mode) != is_wedge_mode(mode)
+
+
+# --- the collapse ------------------------------------------------------------
+
+
+def test_basin_panels_are_bound_to_the_basin_mode() -> None:
+    """The collapse is a ``v_if`` on the mode variable, per panel."""
+    assert basin_panel_v_if() == "locator_mode === 'find_basins'"
+    assert basin_panel_v_if("my_mode") == "my_mode === 'find_basins'"
+
+
+def test_wedge_panels_are_bound_to_the_wedge_mode() -> None:
+    """The wedge panel shows only in wedge mode."""
+    assert wedge_panel_v_if() == "locator_mode === 'view_wedge'"
+    assert wedge_panel_v_if("my_mode") == "my_mode === 'view_wedge'"
+
+
+def test_the_two_v_if_expressions_are_never_both_true() -> None:
+    """The expressions are evaluated by Vue in the browser, so the strings
+    themselves must be disjoint: one mode variable, two distinct literals."""
+    basin = basin_panel_v_if()
+    wedge = wedge_panel_v_if()
+    assert basin != wedge
+    assert MODE_FIND_BASINS in basin and MODE_FIND_BASINS not in wedge
+    assert MODE_VIEW_WEDGE in wedge and MODE_VIEW_WEDGE not in basin
+
+
+def test_switching_mode_mutates_no_geometry() -> None:
+    """The mode switch is a panel event, never a scene event.
+
+    The operator's instruction is that clicking "View wedge" leaves the image
+    they finished with on screen. This module is the whole mode switch, so it
+    must not be able to touch a scene: no numpy, no VTK, no trame import.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.locator_workflow as lw
+
+    source_path = inspect.getsourcefile(lw)
+    assert source_path is not None
+    tree = ast.parse(pathlib.Path(source_path).read_text())
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported == {"__future__", "collections", "dataclasses", "typing"}, imported
+
+
+# --- polarity of a picked CP -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cp,expected",
+    [
+        (_raw_cp(42, "maximum"), "maximum"),
+        (_raw_cp(7, "minimum"), "minimum"),
+        (_raw_cp(9, "saddle"), None),
+        (_eff_cp("E-MAX_MC5", "maximum"), "maximum"),
+        (_eff_cp("E-MIN_MC2", "minimum"), "minimum"),
+        (_eff_cp("E-SAD_MC1", "saddle"), None),
+        (_basin_row("MAX_42", "maximum"), "maximum"),
+        (_basin_row("MIN_7", "minimum"), "minimum"),
+        ({"polarity": "maximum"}, "maximum"),
+        ({"polarity": "saddle", "type": "E-SAD"}, None),
+        (None, None),
+        ({}, None),
+        ({"type": None}, None),
+        ({"type": "unknown"}, None),
+    ],
+)
+def test_only_an_extremum_has_a_polarity(
+    cp: dict[str, Any] | None, expected: str | None
+) -> None:
+    """Basins belong to extrema; a saddle has no basin of its own.
+
+    Covers all three row shapes a click can resolve to: raw CP, effective CP,
+    and basin centre.
+    """
+    assert polarity_of(cp) == expected
+
+
+def test_cp_label_prefers_the_id_label() -> None:
+    """The row's own name is what the operator reads in the table."""
+    assert cp_label(_eff_cp("E-MAX_MC5", "maximum")) == "E-MAX_MC5"
+    assert cp_label(_raw_cp(42, "maximum")) == "MAX_42"
+    assert cp_label(_basin_row("MAX_42", "maximum")) == "MAX_42"
+    assert cp_label({"vertex_id": 3}) == "CP 3"
+    assert cp_label(None) == "?"
+
+
+# --- the pick gate -----------------------------------------------------------
+
+
+def test_an_armed_click_on_a_maximum_selects_its_basin() -> None:
+    """The one path that must work: wedge mode, armed, extremum."""
+    sel = select_wedge_for_viewing(_eff_cp("E-MAX_MC5", "maximum"), armed=True)
+    assert sel.cp_id == "E-MAX_MC5"
+    assert sel.polarity == "maximum"
+    assert sel.has_selection
+    # Arming is consumed by a successful pick: one click, one basin.
+    assert not sel.armed
+    assert sel.rejected == ""
+
+
+def test_an_armed_click_on_a_minimum_selects_its_basin() -> None:
+    """Minimum basins are wedge candidates too."""
+    sel = select_wedge_for_viewing(_raw_cp(7, "minimum"), armed=True)
+    assert sel.polarity == "minimum"
+    assert sel.cp_id == "MIN_7"
+
+
+def test_an_armed_click_on_a_basin_centre_selects_its_basin() -> None:
+    """The basin-centre click path must arm exactly like the glyph path.
+
+    Clicking a maximum in the 3D view resolves to a CP row when it hits the
+    glyph and to a basin-centre row when it hits the centre marker. The operator
+    sees one click, so both must select the same wedge.
+    """
+    sel = select_wedge_for_viewing(_basin_row("E-MAX_MC5", "maximum"), armed=True)
+    assert sel.cp_id == "E-MAX_MC5"
+    assert sel.polarity == "maximum"
+    assert sel.has_selection
+
+
+def test_a_click_in_basin_mode_selects_nothing() -> None:
+    """The click handler runs for every click in the scene.
+
+    In basin mode a click selects a CP for the basin tables; it must not also
+    hijack the wedge selection, and above all it must not redraw the boundary.
+    """
+    sel = select_wedge_for_viewing(
+        _eff_cp("E-MAX_MC5", "maximum"), mode=MODE_FIND_BASINS, armed=True
+    )
+    assert not sel.has_selection
+    assert sel.cp_id is None
+
+
+def test_an_unarmed_click_in_wedge_mode_selects_nothing() -> None:
+    """Clicking a glyph in wedge mode is camera work, not selection.
+
+    Without this gate, orbiting the scene would replace the highlighted basin
+    the operator is looking at.
+    """
+    sel = select_wedge_for_viewing(_eff_cp("E-MAX_MC5", "maximum"), armed=False)
+    assert not sel.has_selection
+    assert sel.rejected == ""
+
+
+def test_a_click_on_a_saddle_is_reported_not_selected() -> None:
+    """A saddle has no basin, so the panel must say why nothing happened."""
+    sel = select_wedge_for_viewing(_eff_cp("E-SAD_MC1", "saddle"), armed=True)
+    assert not sel.has_selection
+    assert sel.armed is False
+    assert sel.rejected == "E-SAD_MC1"
+
+
+def test_a_click_on_empty_space_is_reported() -> None:
+    """A click that hits no CP is a miss, and the picker disarms."""
+    sel = select_wedge_for_viewing(None, armed=True)
+    assert not sel.has_selection
+    assert sel.armed is False
+    assert sel.rejected == "Nothing"
+
+
+def test_a_stale_mode_string_cannot_select_a_basin() -> None:
+    """A mode the drawer does not know is basin mode, so the gate stays shut."""
+    sel = select_wedge_for_viewing(
+        _eff_cp("E-MAX_MC5", "maximum"), mode="gba", armed=True
+    )
+    assert not sel.has_selection
+
+
+# --- the highlight switches --------------------------------------------------
+
+
+def test_selecting_a_maximum_draws_only_its_own_boundary() -> None:
+    """The highlight is the viewer's existing single-basin rule.
+
+    ``show_basin_for_selected_maximum`` draws the boundary of the ONE centre
+    named by the selection; the show-all switches draw every basin. So the
+    selected ring is highlighted by being the only ring drawn.
+    """
+    switches = basin_display_for_selection("maximum")
+    assert switches["show_basin_for_selected_maximum"] is True
+    assert switches["show_basin_for_selected_minimum"] is False
+    assert switches["show_all_maximum_basins"] is False
+    assert switches["show_all_minimum_basins"] is False
+
+
+def test_selecting_a_minimum_draws_only_its_own_boundary() -> None:
+    """The minimum side mirrors the maximum side."""
+    switches = basin_display_for_selection("minimum")
+    assert switches["show_basin_for_selected_minimum"] is True
+    assert switches["show_basin_for_selected_maximum"] is False
+    assert switches["show_all_minimum_basins"] is False
+    assert switches["show_all_maximum_basins"] is False
+
+
+def test_no_selection_draws_no_boundary() -> None:
+    """With nothing selected every switch is off, so the scene is left alone."""
+    assert not any(basin_display_for_selection(None).values())
+    assert not any(basin_display_for_selection("nonsense").values())
+
+
+def test_the_mode_handler_never_rebuilds_the_pipeline() -> None:
+    """Switching to "View wedge" must not recompute the analysis.
+
+    The operator's requirement is that the wedge tab shows the image they
+    finished with in the basin locator. A mode handler that called
+    ``update_field()`` would rebuild the topology and re-project every ring, so
+    the scene the operator was looking at would be regenerated under them.
+    Pinned on source because the handler lives in the ``run_sphere_viewer``
+    closure, which pytest cannot invoke without a render window.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    tree = ast.parse(source)
+    handler = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "on_locator_mode_change"
+    )
+    called = {
+        call.func.id
+        for call in ast.walk(handler)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    }
+    for forbidden in ("update_field", "update_topology", "compute_and_show_max_basin"):
+        assert forbidden not in called, f"mode switch calls {forbidden}()"
+
+
+def test_the_wedge_panel_is_bound_to_the_wedge_mode_in_the_viewer() -> None:
+    """The viewer wires the panel to the mode key the module names.
+
+    A card whose ``v_if`` is spelled by hand can drift from the module's
+    constant, and the failure is silent: the panel simply never appears.
+    """
+    import inspect
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = inspect.getsource(sv)
+    # The wedge card calls the helper, so it cannot drift; the basin cards carry
+    # the expression as a literal, which is what this check protects.
+    assert "v_if=wedge_panel_v_if()" in source
+    assert f'v_if="{basin_panel_v_if()}"' in source
+    assert 'v_model=("locator_mode"' in source
+
+
+def test_the_switch_keys_are_the_viewer_state_names() -> None:
+    """The keys must be the viewer's own state variables.
+
+    A key that is not a watched trame state name silently draws nothing, which
+    is the failure mode the viewer's own comments warn about.
+    """
+    import inspect
+
+    from gba_topology2.src import sphere_viewer as sv
+
+    source = inspect.getsource(sv)
+    for key in basin_display_for_selection("maximum"):
+        assert f"state.{key}" in source, key
+
+
+# --- the panel's message -----------------------------------------------------
+
+
+def test_the_idle_message_tells_the_operator_to_arm_the_picker() -> None:
+    """Before anything is armed the panel explains the two-step gesture."""
+    assert wedge_status_message(WedgeSelection()) == PICK_IDLE_MESSAGE
+
+
+def test_the_armed_message_names_what_to_click() -> None:
+    """While armed the panel says to click an extremum."""
+    msg = wedge_status_message(WedgeSelection(armed=True))
+    assert msg == PICK_ARMED_MESSAGE
+    assert "maximum" in msg.lower()
+
+
+def test_the_selected_message_names_the_basin() -> None:
+    """After a pick the panel names the basin that is highlighted."""
+    msg = wedge_status_message(WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum"))
+    assert msg == PICK_SELECTED_MESSAGE.format(label="E-MAX_MC5", polarity="maximum")
+    assert "E-MAX_MC5" in msg
+
+
+def test_the_rejected_message_names_what_was_clicked() -> None:
+    """A rejected pick explains itself using the clicked row's id."""
+    msg = wedge_status_message(WedgeSelection(rejected="E-SAD_MC1"))
+    assert msg == PICK_REJECTED_MESSAGE.format(what="E-SAD_MC1")
+    assert "E-SAD_MC1" in msg
+
+
+def test_a_selection_is_json_safe_for_trame_state() -> None:
+    """The panel reads these fields through mustache, so they must serialise."""
+    sel = WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum", armed=True)
+    assert json.loads(json.dumps(sel.to_dict())) == {
+        "cp_id": "E-MAX_MC5",
+        "polarity": "maximum",
+        "armed": True,
+        "rejected": "",
+    }
+
+
+def test_a_selection_survives_a_state_round_trip() -> None:
+    """Read-modify-write on trame state goes through from_dict, not **kwargs."""
+    sel = WedgeSelection(cp_id="MIN_7", polarity="minimum", armed=True, rejected="X")
+    assert WedgeSelection.from_dict(sel.to_dict()) == sel
+
+
+def test_from_dict_ignores_keys_a_newer_build_added() -> None:
+    """A stale browser tab can hand back a dict with extra keys.
+
+    ``WedgeSelection(**raw)`` raises TypeError on an unknown key, and the raise
+    happens inside a state-change handler, where nothing catches it -- the whole
+    drawer goes blank. from_dict reads the fields it knows and ignores the rest.
+    """
+    raw = {
+        "cp_id": "E-MAX_MC5",
+        "polarity": "maximum",
+        "armed": True,
+        "rejected": "",
+        "wedge_scale": 2.5,
+    }
+    sel = WedgeSelection.from_dict(raw)
+    assert sel.cp_id == "E-MAX_MC5"
+    assert sel.polarity == "maximum"
+    assert sel.armed is True
+
+
+@pytest.mark.parametrize("raw", [None, "", 7, [], {"cp_id": None}])
+def test_from_dict_degrades_to_an_empty_selection(raw: Any) -> None:
+    """A missing or malformed state value means "nothing selected"."""
+    sel = WedgeSelection.from_dict(raw)
+    assert not sel.has_selection
+    assert not sel.armed
+    assert wedge_status_message(sel) == PICK_IDLE_MESSAGE
+
+
+def test_a_selection_without_a_polarity_is_not_a_selection() -> None:
+    """An id with no polarity cannot draw a basin, so it is not "selected"."""
+    assert not WedgeSelection(cp_id="E-MAX_MC5").has_selection
+    assert not WedgeSelection(polarity="maximum").has_selection
+    assert WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum").has_selection

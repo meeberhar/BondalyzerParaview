@@ -44,16 +44,26 @@ RECOMPUTE_CALL: Final[str] = "update_field"
 
 
 def _state_change_keys() -> tuple[list[str], str]:
-    """Read the ``@state.change(...)`` subscription lists out of the viewer source.
+    """Read the ``@state.change(...)`` subscription list of the recompute handler.
+
+    The viewer has more than one subscription: ``on_param_change`` watches every
+    analysis control and rebuilds the pipeline, while UI-only handlers (the
+    workflow mode switch, the atom selector) watch their own keys and redraw
+    nothing. This guard is about the first kind, so the subscription is
+    identified by the handler that calls the recompute entry point -- not by
+    source order, which silently handed this helper a UI-only handler as soon as
+    one was declared above ``on_param_change``, and then reported every analysis
+    control as unregistered.
 
     Returns:
-        Tuple ``(keys, handler_name)`` of the first ``state.change`` decorator
-        found and the function it decorates.
+        Tuple ``(keys, handler_name)`` of the recompute subscription.
 
     Raises:
-        AssertionError: If the viewer has no ``@state.change`` subscription at all.
+        AssertionError: If the viewer has no ``@state.change`` subscription at
+            all, or none whose handler recomputes.
     """
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
+    subscriptions: list[tuple[list[str], str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
@@ -70,8 +80,16 @@ def _state_change_keys() -> tuple[list[str], str]:
                     for arg in dec.args
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
                 ]
-                return keys, node.name
-    raise AssertionError("no @state.change(...) subscription found in sphere_viewer.py")
+                subscriptions.append((keys, node.name))
+    if not subscriptions:
+        raise AssertionError("no @state.change(...) subscription found in sphere_viewer.py")
+    for keys, name in subscriptions:
+        if _calls_recompute(name):
+            return keys, name
+    watched = ", ".join(f"{n} ({len(k)} keys)" for k, n in subscriptions)
+    raise AssertionError(
+        f"no @state.change(...) handler calls {RECOMPUTE_CALL}(); found {watched}"
+    )
 
 
 def _calls_recompute(handler_name: str) -> bool:

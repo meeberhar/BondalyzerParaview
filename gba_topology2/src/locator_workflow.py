@@ -1,0 +1,403 @@
+"""Locator Workflow: the two-mode state machine that fronts the basin locator.
+
+Why this module exists
+----------------------
+The sphere viewer grew one long drawer of controls for finding basins on the
+atom sphere. The wedge viewer is the *next* procedure, and it needs the same
+scene: the same ``.plt``, the same atom, the same field, the boundaries that
+were just located. The seam between them is therefore not a file and not a
+subprocess -- it is the viewer's own in-memory topology.
+
+So the integration is a mode switch at the top of the drawer, built the way
+``BondalyzerParaView/trame_viewer.py`` builds its Viewer / SCA Tools / GBA Tools
+selector: a Vuetify tab bar bound to one state variable, with each mode's
+controls shown by a ``v_if`` on that variable. This module owns the *state* of
+that switch and every decision the switch implies; the viewer supplies the
+widgets. Splitting it this way is what makes the workflow testable -- the whole
+state machine runs with no render window, no browser, and no trame state.
+
+The one rule that matters
+-------------------------
+**Changing mode is a panel-visibility event, never a scene event.** Clicking
+"View wedge" collapses the basin controls and must leave the 3D view exactly as
+the operator left it: same rings, same glyphs, same camera. The wedge panel
+starts with one control, "Select wedge for viewing", and the scene changes only
+when the operator *uses* it. A mode switch that redrew the scene would destroy
+the image the operator is looking at, which is the image they wanted to keep.
+
+Purity contract
+---------------
+Standard library only: no numpy, no VTK, no trame, no file reads. Every
+function is a pure function of its arguments, so the state machine is testable
+in isolation (AGENTS.md section 4).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+__all__ = [
+    "DEFAULT_MODE",
+    "MODE_FIND_BASINS",
+    "MODE_ICONS",
+    "MODE_LABELS",
+    "MODE_VIEW_WEDGE",
+    "PICK_ARMED_MESSAGE",
+    "PICK_IDLE_MESSAGE",
+    "PICK_REJECTED_MESSAGE",
+    "PICK_SELECTED_MESSAGE",
+    "WORKFLOW_MODES",
+    "WedgeSelection",
+    "basin_display_for_selection",
+    "basin_panel_v_if",
+    "cp_label",
+    "is_basin_mode",
+    "is_valid_mode",
+    "is_wedge_mode",
+    "mode_label",
+    "normalize_mode",
+    "polarity_of",
+    "select_wedge_for_viewing",
+    "wedge_panel_v_if",
+    "wedge_status_message",
+]
+
+#: The drawer's first mode: everything the sphere viewer does today.
+MODE_FIND_BASINS = "find_basins"
+
+#: The second mode: the wedge viewer, which consumes the basins just found.
+MODE_VIEW_WEDGE = "view_wedge"
+
+#: The modes, in tab order.
+WORKFLOW_MODES: tuple[str, ...] = (MODE_FIND_BASINS, MODE_VIEW_WEDGE)
+
+#: Tab labels, in the operator's words.
+MODE_LABELS: dict[str, str] = {
+    MODE_FIND_BASINS: "Find rho basins",
+    MODE_VIEW_WEDGE: "View wedge",
+}
+
+#: Tab icons, matching the viewer's existing ``mdi-*`` vocabulary.
+MODE_ICONS: dict[str, str] = {
+    MODE_FIND_BASINS: "mdi-target",
+    MODE_VIEW_WEDGE: "mdi-shape-polygon-plus",
+}
+
+#: The mode the drawer opens in. The wedge viewer has nothing to show until a
+#: basin exists, so the basin locator is the only sensible entry point.
+DEFAULT_MODE: str = MODE_FIND_BASINS
+
+#: The wedge panel's one control, before a pick has been armed.
+PICK_IDLE_MESSAGE = (
+    "Select a basin to view its wedge: press the button, then click the "
+    "extremum in the 3D view."
+)
+
+#: The wedge panel's message while the picker is armed.
+PICK_ARMED_MESSAGE = "Click a maximum (or minimum) in the 3D view to select its basin."
+
+#: The wedge panel's message after a successful pick. ``{label}`` and
+#: ``{polarity}`` are filled by :func:`wedge_status_message`.
+PICK_SELECTED_MESSAGE = (
+    "Wedge basin selected: {label} ({polarity}). Its boundary is highlighted."
+)
+
+#: The wedge panel's message when the click landed on something with no basin.
+PICK_REJECTED_MESSAGE = "{what} has no basin of its own. Click a maximum or a minimum."
+
+
+def is_valid_mode(mode: Any) -> bool:
+    """Whether ``mode`` is one of the workflow's modes.
+
+    Args:
+        mode: Candidate value; anything at all, since trame hands back whatever
+            the front end sent.
+
+    Returns:
+        ``True`` when ``mode`` names a mode.
+    """
+    return mode in WORKFLOW_MODES
+
+
+def normalize_mode(mode: Any) -> str:
+    """Coerce a mode value to a known mode.
+
+    Trame state can be ``None`` before the front end first syncs, and a stale
+    browser tab can send a string from an older build. Both must degrade to the
+    entry mode rather than to a drawer that shows no controls at all.
+
+    Args:
+        mode: Candidate value.
+
+    Returns:
+        The named mode, or :data:`DEFAULT_MODE`.
+    """
+    return mode if is_valid_mode(mode) else DEFAULT_MODE
+
+
+def is_basin_mode(mode: Any) -> bool:
+    """Whether basin-finding controls belong on screen.
+
+    Args:
+        mode: The current mode.
+
+    Returns:
+        ``True`` in :data:`MODE_FIND_BASINS`.
+    """
+    return normalize_mode(mode) == MODE_FIND_BASINS
+
+
+def is_wedge_mode(mode: Any) -> bool:
+    """Whether wedge controls belong on screen.
+
+    Args:
+        mode: The current mode.
+
+    Returns:
+        ``True`` in :data:`MODE_VIEW_WEDGE`.
+    """
+    return normalize_mode(mode) == MODE_VIEW_WEDGE
+
+
+def mode_label(mode: Any) -> str:
+    """The operator-facing label for a mode.
+
+    Args:
+        mode: The mode to name.
+
+    Returns:
+        Its label; the entry mode's label for an unknown value.
+    """
+    return MODE_LABELS[normalize_mode(mode)]
+
+
+def basin_panel_v_if(mode_var: str = "locator_mode") -> str:
+    """The ``v_if`` expression that keeps a basin panel on screen.
+
+    Applied to every control group the basin locator owns, this is the whole
+    collapse: Vue removes the panel from the drawer when the expression is
+    false, and the widget's state variable keeps its value, so switching back
+    restores the panel with the parameters exactly as they were left.
+
+    Args:
+        mode_var: Name of the trame state variable holding the mode.
+
+    Returns:
+        A JavaScript expression string for Vuetify's ``v_if``.
+    """
+    return f"{mode_var} === {MODE_FIND_BASINS!r}"
+
+
+def wedge_panel_v_if(mode_var: str = "locator_mode") -> str:
+    """The ``v_if`` expression that keeps a wedge panel on screen.
+
+    Args:
+        mode_var: Name of the trame state variable holding the mode.
+
+    Returns:
+        A JavaScript expression string for Vuetify's ``v_if``.
+    """
+    return f"{mode_var} === {MODE_VIEW_WEDGE!r}"
+
+
+def polarity_of(cp: Mapping[str, Any] | None) -> str | None:
+    """The basin polarity of a selected row, if it has one.
+
+    Accepts every row shape a click in the viewer can resolve to, because the
+    wedge picker must gate them identically:
+
+    - a raw CP carries ``type == "maximum"``;
+    - an effective CP carries ``type == "E-MAX"``;
+    - a basin-centre row carries ``polarity == "maximum"`` outright.
+
+    A saddle is not a basin centre, so it has no polarity here.
+
+    Args:
+        cp: A row from ``all_cps_list``, ``effective_cps_list`` or
+            ``basin_centers_list``, or ``None``.
+
+    Returns:
+        ``"maximum"``, ``"minimum"``, or ``None`` when the row is absent or is
+        not an extremum.
+    """
+    if not cp:
+        return None
+    stated = str(cp.get("polarity") or "").strip().lower()
+    if stated in {"maximum", "minimum"}:
+        return stated
+    kind = str(cp.get("type") or "").strip().upper()
+    if kind in {"MAXIMUM", "MAX", "E-MAX", "E-MAXIMUM"}:
+        return "maximum"
+    if kind in {"MINIMUM", "MIN", "E-MIN", "E-MINIMUM"}:
+        return "minimum"
+    return None
+
+
+def cp_label(cp: Mapping[str, Any] | None) -> str:
+    """The display name of a selected row.
+
+    Args:
+        cp: A CP or basin-centre row, or ``None``.
+
+    Returns:
+        Its ``id_label``, falling back to ``id`` (basin-centre rows), then
+        ``vertex_id``, then ``"?"``.
+    """
+    if not cp:
+        return "?"
+    for key in ("id_label", "id"):
+        value = cp.get(key)
+        if value:
+            return str(value)
+    vertex_id = cp.get("vertex_id")
+    return f"CP {vertex_id}" if vertex_id is not None else "?"
+
+
+@dataclass(frozen=True)
+class WedgeSelection:
+    """The wedge the operator has selected, and how it got there.
+
+    Attributes:
+        cp_id: Id of the selected extremum, or ``None`` when nothing is
+            selected.
+        polarity: ``"maximum"`` / ``"minimum"``, or ``None``.
+        armed: Whether the picker is waiting for a click.
+        rejected: A row naming what the last click landed on that has no basin,
+            for the panel to report. ``""`` when the last click was fine.
+    """
+
+    cp_id: str | None = None
+    polarity: str | None = None
+    armed: bool = False
+    rejected: str = ""
+
+    @property
+    def has_selection(self) -> bool:
+        """Whether a basin is selected.
+
+        Returns:
+            ``True`` when both an id and a polarity are set.
+        """
+        return bool(self.cp_id) and bool(self.polarity)
+
+    def to_dict(self) -> dict[str, Any]:
+        """A JSON-safe view for trame state and the panel's mustache strings.
+
+        Returns:
+            A plain dict of the four fields.
+        """
+        return {
+            "cp_id": self.cp_id,
+            "polarity": self.polarity,
+            "armed": self.armed,
+            "rejected": self.rejected,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> WedgeSelection:
+        """Rebuild a selection from the dict carried in trame state.
+
+        Read-modify-write on state goes through this, never ``cls(**raw)``:
+        trame hands back whatever the front end last sent, and a dict carrying
+        an extra key (a field a newer build added, a key a browser tab restored)
+        would raise a ``TypeError`` inside a state-change handler, where nothing
+        catches it.
+
+        Args:
+            raw: The dict from state; anything else yields an empty selection.
+
+        Returns:
+            The selection those fields describe.
+        """
+        if not isinstance(raw, Mapping):
+            return cls()
+        cp_id = raw.get("cp_id")
+        polarity = raw.get("polarity")
+        return cls(
+            cp_id=str(cp_id) if cp_id else None,
+            polarity=str(polarity) if polarity else None,
+            armed=bool(raw.get("armed")),
+            rejected=str(raw.get("rejected") or ""),
+        )
+
+
+def select_wedge_for_viewing(
+    cp: Mapping[str, Any] | None,
+    mode: Any = MODE_VIEW_WEDGE,
+    armed: bool = True,
+) -> WedgeSelection:
+    """Decide what a click in the wedge panel's pick mode selects.
+
+    The gate is deliberately strict, because the click handler runs for every
+    click in the scene: a click must select a basin only in wedge mode, only
+    while the picker is armed, and only on an extremum. Anything else returns a
+    selection that changes nothing, so an unarmed click in wedge mode cannot
+    silently redraw the operator's basin.
+
+    Args:
+        cp: The CP row nearest the click, or ``None`` when the click hit no CP.
+        mode: The current workflow mode.
+        armed: Whether "Select wedge for viewing" is armed.
+
+    Returns:
+        The new :class:`WedgeSelection`. ``cp_id`` is ``None`` when the click
+        selected nothing; ``rejected`` names the thing that has no basin.
+    """
+    if not is_wedge_mode(mode) or not armed:
+        return WedgeSelection(armed=bool(armed))
+    if cp is None:
+        return WedgeSelection(armed=False, rejected="Nothing")
+    polarity = polarity_of(cp)
+    if polarity is None:
+        return WedgeSelection(armed=False, rejected=cp_label(cp))
+    return WedgeSelection(
+        cp_id=cp_label(cp),
+        polarity=polarity,
+        armed=False,
+    )
+
+
+def basin_display_for_selection(polarity: str | None) -> dict[str, bool]:
+    """The viewer switches that draw exactly one basin boundary.
+
+    This is the highlight, and it reuses the viewer's existing display rule
+    rather than inventing a second one: ``show_basin_for_selected_*`` draws the
+    boundary of the ONE centre named by the current selection, and the
+    ``show_all_*`` switches draw every basin. Turning the selected side on and
+    the show-all side off for both polarities leaves a single ring on screen --
+    the selected basin, highlighted by being the only thing drawn.
+
+    Args:
+        polarity: The selected basin's polarity, or ``None`` to draw none.
+
+    Returns:
+        The four switch values, keyed by the viewer's own state names.
+    """
+    return {
+        "show_basin_for_selected_maximum": polarity == "maximum",
+        "show_basin_for_selected_minimum": polarity == "minimum",
+        "show_all_maximum_basins": False,
+        "show_all_minimum_basins": False,
+    }
+
+
+def wedge_status_message(selection: WedgeSelection) -> str:
+    """The sentence the wedge panel shows for a selection.
+
+    Args:
+        selection: The current wedge selection.
+
+    Returns:
+        One of the ``PICK_*`` messages, formatted.
+    """
+    if selection.has_selection:
+        return PICK_SELECTED_MESSAGE.format(
+            label=selection.cp_id, polarity=selection.polarity
+        )
+    if selection.rejected:
+        return PICK_REJECTED_MESSAGE.format(what=selection.rejected)
+    if selection.armed:
+        return PICK_ARMED_MESSAGE
+    return PICK_IDLE_MESSAGE

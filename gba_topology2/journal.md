@@ -9114,3 +9114,117 @@ point, all within 0.0063 A of the enclosed nucleus.
 - **Blocked, not mine**: the working-tree repair (deleted `atom_inventory`) still
   breaks 15 test modules and 16 mypy errors in the checkout. The repo-wide gates
   run clean once it lands.
+
+## 2026-12-11 — The drawer gets a spine: "Find rho basins" / "View wedge"
+
+The wedge viewer is a second procedure on the same scene, so the seam between
+the two is not a file and not a subprocess. It is the viewer's own in-memory
+topology, and the integration is a mode switch at the top of the drawer. This
+unit ships the switch, the collapse, and one wedge control. No wedge geometry.
+
+### What the operator asked for, and the one word that decided the design
+
+"Selecting wedge viewer ... the menu items for finding basin should collapse."
+The reference given was `BondalyzerParaView/trame_viewer.py`, which does exactly
+this for Viewer / SCA Tools / GBA Tools. Reading it settled the construction:
+
+```python
+with v3.VTabs(v_model=("active_nav_mode", "overview"), density="compact",
+              color="primary", grow=True, classes="mb-3 rounded elevation-1"):
+    v3.VTab("SCA Tools", value="sca", prepend_icon="mdi-layers-outline", ...)
+```
+
+trame_viewer then wraps each mode's controls in a `VWindowItem`. **That part was
+not copied.** The sphere viewer's drawer is one function with 18 top-level cards
+spanning ~2,800 lines; wrapping them in a `VWindowItem` means re-indenting all
+of them, which turns a reviewable change into a diff nobody can read. The
+collapse is instead a `v_if="locator_mode === 'find_basins'"` on each card --
+one line per card, identical behaviour, and Vue's `v_if` removes the widget
+while leaving its state variable's value alone, so switching back restores every
+slider and switch exactly as it was left. The wedge card uses the complement.
+
+### The rule that shaped everything downstream
+
+**Changing mode is a panel-visibility event, never a scene event.** The
+operator's words: "I should see in the view window the image I finished with in
+sphere viewer." So `on_locator_mode_change` normalises the mode and refreshes one
+status string. It calls no `update_field`, no `update_topology`, no basin
+compute. Pinned by `test_the_mode_handler_never_rebuilds_the_pipeline`, on
+source, because the handler lives in the `run_sphere_viewer` closure.
+
+### The highlight is a rule the viewer already had
+
+"clicking on say, a maximum in the view window will highlight the boundary of
+the selected basin." The temptation was to write a highlight renderer. The
+viewer already draws the boundary of the ONE centre named by the selection
+(`show_basin_for_selected_maximum`) and, separately, every basin
+(`show_all_maximum_basins`). So the highlight is:
+
+```python
+basin_display_for_selection(polarity)  # selected side on, both show-all sides off
+```
+
+One ring on screen, the selected one, drawn by code that was already tested.
+`basin_display_for_selection` returns the viewer's own state names, and a test
+asserts each appears as `state.<name>` in the viewer, because a key that is not
+a real state variable silently draws nothing -- the failure mode the viewer's own
+comments warn about.
+
+### The pick gate, and why it is so defensive
+
+`on_scene_click` fires for every click in the viewport, including the drags that
+orbit the camera. A wedge picker wired naively to it replaces the basin on
+screen every time the operator rotates the scene. So `select_wedge_for_viewing`
+requires all three of: wedge mode, armed, an extremum. Everything else returns a
+selection that changes nothing. A saddle is refused *by name* -- "E-SAD_MC1 has
+no basin of its own" -- because silence after a click reads as a broken button.
+
+Three row shapes reach the gate, because a click on a maximum resolves three
+ways: a raw CP (`type == "maximum"`), an effective CP (`type == "E-MAX"`), and a
+basin-centre row (`polarity == "maximum"`, no `type` at all). The last one is
+why the hook sits in BOTH `select_cp` (glyph hit) and `select_basin_center`
+(centre-marker hit): the operator sees one click, so both must arm identically.
+
+### Two things the tests caught that the code did not expect
+
+**`_state_change_keys()` assumed source order.** `tests/test_sphere_viewer_param_triggers.py`
+reads the recompute subscription out of the AST by returning the FIRST
+`@state.change` decorator in the file. Declaring a UI-only handler above
+`on_param_change` made that helper return `['locator_mode']` as "the registry",
+and 6 tests then reported every analysis control as unregistered. The fix is in
+the helper, not the viewer: identify the subscription by the handler that
+actually calls `update_field`, which is what the guard has always meant. A
+guard that breaks when a second handler is added was never testing what it
+claimed.
+
+**`WedgeSelection(**raw)` is not safe on trame state.** A dict from a stale
+browser tab carrying one extra key raises `TypeError` inside a state-change
+handler, where nothing catches it, and the drawer goes blank. `from_dict` reads
+the fields it knows and ignores the rest.
+
+### Validation
+
+- `tests/test_locator_workflow.py`: 56 tests, all passing. The module is
+  standard-library only, asserted by an AST check of its own import list, so the
+  state machine is testable with no render window, no browser, no trame.
+- **The real viewer, launched headless against the committed
+  `tests/fixtures/plt/arwen_atoms4_26_spheres.plt`** and driven in a browser:
+  both tabs render; clicking "View wedge" removes all 18 basin cards and shows
+  the wedge panel; clicking "Find rho basins" restores all 18 and the wedge
+  panel is gone; the 3D scene is unchanged across both switches; "Select wedge
+  for viewing" disables itself and the status line changes to the armed message.
+- `ruff format` / `ruff check` / `mypy` clean on the touched files.
+- Full suite: **1848 passed, 7 skipped** (excluding
+  `tests/test_sphere_viewer_basin_groups.py`, which carries the in-flight
+  `atom_inventory` repair).
+
+### Not done in this unit, deliberately
+
+- The wedge panel has ONE control. The wedge geometry, the seed points, and the
+  gradient paths are the next units; the operator asked to stop here.
+- The basin boundary is highlighted, not extracted. Nothing is handed to a wedge
+  routine yet -- that handoff is the next seam.
+- `tests/test_sphere_viewer_basin_groups.py` is still excluded: the working-tree
+  repair of the deleted `atom_inventory` is in flight. `gba_topology2/src/atom_inventory.py`
+  was restored from `HEAD` (it is committed; only the local deletion was
+  uncommitted), which is what made the viewer runnable again.
