@@ -8900,3 +8900,99 @@ collection of 15 test modules and leaves 16 mypy errors in 2 files. That repair
 is the operator's, and steps 2/3 are pure modules that do not import the viewer,
 so they are unaffected. The full gates run as soon as the tree is repaired,
 before anything here is merged.
+
+---
+
+### [Entry 066] The Ring Was Not a Ring: Edge Chaining, and Why "Inside" Is a Winding Number
+
+- **Objective**: make Checkpoint 2 viewable. `tools/preview_wedge.py` was built to
+  render the seeds of a real exported overlay, and it refused to cooperate: every
+  seed was reported outside the boundary. Two real defects were behind that
+  message, both in code that had already shipped.
+
+#### The rings in every exported overlay are not closed curves
+
+`basin_overlay._concatenate` joined the ring's edge polylines in `edge_ids` list
+order. That order is *grouped by saddle* (`SAD_12[0], SAD_12[1], SAD_15[0], ...`)
+while the ring's `node_ids` *alternate* minimum and saddle, and every stored
+polyline is saddle-first. Concatenating in list order therefore teleported back to
+the saddle at each join.
+
+Measured on `Pd_06_10k_rotated_system_rho_overlay.overlay.json`: every 8-edge ring
+had **7 jumps of ~1.04 rad in 8 edges**. The exported `unit_points` were not a
+boundary at all -- they were 8 arcs laid end to end in the wrong order.
+
+The fix chains the edges by geometry: from the current free end, take the free end
+of any unused edge that is nearest in Chebyshev distance, and flip that edge if
+that end is its far end. No topology, no assumptions about storage order. On the
+real file all six rings now close exactly (every join gap 0.0000, max step 1.04 ->
+0.044 rad).
+
+The lesson about the tests: `_square_ring` / `_paths` stored each path *already in
+traversal order*, which is exactly the case that worked. The two new tests
+(`test_saddle_first_paths_grouped_by_saddle_still_form_one_circuit`,
+`test_path_order_does_not_change_the_ring`) store them saddle-first and shuffled.
+
+#### "Inside a ring" was a convex-hull test
+
+`wedge_seeds.inside_ring` intersected the half-plane of every edge. That is the
+**geodesic convex hull**, not the interior: it cuts straight across every
+concavity. A basin boundary is deeply concave -- the Pd basins swing from 44 deg to
+81 deg in radius as they go round, a four-petalled flower, because their vertices
+are minima and saddles at very different distances from the enclosed extremum.
+
+`inside_ring` is now a winding number: each edge contributes the signed angle its
+endpoints sweep in the plane perpendicular to the sample, and a sample is inside
+when its winding matches the winding of the enclosed extremum. Tying the answer to
+the extremum is what makes the predicate and the inward offset agree by
+construction -- both define "in" as "where the basin's own extremum is".
+
+Two analytic regressions are in `TestInsideRing`: a notched cap (the hull cuts
+across the mouth of the notch and drops the dip, where an inward offset puts a
+seed) and a 16-vertex zig-zag ring (the half-plane intersection goes EMPTY in the
+thin tube just inside the ring, so the hull test rejects every seed).
+
+**Correction to an earlier claim.** The first version of this entry said the
+edge-side test rejected the rings' own enclosed maximum. That is false: once the
+concatenation is repaired the old predicate accepts the target. The real-data
+failure was the broken concatenation. The winding predicate is still the right
+choice -- exact for a non-convex ring, and the zig-zag test shows the hull test
+genuinely fails near the ring -- but the claim is recorded here so nobody chases
+the wrong bug.
+
+#### The remaining warning is a design question, not a bug
+
+With both fixes, the 4-node rings seed cleanly at one grid spacing. The 8-node
+rings still report ~45% of seeds outside, and **raising `offset_spacings` makes it
+worse**, which rules out the chord-dip explanation. The cause is the petal
+geometry: the inward normal is `cross(radial, tangent)`, and around the tip of a
+petal that direction points along the petal, so the seed crosses a nearby flank.
+An independent radial test agrees with the winding predicate 369/378, so the
+predicate is not at fault.
+
+A target-directed normal (rotate toward the enclosed extremum along the great
+circle through the point and the target) gives 378/378 inside on all six rings at
+every offset tried. That is a change to the *definition* of the seed ring, so it is
+an operator decision, not a fix to slip in.
+
+#### Files
+
+* `gba_topology2/src/basin_overlay.py` -- `_concatenate` chains by geometry,
+  `_chebyshev` added.
+* `gba_topology2/src/wedge_seeds.py` -- `inside_ring` is a winding number;
+  `_ring_winding`, `_on_ring`; the seed warning names both crossing modes.
+* `tests/test_wedge_seeds.py` -- `_convex_hull_inside` (the retired predicate, kept
+  so the tests can show the two disagreeing), `_zigzag_ring`, 3 new tests.
+* `tests/test_basin_overlay.py` -- 2 new ring-assembly tests.
+* `gba_topology2/src/wedge_scene.py`, `tests/test_wedge_scene.py`,
+  `tools/preview_wedge.py` -- new: the Step 2/3 scene assembly and the headless
+  checkpoint renderer.
+
+#### Validation
+
+`tests/test_wedge_seeds.py` (75), `tests/test_gradient_paths.py` (56),
+`tests/test_wedge_scene.py` (34), `tests/test_basin_overlay.py` (58): 222 passed,
+1 pre-existing failure (`test_a_merged_overlay_recounts_from_the_joined_rings`,
+from the deleted `atom_inventory` import in `sphere_viewer.py`). `ruff format`,
+`ruff check` and `mypy` are clean on every file touched here. The repo-wide gates
+are still blocked by the in-flight tree repair.
