@@ -1,0 +1,955 @@
+"""Wedge Seeds: turn one basin boundary into an inner, smoothed seed ring.
+
+Why this module exists
+----------------------
+The basin boundary IS the separatrix. A gradient path started exactly on a
+separatrix terminates at the saddle the separatrix passes through -- that is
+what a separatrix is -- so seeds placed ON the boundary are degenerate: every
+one of them runs to a saddle and none of them enters the basin. To build the
+3D wedge out of gradient paths, the paths must start just INSIDE the boundary,
+off the separatrix, where they fall into the basin's own attractor.
+
+So this module does exactly one job: take the closed ring of one basin and
+produce the seed points for the 3D gradient integration,
+
+1. resampled to uniform arc length (the ring is a concatenation of arcs with
+   kinks at the nodes, and offsetting a kinked curve inherits the kinks),
+2. stepped inward by ``k`` grid spacings, in the sphere's tangent plane,
+   toward the extremum the ring encloses,
+3. smoothed, so the inner seeded boundary is as smooth as the geometry allows.
+
+The offset is a great-circle step, not a translation: a point rotated toward
+the interior by ``distance / radius`` radians stays exactly on the sphere, so
+the seeds sit on the same surface the boundary was drawn on. A tangent-plane
+translation would push them off it by ``distance**2 / (2 * radius)``.
+
+The frame contract is inherited from :mod:`gba_topology2.src.basin_overlay`:
+ring geometry is **unit radials in the centred atom frame**, and world points
+are ``unit * radius + center``. This module works in unit radials and converts
+at the edges, so a seed can be placed on any sphere the reader names.
+
+Pure module: numpy and the standard library only. No VTK, no trame, no file
+reads at import time, so the geometry is testable in isolation.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+#: Point input accepted by every geometry function: a sequence of 3-sequences
+#: (JSON-safe, what an overlay file carries) or an ``(N, 3)`` array (what the
+#: module itself produces between steps).
+PointLike = Sequence[Sequence[float]] | NDArray[np.float64]
+
+#: A single direction: a 3-sequence or a length-3 array.
+VecLike = Sequence[float] | NDArray[np.float64]
+
+__all__ = [
+    "DEFAULT_N_SEEDS_PER_SEGMENT",
+    "DEFAULT_OFFSET_SPACINGS",
+    "DEFAULT_SMOOTH_ITERATIONS",
+    "SEED_SCHEMA_VERSION",
+    "SeedPoint",
+    "SeedSet",
+    "enclosed_target_unit",
+    "generate_seeds",
+    "inside_ring",
+    "inward_unit_normals",
+    "offset_ring_inward",
+    "resample_ring",
+    "ring_tangents",
+    "seed_set_from_dict",
+    "seed_set_to_dict",
+    "seeds_from_overlay",
+    "smooth_ring",
+    "unit_arc_lengths",
+]
+
+#: A unit radial, as a plain tuple so it is JSON-safe without a converter.
+Point = tuple[float, float, float]
+
+#: Seeds per boundary segment. Ten per segment is the operator's opening
+#: number: enough to see the structure of the wedge wall, few enough that the
+#: paths stay individually legible on screen.
+DEFAULT_N_SEEDS_PER_SEGMENT = 10
+
+#: Offset from the boundary, in grid spacings. One spacing is the smallest step
+#: the data can express; it is a control, not a constant, because one Pd
+#: spacing is ~27% of a typical atomic sphere radius while a fine molecular
+#: mesh is far smaller.
+DEFAULT_OFFSET_SPACINGS = 1.0
+
+#: Laplacian passes on the inner ring. Light on purpose: the point is to remove
+#: the resampling's polygonal wobble, not to shrink the basin.
+DEFAULT_SMOOTH_ITERATIONS = 3
+
+#: Smoothing strength per pass, in ``(0, 0.5]``. Above 0.5 the Laplacian
+#: over-relaxes and a closed ring can invert.
+SMOOTH_LAMBDA = 0.25
+
+#: Tolerance on the unit-norm check of an input ring, shared with the overlay
+#: reader so both modules accept the same files.
+UNIT_NORM_TOL = 1e-6
+
+#: Schema of a seed document. Independent of the overlay's schema version: a
+#: seed set is a derived artifact with a different lifetime.
+SEED_SCHEMA_VERSION = 1
+
+#: Below this, two consecutive ring points are the same point and the arc
+#: between them carries no direction.
+_DEGENERATE_ARC = 1e-12
+
+
+def _pt(vec: Sequence[float] | NDArray[np.float64]) -> Point:
+    """Return a 3-vector as a plain float tuple, for JSON and dataclass fields.
+
+    Args:
+        vec: A length-3 sequence or array.
+
+    Returns:
+        ``(float(vec[0]), float(vec[1]), float(vec[2]))``.
+    """
+    return (float(vec[0]), float(vec[1]), float(vec[2]))
+
+
+def _as_unit_array(unit_points: PointLike, what: str) -> NDArray[np.float64]:
+    """Validate a sequence of unit radials and return it as ``(N, 3)`` floats.
+
+    Args:
+        unit_points: The points to validate, each a 3-sequence.
+        what: Description used in the error messages.
+
+    Returns:
+        An ``(N, 3)`` float64 array of the points, unmodified.
+
+    Raises:
+        ValueError: Fewer than three points, a non-3-coordinate point, a
+            non-finite coordinate, a zero vector, or a point whose norm is not
+            one. The norm check is the same guard the overlay reader applies:
+            a ring of world coordinates read as unit radials produces a
+            plausible picture of the wrong geometry, which is the failure mode
+            that must not announce itself by looking fine.
+    """
+    pts: NDArray[np.float64] = np.asarray(unit_points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"{what}: expected (N, 3) points, got shape {pts.shape}")
+    if len(pts) < 3:
+        raise ValueError(
+            f"{what}: a closed ring needs at least 3 points, got {len(pts)}"
+        )
+    if not bool(np.all(np.isfinite(pts))):
+        raise ValueError(f"{what}: non-finite coordinate")
+    norms = np.linalg.norm(pts, axis=1)
+    if bool(np.any(norms <= 0.0)):
+        raise ValueError(f"{what}: a point coincides with the centre; no radial")
+    if bool(np.any(np.abs(norms - 1.0) > UNIT_NORM_TOL)):
+        bad = int(np.argmax(np.abs(norms - 1.0)))
+        raise ValueError(
+            f"{what}: point {tuple(pts[bad])} has norm {norms[bad]:.9f}, not 1. "
+            "Ring geometry is UNIT radials in the centred atom frame."
+        )
+    return pts
+
+
+def unit_arc_lengths(unit_points: PointLike) -> NDArray[np.float64]:
+    """Angular length of each arc of a closed ring, in radians.
+
+    The ring closes from the last point back to the first, the same convention
+    as :attr:`basin_overlay.OverlayRing.unit_points`, so the result has one
+    entry per point and the last entry is the closing arc.
+
+    Args:
+        unit_points: The ring as unit radials.
+
+    Returns:
+        ``(N,)`` array of arc angles in radians. Multiply by the sphere radius
+        to get Angstrom.
+    """
+    pts = _as_unit_array(unit_points, "unit_arc_lengths")
+    nxt = np.roll(pts, -1, axis=0)
+    dots: NDArray[np.float64] = np.clip(np.einsum("ij,ij->i", pts, nxt), -1.0, 1.0)
+    angles: NDArray[np.float64] = np.arccos(dots)
+    return angles
+
+
+def _slerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+    """Interpolate along the great circle from ``a`` to ``b``.
+
+    Args:
+        a: Start unit radial.
+        b: End unit radial.
+        t: Fraction of the arc, in ``[0, 1]``.
+
+    Returns:
+        The interpolated unit radial. Falls back to normalised linear
+        interpolation when the arc is too small for the spherical formula to
+        be numerically meaningful.
+    """
+    omega = float(np.arccos(np.clip(float(np.dot(a, b)), -1.0, 1.0)))
+    if omega < _DEGENERATE_ARC:
+        out = a + t * (b - a)
+    else:
+        s = math.sin(omega)
+        out = (math.sin((1.0 - t) * omega) * a + math.sin(t * omega) * b) / s
+    n = float(np.linalg.norm(out))
+    return out / n if n > 0.0 else a
+
+
+def resample_ring(unit_points: PointLike, n_points: int) -> tuple[Point, ...]:
+    """Resample a closed ring to uniform arc length.
+
+    This is what makes the inner boundary smooth. A basin ring is the
+    concatenation of one arc per connection, so it has a direction kink at
+    every node; resampling first means the offset is applied to a curve whose
+    tangent is well defined at every seed, instead of inheriting the kinks.
+
+    Args:
+        unit_points: The ring as unit radials, endpoints NOT repeated.
+        n_points: Number of output points. Must be at least 3.
+
+    Returns:
+        ``n_points`` unit radials, equally spaced in angle along the ring,
+        starting at the ring's own first point.
+
+    Raises:
+        ValueError: The ring is invalid (see :func:`_as_unit_array`), the ring
+            has zero total length, or ``n_points`` is below 3.
+    """
+    if n_points < 3:
+        raise ValueError(f"n_points must be at least 3, got {n_points}")
+    pts = _as_unit_array(unit_points, "resample_ring")
+    arcs = unit_arc_lengths(pts)
+    total = float(arcs.sum())
+    if total <= _DEGENERATE_ARC:
+        raise ValueError("resample_ring: ring has zero total arc length")
+    starts = np.concatenate(([0.0], np.cumsum(arcs)[:-1]))
+    out: list[Point] = []
+    for j in range(n_points):
+        target = j * total / n_points
+        i = int(np.searchsorted(starts, target, side="right") - 1)
+        i = min(max(i, 0), len(pts) - 1)
+        arc = float(arcs[i])
+        t = 0.0 if arc <= _DEGENERATE_ARC else (target - float(starts[i])) / arc
+        nxt = pts[(i + 1) % len(pts)]
+        out.append(_pt(_slerp(pts[i], nxt, min(max(t, 0.0), 1.0))))
+    return tuple(out)
+
+
+def ring_tangents(unit_points: PointLike) -> NDArray[np.float64]:
+    """Unit tangent of a closed ring at every point, in traversal order.
+
+    Central differences over the neighbours, with the radial component
+    projected out: the raw difference of two points on a sphere is a chord, and
+    the chord is only tangent to first order. Projecting makes the frame exact,
+    which matters because the inward direction is built from the cross product
+    with this vector.
+
+    Args:
+        unit_points: The ring as unit radials.
+
+    Returns:
+        ``(N, 3)`` unit tangents, perpendicular to the corresponding radial.
+
+    Raises:
+        ValueError: The ring is invalid, or a point has no direction (its two
+            neighbours coincide, e.g. a duplicated vertex in the input).
+    """
+    pts = _as_unit_array(unit_points, "ring_tangents")
+    raw = np.roll(pts, -1, axis=0) - np.roll(pts, 1, axis=0)
+    tangents = raw - np.einsum("ij,ij->i", raw, pts)[:, None] * pts
+    norms = np.linalg.norm(tangents, axis=1)
+    if bool(np.any(norms <= _DEGENERATE_ARC)):
+        bad = [i for i, n in enumerate(norms) if n <= _DEGENERATE_ARC]
+        raise ValueError(
+            f"ring_tangents: point(s) {bad} have no tangent; the ring carries a "
+            "duplicated or antipodal vertex"
+        )
+    out: NDArray[np.float64] = tangents / norms[:, None]
+    return out
+
+
+def inward_unit_normals(
+    unit_points: PointLike,
+    tangents: PointLike,
+    target_unit: VecLike,
+) -> NDArray[np.float64]:
+    """Unit normals in the sphere's tangent plane, pointing at the basin interior.
+
+    At every ring point there are exactly two directions perpendicular to the
+    ring and tangent to the sphere. The enclosed extremum picks the right one:
+    the normal is signed so it has a positive component toward the point the
+    ring encloses. Getting this sign backwards offsets the seeds OUT of the
+    basin, which is why the sign is asserted in a test for both polarities.
+
+    Args:
+        unit_points: The ring as unit radials.
+        tangents: The ring's unit tangents, same order (see
+            :func:`ring_tangents`).
+        target_unit: Unit radial of the extremum the ring encloses.
+
+    Returns:
+        ``(N, 3)`` unit normals, perpendicular to both the radial and the
+        tangent, signed toward ``target_unit``.
+
+    Raises:
+        ValueError: The ring, tangents or target are invalid, the counts
+            disagree, the target is not a unit radial, or the target is
+            coincident with a ring point so "toward it" has no meaning.
+    """
+    pts = _as_unit_array(unit_points, "inward_unit_normals")
+    tgts: NDArray[np.float64] = np.asarray(tangents, dtype=np.float64)
+    if tgts.shape != pts.shape:
+        raise ValueError(
+            f"inward_unit_normals: {len(tgts)} tangents for {len(pts)} points"
+        )
+    t: NDArray[np.float64] = np.asarray(target_unit, dtype=np.float64)
+    if t.shape != (3,) or not bool(np.all(np.isfinite(t))):
+        raise ValueError(f"inward_unit_normals: bad target {target_unit!r}")
+    if abs(float(np.linalg.norm(t)) - 1.0) > UNIT_NORM_TOL:
+        raise ValueError("inward_unit_normals: target must be a unit radial")
+    normals = np.cross(pts, tgts)
+    norms = np.linalg.norm(normals, axis=1)
+    if bool(np.any(norms <= _DEGENERATE_ARC)):
+        raise ValueError("inward_unit_normals: degenerate frame at a ring point")
+    normals = normals / norms[:, None]
+    toward = t[None, :] - pts
+    # normals are perpendicular to pts, so (t - pts) . n == t . n: the
+    # projection onto the tangent plane needs no extra term.
+    side = np.einsum("ij,ij->i", normals, toward)
+    if bool(np.any(np.abs(side) <= _DEGENERATE_ARC)):
+        bad = [i for i, s in enumerate(side) if abs(s) <= _DEGENERATE_ARC]
+        raise ValueError(
+            f"inward_unit_normals: enclosed target is on the ring's great circle "
+            f"at point(s) {bad}; the interior direction is undefined there"
+        )
+    return np.where((side > 0.0)[:, None], normals, -normals)
+
+
+def offset_ring_inward(
+    unit_points: PointLike,
+    target_unit: VecLike,
+    distance: float,
+    radius: float,
+    tangents: PointLike | None = None,
+) -> tuple[Point, ...]:
+    """Step a ring inward along the sphere by ``distance``.
+
+    Each point is rotated toward the interior by ``distance / radius`` radians
+    about the axis perpendicular to both its radial and its inward normal. That
+    is a great-circle step, so the result is exactly on the sphere: the seeds
+    live on the same surface the boundary was drawn on.
+
+    Args:
+        unit_points: The ring as unit radials.
+        target_unit: Unit radial of the extremum the ring encloses.
+        distance: Inward step, same units as ``radius`` (Angstrom). Must be
+            positive; zero is allowed and returns the ring unchanged, which is
+            the "seed on the separatrix" case the tests use to show the offset
+            is what saves the paths.
+        radius: Sphere radius. Must be positive.
+        tangents: Precomputed tangents; computed if omitted.
+
+    Returns:
+        The offset ring as unit radials, same length and order as the input.
+
+    Raises:
+        ValueError: Invalid ring/target (see :func:`inward_unit_normals`),
+            ``radius`` not positive, or ``distance`` negative.
+    """
+    if radius <= 0.0:
+        raise ValueError(f"radius must be positive, got {radius}")
+    if distance < 0.0:
+        raise ValueError(f"distance must not be negative, got {distance}")
+    pts = _as_unit_array(unit_points, "offset_ring_inward")
+    if distance == 0.0:
+        return tuple(_pt(p) for p in pts)
+    tgts: NDArray[np.float64] = (
+        ring_tangents(pts) if tangents is None else np.asarray(tangents, np.float64)
+    )
+    normals = inward_unit_normals(pts, tgts, target_unit)
+    theta = distance / radius
+    out = math.cos(theta) * pts + math.sin(theta) * normals
+    norms = np.linalg.norm(out, axis=1)
+    out = out / norms[:, None]
+    return tuple(_pt(p) for p in out)
+
+
+def smooth_ring(
+    unit_points: PointLike,
+    iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+    lam: float = SMOOTH_LAMBDA,
+) -> tuple[Point, ...]:
+    """Laplacian-smooth a closed ring on the sphere.
+
+    Each pass moves every point a fraction ``lam`` of the way toward the
+    midpoint of its two neighbours and renormalises, which keeps the ring on
+    the sphere and keeps it closed -- there are no endpoints to pin, because
+    the ring has none. The smoothing is deliberately light: it removes the
+    polygonal wobble a resampled curve leaves, not the basin's shape.
+
+    Args:
+        unit_points: The ring as unit radials.
+        iterations: Number of passes; 0 returns the ring unchanged.
+        lam: Strength per pass, in ``(0, 0.5]``.
+
+    Returns:
+        The smoothed ring as unit radials.
+
+    Raises:
+        ValueError: Invalid ring, negative ``iterations``, or ``lam`` outside
+            ``(0, 0.5]``.
+    """
+    if iterations < 0:
+        raise ValueError(f"iterations must not be negative, got {iterations}")
+    if not 0.0 < lam <= 0.5:
+        raise ValueError(f"lam must be in (0, 0.5], got {lam}")
+    pts = _as_unit_array(unit_points, "smooth_ring")
+    for _ in range(iterations):
+        neighbours = 0.5 * (np.roll(pts, 1, axis=0) + np.roll(pts, -1, axis=0))
+        pts = pts + lam * (neighbours - pts)
+        pts = pts / np.linalg.norm(pts, axis=1)[:, None]
+    return tuple(_pt(p) for p in pts)
+
+
+@dataclass(frozen=True)
+class SeedPoint:
+    """One 3D seed for the gradient integration.
+
+    Attributes:
+        unit_position: The seed as a unit radial in the centred atom frame.
+        position: The seed in world coordinates, ``unit * radius + center``.
+        segment_index: Which boundary segment the seed belongs to, in the
+            ring's traversal order.
+        index_in_segment: Position within the segment, ``0 .. n-1``.
+        arc_length: Arc length along the ORIGINAL boundary at the seed's
+            parent point, Angstrom.
+        offset_distance: How far inward the seed sits, Angstrom.
+    """
+
+    unit_position: Point
+    position: Point
+    segment_index: int
+    index_in_segment: int
+    arc_length: float
+    offset_distance: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe form of the seed."""
+        return {
+            "unit_position": list(self.unit_position),
+            "position": list(self.position),
+            "segment_index": self.segment_index,
+            "index_in_segment": self.index_in_segment,
+            "arc_length": self.arc_length,
+            "offset_distance": self.offset_distance,
+        }
+
+
+@dataclass(frozen=True)
+class SeedSet:
+    """The seeds for one basin, plus the geometry they were derived from.
+
+    Carries the boundary it came from on purpose: the operator's Step 2
+    checkpoint is "the seed locations RELATIVE TO the selected boundary", so
+    the original ring and the inner ring travel with the seeds and a viewer can
+    draw all three without re-deriving anything.
+
+    Attributes:
+        enclosed_id: The extremum the boundary encloses.
+        enclosed_polarity: ``"maximum"`` or ``"minimum"``.
+        center: Nucleus the geometry is centred on, world frame.
+        radius: Sphere radius, Angstrom.
+        spacing: Grid spacing the offset was measured in, Angstrom.
+        offset_spacings: Offset in grid spacings.
+        offset_distance: ``spacing * offset_spacings``, Angstrom.
+        n_seeds_per_segment: Seeds placed per boundary segment.
+        n_segments: Boundary segments the ring was divided into.
+        boundary_unit_points: The ORIGINAL ring, resampled to uniform arc
+            length, as unit radials. The reference curve.
+        inner_unit_points: The offset, smoothed ring the seeds sit on.
+        seeds: The seed points, in traversal order.
+        target_unit: Unit radial of the enclosed extremum, the interior
+            reference the offset was signed against.
+    """
+
+    enclosed_id: str
+    enclosed_polarity: str
+    center: Point
+    radius: float
+    spacing: float
+    offset_spacings: float
+    offset_distance: float
+    n_seeds_per_segment: int
+    n_segments: int
+    boundary_unit_points: tuple[Point, ...] = ()
+    inner_unit_points: tuple[Point, ...] = ()
+    seeds: tuple[SeedPoint, ...] = ()
+    target_unit: Point = (0.0, 0.0, 1.0)
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def n_seeds(self) -> int:
+        """Total seed count."""
+        return len(self.seeds)
+
+    def positions(self) -> np.ndarray:
+        """Seeds as an ``(N, 3)`` world-coordinate array, for the integrator."""
+        if not self.seeds:
+            return np.zeros((0, 3), dtype=np.float64)
+        return np.array([s.position for s in self.seeds], dtype=np.float64)
+
+    def boundary_positions(self) -> np.ndarray:
+        """The original boundary as an ``(N, 3)`` world-coordinate array."""
+        return _world(self.boundary_unit_points, self.center, self.radius)
+
+    def inner_positions(self) -> np.ndarray:
+        """The inner ring as an ``(N, 3)`` world-coordinate array."""
+        return _world(self.inner_unit_points, self.center, self.radius)
+
+
+def _world(
+    unit_points: PointLike, center: Sequence[float], radius: float
+) -> NDArray[np.float64]:
+    """Place unit radials on ``(center, radius)`` as an ``(N, 3)`` array."""
+    if len(unit_points) == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    pts: NDArray[np.float64] = np.asarray(unit_points, dtype=np.float64)
+    out: NDArray[np.float64] = (
+        pts * float(radius) + np.asarray(center, np.float64)[None, :]
+    )
+    return out
+
+
+def _to_world(
+    unit_points: PointLike, center: Sequence[float], radius: float
+) -> tuple[Point, ...]:
+    """Place unit radials on ``(center, radius)`` as float tuples."""
+    return tuple(_pt(p) for p in _world(unit_points, center, radius))
+
+
+def inside_ring(
+    unit_points: PointLike,
+    target_unit: VecLike,
+    samples: PointLike,
+    tol: float = 1e-9,
+) -> np.ndarray:
+    """Strict inside/outside test for a ring of great-circle arcs.
+
+    The ring is the boundary AS DRAWN: one geodesic per edge, closing from the
+    last vertex to the first. A point is inside when it is on the interior side
+    of every edge, and the interior side is the one the enclosed extremum is on
+    -- the same reference the inward offset uses, so the test and the offset
+    cannot disagree about which side is "in".
+
+    This is the check the Step 2 checkpoint needs: a seed that is not strictly
+    inside its own boundary is a seed whose gradient path can leave the basin.
+    It is exact for a ring that is geodesically convex (a basin boundary around
+    one atom, well inside a hemisphere, is); for a ring with a concavity it
+    classifies points in the concavity by the edge test, which is the standard
+    behaviour of this predicate and is stated rather than hidden.
+
+    Args:
+        unit_points: The ring as unit radials, endpoints not repeated.
+        target_unit: Unit radial of the extremum the ring encloses.
+        samples: The points to classify, as unit radials.
+        tol: |det| below this counts as ON an edge, hence not strictly inside.
+
+    Returns:
+        ``(M,)`` booleans, True when the sample is strictly inside.
+
+    Raises:
+        ValueError: The ring, target or samples are not unit radials, or a
+            sample coincides with a vertex.
+    """
+    pts = _as_unit_array(unit_points, "inside_ring ring")
+    samples_arr: NDArray[np.float64] = np.asarray(samples, dtype=np.float64)
+    if samples_arr.size == 0:
+        return np.zeros((0,), dtype=bool)
+    if samples_arr.ndim != 2 or samples_arr.shape[1] != 3:
+        raise ValueError(
+            f"inside_ring samples: expected (M, 3), got shape {samples_arr.shape}"
+        )
+    t: NDArray[np.float64] = np.asarray(target_unit, dtype=np.float64)
+    if t.shape != (3,) or abs(float(np.linalg.norm(t)) - 1.0) > UNIT_NORM_TOL:
+        raise ValueError("inside_ring: target_unit must be a unit radial")
+    inside = np.ones(len(samples_arr), dtype=bool)
+    for i in range(len(pts)):
+        a, b = pts[i], pts[(i + 1) % len(pts)]
+        normal = np.cross(a, b)
+        norm = float(np.linalg.norm(normal))
+        if norm <= _DEGENERATE_ARC:
+            continue  # a zero-length edge bounds nothing
+        normal = normal / norm
+        side = np.dot(samples_arr, normal)
+        target_side = float(np.dot(t, normal))
+        if target_side == 0.0:
+            raise ValueError(
+                "inside_ring: enclosed target lies on a ring edge's great circle"
+            )
+        inside &= np.sign(side) == np.sign(target_side)
+        inside &= np.abs(side) > tol
+    return inside
+
+
+def enclosed_target_unit(cps: Sequence[Any], enclosed_id: str) -> Point:
+    """Find the unit radial of an enclosed extremum among overlay CPs.
+
+    Args:
+        cps: The overlay's CP records, each with ``cp_id`` and
+            ``unit_position`` (duck-typed so a test can pass a simple record).
+        enclosed_id: The CP id the ring encloses.
+
+    Returns:
+        The CP's unit radial.
+
+    Raises:
+        ValueError: No CP carries ``enclosed_id``. A ring whose extremum is
+            absent from the file cannot be offset inward, because the interior
+            direction is defined by that point.
+    """
+    for cp in cps:
+        if str(cp.cp_id) == str(enclosed_id):
+            pos = cp.unit_position
+            return _pt(pos)
+    raise ValueError(
+        f"No overlay CP with id {enclosed_id!r}; the interior direction of the "
+        "boundary is defined by the extremum it encloses"
+    )
+
+
+def generate_seeds(
+    unit_points: PointLike,
+    target_unit: VecLike,
+    center: Sequence[float],
+    radius: float,
+    spacing: float,
+    *,
+    enclosed_id: str = "",
+    enclosed_polarity: str = "maximum",
+    n_seeds_per_segment: int = DEFAULT_N_SEEDS_PER_SEGMENT,
+    offset_spacings: float = DEFAULT_OFFSET_SPACINGS,
+    n_segments: int | None = None,
+    smooth_iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+) -> SeedSet:
+    """Build the inner seed ring for one basin boundary.
+
+    The pipeline, in the order that matters:
+
+    1. **resample** the ring to uniform arc length, so the spacing is uniform
+       and the central-difference tangent is defined at every seed. Resampling
+       alone does NOT remove the kinks at the ring's nodes -- a corner stays a
+       corner -- which is why step 3 exists;
+    2. **offset** every point inward by ``spacing * offset_spacings`` along the
+       great circle toward the enclosed extremum, off the separatrix;
+    3. **smooth** the inner ring;
+    4. **label** each point with its segment, ``n_seeds_per_segment`` per
+       segment, so the per-segment structure is visible and the count is exact.
+
+    Resampling density is chosen so that every seed lands on a resampled point:
+    ``n_segments * n_seeds_per_segment`` points, one per seed. That is what
+    makes ``segment_index`` exact rather than a nearest-point guess.
+
+    Args:
+        unit_points: The boundary as unit radials (an
+            :class:`basin_overlay.OverlayRing`'s ``unit_points``).
+        target_unit: Unit radial of the extremum the boundary encloses.
+        center: Nucleus, world frame.
+        radius: Sphere radius, Angstrom.
+        spacing: Grid spacing of the 3D volume the paths will be traced in,
+            Angstrom. Never hardcoded -- Pd's Zone 0 is 0.1131 A and a fine
+            molecular mesh is much smaller.
+        enclosed_id: Label for the enclosed extremum.
+        enclosed_polarity: ``"maximum"`` or ``"minimum"``.
+        n_seeds_per_segment: Seeds per boundary segment.
+        offset_spacings: Inward step in grid spacings.
+        n_segments: Segments to divide the ring into. Defaults to the number of
+            arcs implied by the ring's node count when the caller passes it;
+            here it defaults to the resampled point count divided by the seeds
+            per segment, and must divide it exactly.
+        smooth_iterations: Laplacian passes on the inner ring.
+
+    Returns:
+        The :class:`SeedSet`, carrying the original boundary, the inner ring
+        and the seeds.
+
+    Raises:
+        ValueError: Invalid ring/target/radius/spacing, a non-positive seed
+            count, a negative offset, or a ring too short to offset (its total
+            arc length is below the offset, which would carry a seed past the
+            far side of the basin).
+    """
+    if radius <= 0.0:
+        raise ValueError(f"radius must be positive, got {radius}")
+    if spacing <= 0.0:
+        raise ValueError(f"spacing must be positive, got {spacing}")
+    if n_seeds_per_segment < 1:
+        raise ValueError(
+            f"n_seeds_per_segment must be at least 1, got {n_seeds_per_segment}"
+        )
+    if offset_spacings < 0.0:
+        raise ValueError(f"offset_spacings must not be negative, got {offset_spacings}")
+    pts = _as_unit_array(unit_points, "generate_seeds")
+    t_unit: NDArray[np.float64] = np.asarray(target_unit, dtype=np.float64)
+    if t_unit.shape != (3,) or abs(float(np.linalg.norm(t_unit)) - 1.0) > UNIT_NORM_TOL:
+        raise ValueError("generate_seeds: target_unit must be a unit radial")
+
+    segments = int(n_segments) if n_segments is not None else max(len(pts), 3)
+    if segments < 1:
+        raise ValueError(f"n_segments must be at least 1, got {segments}")
+    n_points = max(segments * n_seeds_per_segment, 3)
+
+    distance = float(spacing) * float(offset_spacings)
+    arcs = unit_arc_lengths(pts)
+    total_angle = float(arcs.sum())
+    if distance > 0.0 and total_angle <= distance / radius:
+        raise ValueError(
+            f"generate_seeds: ring arc length {total_angle * radius:.4f} A is not "
+            f"greater than the inward offset {distance:.4f} A; the seeds would be "
+            "carried past the far side of the basin"
+        )
+
+    resampled = resample_ring(pts, n_points)
+    inner = offset_ring_inward(resampled, t_unit, distance, radius)
+    inner = smooth_ring(inner, iterations=smooth_iterations)
+
+    # The separatrix is the ring's GEODESIC arcs, not the resampled chord
+    # polyline, and a geodesic bulges toward the enclosed pole. An offset
+    # smaller than that bulge can leave a seed outside the boundary as drawn,
+    # which is the one failure of this module that would not announce itself --
+    # the path simply runs to the neighbouring basin. Tested with the exact
+    # predicate and reported rather than silently accepted.
+    warnings: tuple[str, ...] = ()
+    inside = inside_ring(pts, t_unit, np.asarray(inner, dtype=np.float64))
+    n_outside = int((~inside).sum())
+    if n_outside:
+        warnings = (
+            f"{n_outside} of {len(inside)} seeds fall outside the boundary's "
+            f"geodesic arcs: the inward offset {distance:.6f} A does not clear "
+            + "the arcs' bulge toward the enclosed extremum. Increase "
+            "offset_spacings.",
+        )
+
+    # Arc length along the ORIGINAL ring at each seed's parent point, so the
+    # table can say where on the boundary a seed came from. The parent index is
+    # clamped, not wrapped: the last seeds sit on the closing arc, whose start
+    # is the ring's final vertex, and wrapping them to vertex 0 would report an
+    # arc length of zero at the end of the ring.
+    cum = np.concatenate(([0.0], np.cumsum(arcs))) * radius
+    parent = [
+        min(round(j * len(pts) / n_points), len(pts) - 1) for j in range(n_points)
+    ]
+    seeds: list[SeedPoint] = []
+    for j, unit in enumerate(inner):
+        seeds.append(
+            SeedPoint(
+                unit_position=unit,
+                position=_to_world([unit], center, radius)[0],
+                segment_index=j // n_seeds_per_segment,
+                index_in_segment=j % n_seeds_per_segment,
+                arc_length=float(cum[parent[j]]),
+                offset_distance=distance,
+            )
+        )
+
+    return SeedSet(
+        enclosed_id=str(enclosed_id),
+        enclosed_polarity=str(enclosed_polarity),
+        center=_pt(center),
+        radius=float(radius),
+        spacing=float(spacing),
+        offset_spacings=float(offset_spacings),
+        offset_distance=distance,
+        n_seeds_per_segment=int(n_seeds_per_segment),
+        n_segments=int(segments),
+        boundary_unit_points=_to_world(resampled, (0.0, 0.0, 0.0), 1.0),
+        inner_unit_points=_to_world(inner, (0.0, 0.0, 0.0), 1.0),
+        seeds=tuple(seeds),
+        target_unit=_pt(t_unit),
+        warnings=warnings,
+    )
+
+
+def seeds_from_overlay(
+    overlay: Any,
+    ring_index: int = 0,
+    *,
+    center: Sequence[float] | None = None,
+    radius: float | None = None,
+    spacing: float,
+    n_seeds_per_segment: int = DEFAULT_N_SEEDS_PER_SEGMENT,
+    offset_spacings: float = DEFAULT_OFFSET_SPACINGS,
+    smooth_iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+) -> SeedSet:
+    """Build the seeds for one ring of a :class:`basin_overlay.BoundaryOverlay`.
+
+    The handoff seam: an overlay is what the sphere viewer hands over, and this
+    is the one call that turns it into seeds. Centre and radius default to the
+    overlay's recorded source values, and a caller rendering on a different
+    sphere passes its own -- the overlay's frame contract is that placement
+    always uses the sphere BEING DRAWN.
+
+    Args:
+        overlay: The overlay handed over from the basin locator.
+        ring_index: Which ring of the overlay to seed.
+        center: Target nucleus; defaults to the overlay's source centre.
+        radius: Target sphere radius; defaults to the overlay's source radius.
+        spacing: Grid spacing of the 3D volume, Angstrom.
+        n_seeds_per_segment: Seeds per boundary segment.
+        offset_spacings: Inward step in grid spacings.
+        smooth_iterations: Laplacian passes on the inner ring.
+
+    Returns:
+        The :class:`SeedSet` for that ring.
+
+    Raises:
+        IndexError: ``ring_index`` is outside the overlay's rings.
+        ValueError: The ring's enclosed extremum is not among the overlay's
+            CPs (see :func:`enclosed_target_unit`), or the overlay carries no
+            rings, or :func:`generate_seeds` rejects its arguments.
+    """
+    rings = tuple(getattr(overlay, "rings", ()))
+    if not rings:
+        raise ValueError("Overlay carries no rings")
+    if not 0 <= ring_index < len(rings):
+        raise IndexError(
+            f"ring_index {ring_index} outside overlay rings 0..{len(rings) - 1}"
+        )
+    ring = rings[ring_index]
+    c: Point = (
+        _pt(getattr(overlay, "source_center", (0.0, 0.0, 0.0)))
+        if center is None
+        else _pt(center)
+    )
+    r = (
+        float(getattr(overlay, "source_radius", 1.0))
+        if radius is None
+        else float(radius)
+    )
+    target = enclosed_target_unit(tuple(getattr(overlay, "cps", ())), ring.enclosed_id)
+    return generate_seeds(
+        ring.unit_points,
+        target,
+        c,
+        r,
+        spacing,
+        enclosed_id=ring.enclosed_id,
+        enclosed_polarity=ring.enclosed_polarity,
+        n_seeds_per_segment=n_seeds_per_segment,
+        offset_spacings=offset_spacings,
+        n_segments=max(len(ring.node_ids), 3),
+        smooth_iterations=smooth_iterations,
+    )
+
+
+def seed_set_to_dict(seed_set: SeedSet) -> dict[str, Any]:
+    """Convert a seed set to its JSON-safe document.
+
+    Args:
+        seed_set: The seeds to serialize.
+
+    Returns:
+        A dict ready for ``json.dump``, carrying the boundary, the inner ring
+        and the seeds, so a viewer can draw all three from the file alone.
+    """
+    return {
+        "seed_schema_version": SEED_SCHEMA_VERSION,
+        "tool": "gba_topology2.wedge_seeds",
+        "enclosed_id": seed_set.enclosed_id,
+        "enclosed_polarity": seed_set.enclosed_polarity,
+        "center": list(seed_set.center),
+        "radius": seed_set.radius,
+        "spacing": seed_set.spacing,
+        "offset_spacings": seed_set.offset_spacings,
+        "offset_distance": seed_set.offset_distance,
+        "n_seeds_per_segment": seed_set.n_seeds_per_segment,
+        "n_segments": seed_set.n_segments,
+        "target_unit": list(seed_set.target_unit),
+        "boundary_unit_points": [list(p) for p in seed_set.boundary_unit_points],
+        "inner_unit_points": [list(p) for p in seed_set.inner_unit_points],
+        "seeds": [s.to_dict() for s in seed_set.seeds],
+        "warnings": list(seed_set.warnings),
+    }
+
+
+def seed_set_from_dict(doc: Any) -> SeedSet:
+    """Rebuild a seed set from its document, validating the geometry.
+
+    Args:
+        doc: The document produced by :func:`seed_set_to_dict`.
+
+    Returns:
+        The seed set.
+
+    Raises:
+        KeyError: A required field is absent.
+        TypeError: The document is not an object.
+        ValueError: A field has an unusable value, or a stored ring point is
+            not a unit radial.
+    """
+    if not isinstance(doc, dict):
+        raise TypeError(f"Seed document must be an object, got {type(doc).__name__}")
+    version = int(doc.get("seed_schema_version", 0))
+    if version != SEED_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported seed_schema_version {version}; this build reads {SEED_SCHEMA_VERSION}"
+        )
+    center = _point(doc["center"], "center")
+    radius = float(doc["radius"])
+    seeds = tuple(
+        SeedPoint(
+            unit_position=_point(s["unit_position"], "seed unit_position"),
+            position=_point(s["position"], "seed position"),
+            segment_index=int(s["segment_index"]),
+            index_in_segment=int(s["index_in_segment"]),
+            arc_length=float(s["arc_length"]),
+            offset_distance=float(s["offset_distance"]),
+        )
+        for s in doc.get("seeds", ())
+    )
+    return SeedSet(
+        enclosed_id=str(doc.get("enclosed_id", "")),
+        enclosed_polarity=str(doc.get("enclosed_polarity", "maximum")),
+        center=center,
+        radius=radius,
+        spacing=float(doc["spacing"]),
+        offset_spacings=float(doc["offset_spacings"]),
+        offset_distance=float(doc["offset_distance"]),
+        n_seeds_per_segment=int(doc["n_seeds_per_segment"]),
+        n_segments=int(doc["n_segments"]),
+        boundary_unit_points=tuple(
+            _point(p, "boundary point") for p in doc.get("boundary_unit_points", ())
+        ),
+        inner_unit_points=tuple(
+            _point(p, "inner point") for p in doc.get("inner_unit_points", ())
+        ),
+        seeds=seeds,
+        target_unit=_point(doc.get("target_unit", (0.0, 0.0, 1.0)), "target_unit"),
+        warnings=tuple(str(w) for w in doc.get("warnings", ())),
+    )
+
+
+def _point(raw: Any, what: str) -> Point:
+    """Validate a stored 3-coordinate point and return it as a float tuple.
+
+    Args:
+        raw: The stored coordinate list.
+        what: Description used in the error message.
+
+    Returns:
+        The point as a float tuple.
+
+    Raises:
+        ValueError: Not 3 coordinates, or a non-finite coordinate.
+    """
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise ValueError(f"{what}: expected 3 coordinates, got {raw!r}")
+    out = (float(raw[0]), float(raw[1]), float(raw[2]))
+    if not all(math.isfinite(v) for v in out):
+        raise ValueError(f"{what}: non-finite coordinate {raw!r}")
+    return out

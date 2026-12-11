@@ -1,0 +1,688 @@
+"""Tests for :mod:`gba_topology2.src.wedge_seeds`.
+
+The module's whole job is to get seeds OFF the separatrix and ON to the sphere,
+so the tests are about those two facts plus the counts the operator reads on
+screen:
+
+* the seed count is exactly ``n_segments * n_seeds_per_segment``;
+* every seed is strictly inside the ring, and the sign of "inside" is checked
+  for BOTH polarities, because the offset direction is defined by the enclosed
+  extremum and getting it backwards seeds the neighbouring basin;
+* the offset distance is ``spacing * offset_spacings`` of great-circle arc;
+* every seed stays on the sphere (a tangent-plane translation would not);
+* smoothing reduces the ring's total turning and keeps it closed;
+* the document round-trips.
+
+All geometry is analytic: rings are small circles about a pole, whose interior
+and arc lengths are known in closed form. No ``.plt`` is involved.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+import pytest
+
+from gba_topology2.src.wedge_seeds import (
+    DEFAULT_N_SEEDS_PER_SEGMENT,
+    DEFAULT_OFFSET_SPACINGS,
+    SEED_SCHEMA_VERSION,
+    SeedPoint,
+    SeedSet,
+    enclosed_target_unit,
+    generate_seeds,
+    inside_ring,
+    inward_unit_normals,
+    offset_ring_inward,
+    resample_ring,
+    ring_tangents,
+    seed_set_from_dict,
+    seed_set_to_dict,
+    seeds_from_overlay,
+    smooth_ring,
+    unit_arc_lengths,
+)
+
+CENTER = (0.0, 0.0, 0.0)
+RADIUS = 0.5
+SPACING = 0.02
+
+
+def small_circle(colatitude: float, n: int = 12) -> list[tuple[float, float, float]]:
+    """A closed ring of constant colatitude about +z, as unit radials.
+
+    Args:
+        colatitude: Angle from +z in radians; the ring's interior is the cap
+            containing +z.
+        n: Number of vertices.
+
+    Returns:
+        ``n`` unit radials, endpoints not repeated.
+    """
+    return [
+        (
+            math.sin(colatitude) * math.cos(2.0 * math.pi * i / n),
+            math.sin(colatitude) * math.sin(2.0 * math.pi * i / n),
+            math.cos(colatitude),
+        )
+        for i in range(n)
+    ]
+
+
+def is_inside_cap(unit: tuple[float, float, float], colatitude: float) -> bool:
+    """True when a unit radial lies in the cap bounded by ``colatitude``."""
+    return math.acos(max(-1.0, min(1.0, unit[2]))) < colatitude - 1e-9
+
+
+# ---------------------------------------------------------------- arc length
+
+
+class TestUnitArcLengths:
+    def test_equator_ring_sums_to_full_circle(self) -> None:
+        arcs = unit_arc_lengths(small_circle(math.pi / 2, n=8))
+        assert arcs.sum() == pytest.approx(2.0 * math.pi, abs=1e-12)
+
+    def test_closing_arc_is_included(self) -> None:
+        arcs = unit_arc_lengths(small_circle(1.0, n=6))
+        assert len(arcs) == 6
+        assert arcs.min() == pytest.approx(arcs.max(), rel=1e-12)
+
+    def test_rejects_world_coordinates(self) -> None:
+        """The overlay's frame contract is unit radials; a world ring must fail."""
+        with pytest.raises(ValueError, match="not 1"):
+            unit_arc_lengths([(1.0, 0.0, 5.0), (0.0, 1.0, 5.0), (1.0, 1.0, 5.0)])
+
+    def test_rejects_two_point_ring(self) -> None:
+        with pytest.raises(ValueError, match="at least 3"):
+            unit_arc_lengths([(1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+
+
+# ----------------------------------------------------------------- resampling
+
+
+class TestResampleRing:
+    def test_returns_requested_count(self) -> None:
+        assert len(resample_ring(small_circle(1.0, n=7), 40)) == 40
+
+    def test_uniform_spacing_on_a_small_circle(self) -> None:
+        out = resample_ring(small_circle(1.0, n=5), 60)
+        arcs = unit_arc_lengths(out)
+        assert arcs.min() == pytest.approx(arcs.max(), rel=1e-9)
+
+    def test_starts_at_the_rings_first_point(self) -> None:
+        ring = small_circle(1.0, n=9)
+        out = resample_ring(ring, 27)
+        assert out[0] == pytest.approx(ring[0], abs=1e-12)
+
+    def test_stays_on_the_sphere(self) -> None:
+        for p in resample_ring(small_circle(1.1, n=6), 33):
+            assert float(np.linalg.norm(p)) == pytest.approx(1.0, abs=1e-12)
+
+    def test_resampling_preserves_the_rings_corners(self) -> None:
+        """Resampling spaces points evenly; it does NOT round a corner.
+
+        A ring's nodes are genuine direction kinks and resampling keeps them,
+        which is exactly why :func:`smooth_ring` is a separate step.
+        """
+        coarse = small_circle(1.0, n=5)
+        fine = resample_ring(coarse, 100)
+        assert _total_turning(fine) > _total_turning(coarse)
+
+    def test_rejects_too_few_output_points(self) -> None:
+        with pytest.raises(ValueError, match="at least 3"):
+            resample_ring(small_circle(1.0, n=6), 2)
+
+    def test_rejects_a_zero_length_ring(self) -> None:
+        p = (1.0, 0.0, 0.0)
+        with pytest.raises(ValueError, match="zero total arc length"):
+            resample_ring([p, p, p], 9)
+
+
+def _total_turning(ring: list[tuple[float, float, float]] | tuple) -> float:
+    """Sum of exterior angles of a ring, a direct measure of its kinks."""
+    pts = np.asarray(ring, dtype=np.float64)
+    fwd = np.roll(pts, -1, axis=0) - pts
+    fwd = fwd / np.linalg.norm(fwd, axis=1)[:, None]
+    dots = np.clip(np.einsum("ij,ij->i", fwd, np.roll(fwd, -1, axis=0)), -1.0, 1.0)
+    return float(np.arccos(dots).sum())
+
+
+# ------------------------------------------------------------------ tangents
+
+
+class TestRingTangents:
+    def test_perpendicular_to_the_radial(self) -> None:
+        ring = small_circle(1.0, n=10)
+        pts = np.asarray(ring)
+        for p, t in zip(pts, ring_tangents(ring)):
+            assert float(np.dot(p, t)) == pytest.approx(0.0, abs=1e-12)
+            assert float(np.linalg.norm(t)) == pytest.approx(1.0, abs=1e-12)
+
+    def test_points_in_traversal_order_on_the_equator(self) -> None:
+        ring = small_circle(math.pi / 2, n=8)
+        t = ring_tangents(ring)[0]
+        # First vertex is at +x; traversal is counter-clockwise about +z.
+        assert t[0] == pytest.approx(0.0, abs=1e-9)
+        assert t[1] > 0.0
+
+    def test_rejects_a_repeated_vertex(self) -> None:
+        """A vertex whose two neighbours coincide has no traversal direction."""
+        a, b, c = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        with pytest.raises(ValueError, match="no tangent"):
+            ring_tangents([a, b, a, c])
+
+
+# ------------------------------------------------------------- inward normals
+
+
+class TestInwardUnitNormals:
+    def test_points_into_the_cap_containing_the_target(self) -> None:
+        colat = 1.0
+        ring = small_circle(colat, n=10)
+        normals = inward_unit_normals(ring, ring_tangents(ring), (0.0, 0.0, 1.0))
+        for n in normals:
+            # Moving along n from the ring decreases colatitude: into the cap.
+            assert n[2] > 0.0
+
+    def test_sign_flips_when_the_target_is_the_opposite_pole(self) -> None:
+        ring = small_circle(1.0, n=10)
+        up = inward_unit_normals(ring, ring_tangents(ring), (0.0, 0.0, 1.0))
+        down = inward_unit_normals(ring, ring_tangents(ring), (0.0, 0.0, -1.0))
+        np.testing.assert_allclose(up, -down, atol=1e-12)
+
+    def test_perpendicular_to_radial_and_tangent(self) -> None:
+        ring = small_circle(1.2, n=9)
+        pts = np.asarray(ring)
+        tg = ring_tangents(ring)
+        for p, t, n in zip(pts, tg, inward_unit_normals(ring, tg, (0.0, 0.0, 1.0))):
+            assert float(np.dot(p, n)) == pytest.approx(0.0, abs=1e-12)
+            assert float(np.dot(t, n)) == pytest.approx(0.0, abs=1e-12)
+
+    def test_rejects_mismatched_counts(self) -> None:
+        ring = small_circle(1.0, n=8)
+        with pytest.raises(ValueError, match="tangents for"):
+            inward_unit_normals(ring, ring_tangents(ring)[:4], (0.0, 0.0, 1.0))
+
+    def test_rejects_a_non_unit_target(self) -> None:
+        ring = small_circle(1.0, n=8)
+        with pytest.raises(ValueError, match="target must be a unit radial"):
+            inward_unit_normals(ring, ring_tangents(ring), (0.0, 0.0, 3.0))
+
+
+# ------------------------------------------------------------------- offset
+
+
+class TestOffsetRingInward:
+    def test_moves_every_point_into_the_basin(self) -> None:
+        colat = 1.0
+        ring = small_circle(colat, n=12)
+        out = offset_ring_inward(ring, (0.0, 0.0, 1.0), SPACING, RADIUS)
+        assert all(is_inside_cap(p, colat) for p in out)
+
+    def test_arc_distance_is_the_requested_offset(self) -> None:
+        colat = 1.0
+        ring = small_circle(colat, n=12)
+        out = offset_ring_inward(ring, (0.0, 0.0, 1.0), SPACING, RADIUS)
+        for a, b in zip(ring, out):
+            ang = math.acos(max(-1.0, min(1.0, float(np.dot(a, b)))))
+            assert ang * RADIUS == pytest.approx(SPACING, abs=1e-12)
+
+    def test_zero_offset_is_the_identity(self) -> None:
+        ring = small_circle(1.0, n=12)
+        out = offset_ring_inward(ring, (0.0, 0.0, 1.0), 0.0, RADIUS)
+        for a, b in zip(ring, out):
+            assert a == pytest.approx(b, abs=1e-12)
+
+    def test_stays_on_the_sphere(self) -> None:
+        out = offset_ring_inward(
+            small_circle(1.0, n=12), (0.0, 0.0, 1.0), SPACING * 3, RADIUS
+        )
+        for p in out:
+            assert float(np.linalg.norm(p)) == pytest.approx(1.0, abs=1e-12)
+
+    def test_rejects_negative_distance(self) -> None:
+        with pytest.raises(ValueError, match="must not be negative"):
+            offset_ring_inward(small_circle(1.0, n=8), (0.0, 0.0, 1.0), -0.1, RADIUS)
+
+    def test_rejects_non_positive_radius(self) -> None:
+        with pytest.raises(ValueError, match="radius must be positive"):
+            offset_ring_inward(small_circle(1.0, n=8), (0.0, 0.0, 1.0), SPACING, 0.0)
+
+
+# ----------------------------------------------------------------- smoothing
+
+
+class TestSmoothRing:
+    def test_reduces_turning(self) -> None:
+        ring = resample_ring(small_circle(1.0, n=5), 40)
+        assert _total_turning(smooth_ring(ring, iterations=6)) < _total_turning(ring)
+
+    def test_keeps_the_ring_on_the_sphere_and_closed(self) -> None:
+        ring = resample_ring(small_circle(1.0, n=6), 30)
+        out = smooth_ring(ring, iterations=5)
+        assert len(out) == len(ring)
+        for p in out:
+            assert float(np.linalg.norm(p)) == pytest.approx(1.0, abs=1e-12)
+        arcs = unit_arc_lengths(out)
+        mean = float(arcs.mean())
+        assert arcs.max() - arcs.min() < 0.05 * mean
+
+    def test_zero_iterations_is_the_identity(self) -> None:
+        ring = resample_ring(small_circle(1.0, n=6), 20)
+        np.testing.assert_allclose(np.asarray(smooth_ring(ring, iterations=0)), ring)
+
+    def test_shrinkage_is_small_and_vanishes_with_resolution(self) -> None:
+        """Laplacian smoothing is a curve-shortening flow; the shrink is bounded.
+
+        A ring of chords relaxes toward its centre of curvature, which here is
+        the enclosed extremum, so smoothing moves it slightly INSIDE the basin.
+        That direction is benign for seeds (inward is where they belong) and the
+        displacement scales with the square of the point spacing, so a finer
+        ring shrinks less. Measured on the analytic circle directly: resampling
+        first would fold in the resampling's own corner-cutting.
+        """
+        assert 0.0 < _cap_shrink(small_circle(1.0, n=48))
+        assert _cap_shrink(small_circle(1.0, n=192)) < _cap_shrink(
+            small_circle(1.0, n=48)
+        )
+        assert _cap_shrink(small_circle(1.0, n=192)) < 1e-3
+
+
+def _penetration(seed_set: SeedSet) -> list[float]:
+    """Colatitude reduction of each seed, in radians, about the +z pole."""
+    return _penetration_points(s.unit_position for s in seed_set.seeds)
+
+
+def _penetration_points(units: Iterable[Sequence[float]]) -> list[float]:
+    """Colatitude reduction of each unit radial, in radians, about +z."""
+    return [1.0 - math.acos(max(-1.0, min(1.0, float(u[2])))) for u in units]
+
+
+def _cap_shrink(ring: Sequence[Sequence[float]]) -> float:
+    """How far a smoothed ring moves inside the colatitude it started on."""
+    out = smooth_ring(ring, iterations=3)
+    return 1.0 - min(math.acos(p[2]) for p in out)
+
+    def test_rejects_out_of_range_lambda(self) -> None:
+        ring = resample_ring(small_circle(1.0, n=6), 20)
+        with pytest.raises(ValueError, match=r"lam must be in"):
+            smooth_ring(ring, lam=0.9)
+
+
+# -------------------------------------------------------------- generate_seeds
+
+
+class TestGenerateSeeds:
+    def seeds(
+        self,
+        n_segments: int = 6,
+        n_seeds_per_segment: int = DEFAULT_N_SEEDS_PER_SEGMENT,
+        offset_spacings: float = DEFAULT_OFFSET_SPACINGS,
+        smooth_iterations: int = 3,
+    ) -> SeedSet:
+        return generate_seeds(
+            small_circle(1.0, n=6),
+            (0.0, 0.0, 1.0),
+            CENTER,
+            RADIUS,
+            SPACING,
+            enclosed_id="E-MAX_MC1",
+            enclosed_polarity="maximum",
+            n_segments=n_segments,
+            n_seeds_per_segment=n_seeds_per_segment,
+            offset_spacings=offset_spacings,
+            smooth_iterations=smooth_iterations,
+        )
+
+    def test_count_is_exactly_segments_times_seeds_per_segment(self) -> None:
+        ss = self.seeds()
+        assert ss.n_seeds == 6 * DEFAULT_N_SEEDS_PER_SEGMENT
+        assert len(ss.seeds) == ss.n_seeds
+
+    def test_custom_counts_are_honoured(self) -> None:
+        ss = self.seeds(n_segments=4, n_seeds_per_segment=3)
+        assert ss.n_seeds == 12
+        assert ss.n_seeds_per_segment == 3
+        assert ss.n_segments == 4
+
+    def test_segment_labels_are_complete_and_ordered(self) -> None:
+        ss = self.seeds(n_segments=5, n_seeds_per_segment=4)
+        assert [s.segment_index for s in ss.seeds] == [i // 4 for i in range(20)]
+        assert [s.index_in_segment for s in ss.seeds] == [i % 4 for i in range(20)]
+
+    def test_every_seed_is_strictly_inside_for_a_maximum(self) -> None:
+        """Interior is the cap about +z, the enclosed maximum's side."""
+        ss = self.seeds()
+        assert all(is_inside_cap(s.unit_position, 1.0) for s in ss.seeds)
+
+    def test_every_seed_is_strictly_inside_for_a_minimum(self) -> None:
+        """Same ring, enclosed minimum at the opposite pole: interior flips."""
+        ss = generate_seeds(
+            small_circle(math.pi - 1.0, n=6),
+            (0.0, 0.0, -1.0),
+            CENTER,
+            RADIUS,
+            SPACING,
+            enclosed_id="E-MIN_MC2",
+            enclosed_polarity="minimum",
+            n_segments=6,
+        )
+        # Interior of a ring at colatitude pi-1 enclosing the -z pole is the
+        # cap AROUND -z, i.e. colatitude GREATER than the boundary's.
+        assert all(
+            math.acos(max(-1.0, min(1.0, s.unit_position[2]))) > math.pi - 1.0 + 1e-9
+            for s in ss.seeds
+        )
+
+    def test_offset_distance_is_k_grid_spacings(self) -> None:
+        ss = self.seeds(offset_spacings=2.5)
+        assert ss.offset_distance == pytest.approx(2.5 * SPACING)
+        assert all(s.offset_distance == ss.offset_distance for s in ss.seeds)
+
+    def test_seed_stays_near_its_parent_by_about_the_offset(self) -> None:
+        """The offset sets the step; smoothing only perturbs it slightly.
+
+        The exact great-circle distance is asserted on
+        :func:`offset_ring_inward` itself. Here the inner ring has also been
+        smoothed, so the honest claim is that each seed sits within a small
+        band of one offset from the boundary point it grew from.
+        """
+        ss = self.seeds(offset_spacings=DEFAULT_OFFSET_SPACINGS)
+        for seed, parent in zip(ss.seeds, ss.boundary_unit_points):
+            ang = math.acos(
+                max(-1.0, min(1.0, float(np.dot(seed.unit_position, parent))))
+            )
+            assert 0.5 * ss.offset_distance < ang * RADIUS < 1.5 * ss.offset_distance
+
+    def test_seeds_are_in_world_coordinates(self) -> None:
+        center = (1.0, 2.0, 3.0)
+        ss = generate_seeds(
+            small_circle(1.0, n=6),
+            (0.0, 0.0, 1.0),
+            center,
+            RADIUS,
+            SPACING,
+            n_segments=6,
+        )
+        for s in ss.seeds:
+            v = np.asarray(s.position) - np.asarray(center)
+            assert float(np.linalg.norm(v)) == pytest.approx(RADIUS, abs=1e-9)
+
+    def test_positions_array_shape(self) -> None:
+        ss = self.seeds()
+        assert ss.positions().shape == (ss.n_seeds, 3)
+        assert ss.boundary_positions().shape == (ss.n_seeds, 3)
+        assert ss.inner_positions().shape == (ss.n_seeds, 3)
+
+    def test_inner_ring_is_smoother_than_the_boundary(self) -> None:
+        ss = self.seeds(n_segments=5, n_seeds_per_segment=8)
+        assert _total_turning(ss.inner_unit_points) < _total_turning(
+            ss.boundary_unit_points
+        )
+
+    def test_arc_lengths_increase_along_the_ring(self) -> None:
+        ss = self.seeds()
+        arcs = [s.arc_length for s in ss.seeds]
+        assert arcs == sorted(arcs)
+        assert arcs[0] == pytest.approx(0.0, abs=1e-12)
+
+    def test_seeds_are_strictly_inside_the_geodesic_boundary(self) -> None:
+        """The Step 2 guarantee, checked with the exact predicate.
+
+        The boundary as drawn is a ring of GREAT-circle arcs, not the resampled
+        chord polyline, and a geodesic bulges toward the enclosed extremum.
+        ``inside_ring`` tests the arcs, so this is the statement that no seed's
+        gradient path can leave the basin.
+        """
+        for offset in (0.5, 1.0, 2.0, 5.0):
+            ss = self.seeds(offset_spacings=offset)
+            inside = inside_ring(
+                small_circle(1.0, n=6), (0.0, 0.0, 1.0), ss.inner_unit_points
+            )
+            assert inside.all(), f"offset {offset}: seeds outside the separatrix"
+
+    def test_zero_offset_leaves_seeds_on_the_separatrix(self) -> None:
+        """The degenerate case the offset exists to avoid: seeds ON the ring.
+
+        Smoothing is off so this is about the offset alone. Half the seeds sit
+        on the chords between vertices, which the geodesic arcs put OUTSIDE the
+        separatrix, and the module says so in ``warnings``.
+        """
+        ss = self.seeds(offset_spacings=0.0, smooth_iterations=0)
+        for seed, parent in zip(ss.seeds, ss.boundary_unit_points):
+            np.testing.assert_allclose(seed.unit_position, parent, atol=1e-12)
+        inside = inside_ring(
+            small_circle(1.0, n=6), (0.0, 0.0, 1.0), ss.inner_unit_points
+        )
+        assert not inside.all()
+        assert len(ss.warnings) == 1
+        assert "outside the boundary" in ss.warnings[0]
+
+    def test_a_real_offset_produces_no_warning(self) -> None:
+        assert self.seeds(offset_spacings=1.0).warnings == ()
+
+    def test_offset_clears_the_arcs_bulge(self) -> None:
+        """Every seed is at least one offset inside the shallowest boundary point.
+
+        The boundary's own vertices are the shallowest points of the separatrix;
+        with the offset on, even the least-deep seed is a full offset angle
+        past them.
+        """
+        bare = self.seeds(offset_spacings=0.0, smooth_iterations=0)
+        off = self.seeds(offset_spacings=1.0, smooth_iterations=0)
+        boundary_shallow = min(_penetration_points(bare.boundary_unit_points))
+        assert min(_penetration(off)) == pytest.approx(
+            boundary_shallow + off.offset_distance / RADIUS, abs=1e-9
+        )
+
+    def test_rejects_a_ring_shorter_than_the_offset(self) -> None:
+        with pytest.raises(ValueError, match="not greater than the inward offset"):
+            self.seeds(offset_spacings=400.0)
+
+    def test_rejects_non_positive_spacing(self) -> None:
+        with pytest.raises(ValueError, match="spacing must be positive"):
+            generate_seeds(small_circle(1.0, n=6), (0.0, 0.0, 1.0), CENTER, RADIUS, 0.0)
+
+    def test_rejects_non_positive_radius(self) -> None:
+        with pytest.raises(ValueError, match="radius must be positive"):
+            generate_seeds(
+                small_circle(1.0, n=6), (0.0, 0.0, 1.0), CENTER, 0.0, SPACING
+            )
+
+    def test_rejects_zero_seeds_per_segment(self) -> None:
+        with pytest.raises(ValueError, match="n_seeds_per_segment"):
+            self.seeds(n_seeds_per_segment=0)
+
+    def test_rejects_a_negative_offset(self) -> None:
+        with pytest.raises(ValueError, match="offset_spacings must not be negative"):
+            self.seeds(offset_spacings=-1.0)
+
+    def test_rejects_a_non_unit_target(self) -> None:
+        with pytest.raises(ValueError, match="target_unit must be a unit radial"):
+            generate_seeds(
+                small_circle(1.0, n=6), (0.0, 0.0, 5.0), CENTER, RADIUS, SPACING
+            )
+
+
+class TestInsideRing:
+    def test_center_of_the_cap_is_inside(self) -> None:
+        ring = small_circle(1.0, n=8)
+        assert inside_ring(ring, (0.0, 0.0, 1.0), [(0.0, 0.0, 1.0)])[0]
+
+    def test_the_pole_on_the_far_side_is_outside(self) -> None:
+        ring = small_circle(1.0, n=8)
+        assert not inside_ring(ring, (0.0, 0.0, 1.0), [(0.0, 0.0, -1.0)])[0]
+
+    def test_a_point_on_the_ring_is_not_strictly_inside(self) -> None:
+        ring = small_circle(1.0, n=8)
+        assert not inside_ring(ring, (0.0, 0.0, 1.0), [ring[0]])[0]
+
+    def test_midpoint_of_an_arc_is_outside_the_geodesic_boundary(self) -> None:
+        """The chord dip, made explicit.
+
+        The midpoint of the chord between two vertices lies inside the small
+        circle's colatitude, but the separatrix is the GEODESIC through those
+        vertices, which bulges past the chord. So the chord midpoint is outside
+        the boundary as drawn -- the reason an offset must clear the dip.
+        """
+        ring = small_circle(1.0, n=6)
+        a, b = np.asarray(ring[0]), np.asarray(ring[1])
+        mid = (a + b) / 2.0
+        mid = mid / float(np.linalg.norm(mid))
+        assert math.acos(mid[2]) < 1.0  # inside the colatitude of the vertices
+        assert not inside_ring(ring, (0.0, 0.0, 1.0), [tuple(mid)])[0]
+
+    def test_all_ring_vertices_are_outside_by_definition(self) -> None:
+        ring = small_circle(1.0, n=8)
+        assert not inside_ring(ring, (0.0, 0.0, 1.0), ring).any()
+
+    def test_empty_sample_set(self) -> None:
+        assert inside_ring(small_circle(1.0, n=6), (0.0, 0.0, 1.0), []).shape == (0,)
+
+    def test_rejects_a_non_unit_target(self) -> None:
+        with pytest.raises(ValueError, match="target_unit must be a unit radial"):
+            inside_ring(small_circle(1.0, n=6), (0.0, 0.0, 2.0), [(0.0, 0.0, 1.0)])
+
+    def test_rejects_bad_sample_shape(self) -> None:
+        with pytest.raises(ValueError, match=r"expected \(M, 3\)"):
+            inside_ring(small_circle(1.0, n=6), (0.0, 0.0, 1.0), [[1.0, 0.0]])
+
+
+# ------------------------------------------------------------------- overlay
+
+
+@dataclass(frozen=True)
+class FakeRing:
+    enclosed_id: str
+    enclosed_polarity: str
+    unit_points: tuple[tuple[float, float, float], ...]
+    node_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FakeCP:
+    cp_id: str
+    unit_position: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class FakeOverlay:
+    rings: tuple[FakeRing, ...]
+    cps: tuple[FakeCP, ...]
+    source_center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    source_radius: float = 0.5
+
+
+def fake_overlay() -> FakeOverlay:
+    ring = tuple(small_circle(1.0, n=8))
+    return FakeOverlay(
+        rings=(
+            FakeRing("E-MAX_MC1", "maximum", ring, tuple(f"V{i}" for i in range(8))),
+        ),
+        cps=(FakeCP("E-MAX_MC1", (0.0, 0.0, 1.0)),),
+    )
+
+
+class TestSeedsFromOverlay:
+    def test_uses_the_rings_enclosed_cp_and_node_count(self) -> None:
+        ss = seeds_from_overlay(fake_overlay(), spacing=SPACING)
+        assert ss.enclosed_id == "E-MAX_MC1"
+        assert ss.enclosed_polarity == "maximum"
+        assert ss.n_segments == 8
+        assert ss.n_seeds == 8 * DEFAULT_N_SEEDS_PER_SEGMENT
+        assert ss.radius == pytest.approx(0.5)
+
+    def test_target_unit_is_the_enclosed_cp(self) -> None:
+        assert seeds_from_overlay(fake_overlay(), spacing=SPACING).target_unit == (
+            0.0,
+            0.0,
+            1.0,
+        )
+
+    def test_target_center_and_radius_can_be_overridden(self) -> None:
+        ss = seeds_from_overlay(
+            fake_overlay(), spacing=SPACING, center=(1.0, 1.0, 1.0), radius=0.9
+        )
+        assert ss.center == (1.0, 1.0, 1.0)
+        assert ss.radius == pytest.approx(0.9)
+        for s in ss.seeds:
+            v = np.asarray(s.position) - np.ones(3)
+            assert float(np.linalg.norm(v)) == pytest.approx(0.9, abs=1e-9)
+
+    def test_rejects_a_ring_whose_cp_is_missing(self) -> None:
+        overlay = FakeOverlay(
+            rings=fake_overlay().rings, cps=(FakeCP("E-MAX_OTHER", (0.0, 0.0, 1.0)),)
+        )
+        with pytest.raises(ValueError, match="No overlay CP with id 'E-MAX_MC1'"):
+            seeds_from_overlay(overlay, spacing=SPACING)
+
+    def test_rejects_an_empty_overlay(self) -> None:
+        with pytest.raises(ValueError, match="no rings"):
+            seeds_from_overlay(FakeOverlay(rings=(), cps=()), spacing=SPACING)
+
+    def test_rejects_an_out_of_range_ring_index(self) -> None:
+        with pytest.raises(IndexError, match="outside overlay rings"):
+            seeds_from_overlay(fake_overlay(), 3, spacing=SPACING)
+
+    def test_enclosed_target_unit_returns_the_match(self) -> None:
+        cps = (FakeCP("A", (1.0, 0.0, 0.0)), FakeCP("B", (0.0, 1.0, 0.0)))
+        assert enclosed_target_unit(cps, "B") == (0.0, 1.0, 0.0)
+
+
+# ------------------------------------------------------------------ document
+
+
+class TestSeedDocument:
+    def test_round_trip_is_lossless(self) -> None:
+        ss = generate_seeds(
+            small_circle(1.0, n=6),
+            (0.0, 0.0, 1.0),
+            (0.5, 0.5, 0.5),
+            RADIUS,
+            SPACING,
+            enclosed_id="E-MAX_MC1",
+            n_segments=6,
+        )
+        back = seed_set_from_dict(seed_set_to_dict(ss))
+        assert back.enclosed_id == ss.enclosed_id
+        assert back.center == ss.center
+        assert back.radius == pytest.approx(ss.radius)
+        assert back.spacing == pytest.approx(ss.spacing)
+        assert back.offset_distance == pytest.approx(ss.offset_distance)
+        assert back.n_seeds == ss.n_seeds
+        np.testing.assert_allclose(back.seeds[0].position, ss.seeds[0].position)
+        np.testing.assert_allclose(
+            np.asarray(back.inner_unit_points), np.asarray(ss.inner_unit_points)
+        )
+
+    def test_document_is_json_safe(self) -> None:
+        import json
+
+        ss = seeds_from_overlay(fake_overlay(), spacing=SPACING)
+        text = json.dumps(seed_set_to_dict(ss))
+        assert json.loads(text)["seed_schema_version"] == SEED_SCHEMA_VERSION
+
+    def test_rejects_an_unknown_schema_version(self) -> None:
+        doc = seed_set_to_dict(seeds_from_overlay(fake_overlay(), spacing=SPACING))
+        doc["seed_schema_version"] = SEED_SCHEMA_VERSION + 1
+        with pytest.raises(ValueError, match="Unsupported seed_schema_version"):
+            seed_set_from_dict(doc)
+
+    def test_rejects_a_non_object_document(self) -> None:
+        with pytest.raises(TypeError, match="must be an object"):
+            seed_set_from_dict([1, 2, 3])
+
+    def test_seed_point_to_dict_carries_its_labels(self) -> None:
+        s = SeedPoint(
+            unit_position=(0.0, 0.0, 1.0),
+            position=(0.0, 0.0, 0.5),
+            segment_index=2,
+            index_in_segment=1,
+            arc_length=0.25,
+            offset_distance=0.02,
+        )
+        assert s.to_dict()["segment_index"] == 2
+        assert s.to_dict()["arc_length"] == pytest.approx(0.25)
