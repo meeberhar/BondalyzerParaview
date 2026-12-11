@@ -466,33 +466,76 @@ def _as_point(p: Sequence[float]) -> Point | None:
     return (float(p[0]), float(p[1]), float(p[2]))
 
 
+def _chebyshev(a: Point, b: Point) -> float:
+    """Coordinate-wise distance between two points.
+
+    Chebyshev, not Euclidean: the test is "do these two stored points describe
+    the same joint", and a per-coordinate bound is what :func:`_same_point`
+    accepts, so the chaining metric and the joint-dedup test cannot disagree.
+
+    Args:
+        a: First point.
+        b: Second point.
+
+    Returns:
+        The largest absolute coordinate difference.
+    """
+    return max(abs(float(x) - float(y)) for x, y in zip(a, b, strict=True))
+
+
 def _concatenate(
     paths: Sequence[Sequence[Sequence[float]]],
 ) -> tuple[Point, ...]:
     """Join per-connection polylines into one closed ring.
 
-    Consecutive connections share a joint -- the saddle one path ends at is the
-    next path's start -- and drawing both copies puts a duplicate vertex at
-    every corner of the ring. The joint is dropped, keeping the first path's
-    start as the ring's start.
+    The connections are CHAINED by geometry, not concatenated in list order, and
+    each is oriented to continue from the ring's current end. Both are required:
+    every stored connection is saddle-first (the convention
+    ``RefinedConnection.points`` and ``ConnectionEdge.arc_points`` both keep) and
+    a ring alternates minimum, saddle, minimum, saddle, so the edges arrive
+    grouped by saddle and running backward along the circuit every other step.
+    Concatenating them as stored teleports the ring back to the saddle at each
+    of those joins, and the exported ``unit_points`` contain jumps of a whole
+    edge length -- a ring that is not a closed curve, which a viewer draws as
+    overlapping loops and which no downstream consumer can seed from.
+
+    Chaining by nearest free end recovers the circuit and the direction without
+    assuming a convention, so a caller that already passes traversal-ordered,
+    correctly-oriented paths is unaffected: its joins are already at distance
+    zero, and the greedy walk reproduces the given order.
+
+    Each shared joint is then dropped -- drawing both copies puts a duplicate
+    vertex at every corner of the ring -- and the first path's start is kept as
+    the ring's start.
 
     Args:
-        paths: One polyline per connection, in traversal order, each saddle
-            first (the convention ``RefinedConnection.points`` and
-            ``ConnectionEdge.arc_points`` both keep).
+        paths: One polyline per connection of one ring. Order and per-path
+            direction are free.
 
     Returns:
         The ring's points, endpoints NOT repeated.
     """
-    out: list[Point] = []
-    for path in paths:
-        pts = [q for p in path if (q := _as_point(p))]
-        if not pts:
-            continue
-        if out and _same_point(out[-1], pts[0]):
-            out.extend(pts[1:])
-        else:
-            out.extend(pts)
+    segments = [[q for p in path if (q := _as_point(p))] for path in paths]
+    segments = [s for s in segments if s]
+    if not segments:
+        return ()
+    out = list(segments[0])
+    remaining = segments[1:]
+    while remaining:
+        end = out[-1]
+        best_index = 0
+        best_reverse = False
+        best_gap: float | None = None
+        for i, seg in enumerate(remaining):
+            d_start = _chebyshev(end, seg[0])
+            d_end = _chebyshev(end, seg[-1])
+            reverse = d_end < d_start
+            gap = d_end if reverse else d_start
+            if best_gap is None or gap < best_gap:
+                best_index, best_reverse, best_gap = i, reverse, gap
+        seg = remaining.pop(best_index)
+        pts: list[Point] = list(reversed(seg)) if best_reverse else seg
+        out.extend(pts[1:] if _same_point(out[-1], pts[0]) else pts)
     # A closed ring whose last point equals its first would draw a zero-length
     # closing segment; the convention is that the caller closes it.
     if len(out) > 1 and _same_point(out[-1], out[0]):

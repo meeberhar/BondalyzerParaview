@@ -307,6 +307,83 @@ class TestRingAssembly:
 
         assert len(overlay.rings[0].unit_points) == 4
 
+    def test_saddle_first_paths_grouped_by_saddle_still_form_one_circuit(
+        self,
+    ) -> None:
+        """The real storage convention: every path saddle-first, edges by saddle.
+
+        ``RefinedConnection.points`` and ``ConnectionEdge.arc_points`` both start
+        at the saddle, and a ring alternates minimum, saddle, minimum, saddle. So
+        the stored paths arrive grouped by saddle and running backward along the
+        circuit every other step. Concatenating them in list order teleports the
+        ring back to the saddle at each of those joins, and the exported
+        ``unit_points`` contain jumps of a whole edge length -- overlapping loops,
+        not a boundary, and unusable as a wedge seed ring.
+
+        This is not hypothetical: every ring in a real exported overlay had seven
+        ~1.04 rad jumps in eight edges until the join chained by geometry.
+        """
+        corners = {
+            "MIN_1": (0.0, 0.0, 1.0),
+            "SAD_1": (1.0, 0.0, 0.0),
+            "MIN_2": (0.0, 0.0, -1.0),
+            "SAD_2": (-1.0, 0.0, 0.0),
+        }
+        saddle_first = {
+            "SAD_1[0]": ["SAD_1", "MIN_1"],
+            "SAD_2[0]": ["SAD_2", "MIN_2"],
+            "SAD_1[1]": ["SAD_1", "MIN_2"],
+            "SAD_2[1]": ["SAD_2", "MIN_1"],
+        }
+        paths = {
+            edge: [_on_sphere(corners[a]), _on_sphere(corners[b])]
+            for edge, (a, b) in saddle_first.items()
+        }
+
+        overlay = _overlay(paths_by_level={LEVEL_REFINED: paths})
+        pts = [np.asarray(p, float) for p in overlay.rings[0].unit_points]
+
+        assert len(pts) == 4
+        steps = np.linalg.norm(np.diff(np.vstack([pts, pts[:1]]), axis=0), axis=1)
+        # A square of unit radials has four equal sides; a broken join shows up
+        # as one side much longer than the others.
+        assert steps.max() == pytest.approx(steps.min(), rel=1e-9)
+
+    def test_path_order_does_not_change_the_ring(self) -> None:
+        """Chaining is by geometry, so any input order gives the same circuit."""
+        corners = {
+            "MIN_1": (0.0, 0.0, 1.0),
+            "SAD_1": (1.0, 0.0, 0.0),
+            "MIN_2": (0.0, 0.0, -1.0),
+            "SAD_2": (-1.0, 0.0, 0.0),
+        }
+        saddle_first = {
+            "SAD_1[0]": ["SAD_1", "MIN_1"],
+            "SAD_2[0]": ["SAD_2", "MIN_2"],
+            "SAD_1[1]": ["SAD_1", "MIN_2"],
+            "SAD_2[1]": ["SAD_2", "MIN_1"],
+        }
+        paths = {
+            edge: [_on_sphere(corners[a]), _on_sphere(corners[b])]
+            for edge, (a, b) in saddle_first.items()
+        }
+        forward = _overlay(paths_by_level={LEVEL_REFINED: paths})
+        shuffled = {
+            edge: list(reversed(paths[edge])) if k % 2 else list(paths[edge])
+            for k, edge in enumerate(sorted(paths, reverse=True))
+        }
+        reversed_input = _overlay(paths_by_level={LEVEL_REFINED: shuffled})
+
+        def circuit(overlay: BoundaryOverlay) -> set[tuple[float, ...]]:
+            pts = [
+                tuple(np.round(np.asarray(p, float), 9))
+                for p in overlay.rings[0].unit_points
+            ]
+            return set(pts)
+
+        assert circuit(reversed_input) == circuit(forward)
+        assert len(reversed_input.rings[0].unit_points) == 4
+
     def test_the_ring_closes_back_to_its_first_point(self) -> None:
         """The last point must be adjacent to the first, endpoints not repeated."""
         overlay = _overlay()
