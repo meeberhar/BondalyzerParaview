@@ -8996,3 +8996,83 @@ an operator decision, not a fix to slip in.
 from the deleted `atom_inventory` import in `sphere_viewer.py`). `ruff format`,
 `ruff check` and `mypy` are clean on every file touched here. The repo-wide gates
 are still blocked by the in-flight tree repair.
+
+---
+
+### [Entry 067] Step 3 Runs on the Real Density: Rotated Lattices, and a Gradient That Pointed Sideways
+
+- **Objective**: trace gradient paths through an actual `.plt`. Running
+  `tools/preview_wedge.py --plt` on the Pd overlay stopped immediately:
+  `Zone 0 is not axis-aligned along x`. Every rotated crystal dataset in the
+  project -- all of them -- stores Zone 0 on a lattice that is rotated in world
+  space, so Step 3 could not run on the operator's data at all.
+
+#### The lattice is affine, uniform and orthogonal -- just spun
+
+Measured on `Pd_06_10K.plt`: step vectors `(0.0283, 0.0283, 0)`,
+`(0.0283, -0.0283, 0)`, `(0, 0, 0.04)` -- a 45 deg rotation about z, uniform
+0.04 A spacing, axes orthogonal to 7e-6, and the affine model
+`origin + i*vi + j*vj + k*vk` reproduces every node to 8.7e-5 (float32 storage
+noise). So it is a uniform grid in a rotated frame, which is readable exactly;
+only a genuinely curvilinear volume needs to be refused.
+
+`RotatedGridField` samples it: a world point is mapped to fractional lattice
+coordinates by `solve(A^T, p - origin)`, the same trilinear weights interpolate
+value and node gradient, and `from_zone0` verifies the corner step vectors
+against the WHOLE coordinate array so a curvilinear grid is rejected rather than
+approximated. `tools/preview_wedge.py` tries the axis-aligned reader first and
+falls back, printing which lattice it read.
+
+#### The gradient was rotated the wrong way, and the paths lied
+
+The first version differentiated the node values along the lattice axes and
+multiplied by the step vectors to get "world" components. That is wrong twice
+over, and both errors were caught by tests written against a linear field:
+
+* `np.gradient` returns derivatives in AXIS order. `values` is `[k, j, i]`, so
+  unpacking as `gi, gj, gk` swapped x and z.
+* The central difference along a lattice axis gives `d/di = grad . unit_vi`, so
+  the lattice components are `world @ unit.T`. Recovering the world gradient
+  needs `@ inv(unit.T)`, not `@ A`.
+
+The symptom was not a crash. On the rotated Pd volume every one of 40 paths
+terminated at `critical_point` with a **perfectly consistent** terminus 2.6781 A
+from the nucleus -- they converged on the two neighbouring Pd nuclei, which is
+exactly what a gradient pointing along the lattice axes instead of the world
+axes does. A path that arrives at the wrong atom looks completely healthy in the
+reason counts. The test that pins this down is
+`test_gradient_of_a_linear_field_is_rotated_into_world_frame`: the world
+gradient of `2x + 3y - z` must be `(2, 3, -1)` on ANY lattice.
+
+After the fix, all 320 paths over all six rings of the real overlay terminate at
+`critical_point` within **0.0063 A of the nucleus** (median 0.0033 A). That is
+the Checkpoint 3 result: the wedge is the bundle of paths from the boundary to
+the atom, and it is the real curved bundle, not the legacy pyramid.
+
+#### A seed outside the volume is not broken data
+
+`trace_gradient_path` returned `degenerate` for a seed whose first sample was
+NaN. The sphere a basin is drawn on need not sit inside Zone 0, so a seed can
+legitimately start off the grid; the loop already classified that as
+`out_of_bounds`, so the initial check disagreed with the loop. Both now use
+`_nonfinite_reason`. A field with no geometry at all (the analytic NaN test
+field) still reports `degenerate`, which is correct -- with no volume, a NaN can
+only mean the data is broken.
+
+#### Files
+
+* `gba_topology2/src/gradient_paths.py` -- `RotatedGridField`
+  (`from_lattice`, `from_zone0`), the `GriddedField` protocol that lets
+  `TraceBudget.for_field` accept either grid, the gradient rotation fix, and
+  the seed classification fix.
+* `tools/preview_wedge.py` -- `_load_field` picks the reader.
+* `tests/test_gradient_paths.py` -- `rotated_gaussian_grid`,
+  `TestRotatedGridField`, `TestRotatedGridPaths`, `TestSeedOutsideTheVolume`.
+
+#### Validation
+
+`tests/test_gradient_paths.py` 79 passed (20 new). Full wedge set: 245 passed,
+1 pre-existing failure (`test_a_merged_overlay_recounts_from_the_joined_rings`,
+from the deleted `atom_inventory` import). `ruff format`, `ruff check` and
+`mypy` clean on every file touched. Real data: 320/320 paths reach a critical
+point, all within 0.0063 A of the enclosed nucleus.
