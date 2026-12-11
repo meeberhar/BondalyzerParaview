@@ -8771,3 +8771,132 @@ Rollback point: tag `consolidation/atom-discovery`.
 Validation at the merge point: `uv run pytest` 1830 passed / 7 skipped,
 `ruff format` / `ruff check` / `mypy gba_topology2 tests tools` clean, all four
 pre-commit gates green on every commit in the range.
+
+---
+
+### [Entry 065] Wedge Locator Steps 2 and 3: Seeds Inward, Then the Gradient Path Is the Wedge
+
+**Plan under execution.** The approved plan splits the wedge into three gated
+steps the operator affirms between: (1) pick ONE basin and hand it off, (2) seed
+the boundary inward, (3) trace gradient paths through the 3D density. This entry
+records the two pure modules behind steps 2 and 3. Both are UI-free and
+fixture-free by design -- the plan's constraint is that the wedge math must be
+testable without a viewer and without `../Data`.
+
+**1. The physics that decides the design.** A basin boundary *is* a separatrix.
+A gradient path started exactly on it is started on the stable manifold of the
+saddle that generated it, so it terminates at the saddle, not at the basin's
+attractor. That is not a numerical artifact to be tuned away; it is the reason
+the seeds must be moved *inside* the boundary before anything is traced. The
+inward offset in `wedge_seeds` and the two tests in `test_gradient_paths`
+(`test_seed_on_the_separatrix_leaks_to_the_saddle` and
+`test_seed_inside_the_basin_reaches_the_maximum`) are the same fact stated
+twice: on the separatrix you get the saddle, inside you get the maximum.
+
+The consequence for the feature is that the gradient-path bundle *is* the wedge.
+The legacy `build_pyramidal_wedge_polydata` in
+`BondalyzerParaView/plt_gba_to_vtm.py` builds straight sides from the atom to a
+boundary polyline -- a straight-sided approximation of exactly this bundle. It
+is not ported. Nothing in `gba_topology2/` integrated a 3D gradient path: every
+existing tracer (`separatrix_tracer.trace_uphill`, `ridge_refiner`,
+`max_connection`) is 2D on the sphere.
+
+**2. `gba_topology2/src/wedge_seeds.py` (step 2).** Pure module, no viewer, no
+`.plt`. Resample the ring -> per-segment seeds -> offset inward -> smooth.
+
+* The offset is a **great-circle** offset about the ring's own pole, not a
+  Cartesian subtract of the atom radial. The ring lives on a sphere about the
+  atom; moving along the atom radial changes the radius, not the angular
+  position, and the seeds would sit on the same boundary with a different `r`.
+* The offset is specified in **grid spacings** (`DEFAULT_OFFSET_SPACINGS = 1.0`)
+  and converted to an angle by the caller, because "one grid spacing" is a
+  length on the sphere and the sphere radius is a property of the dataset.
+* `inside_ring()` is an exact predicate (odd-crossing on the sphere about the
+  ring's pole), and `generate_seeds()` reports through `SeedSet.warnings`
+  rather than raising.
+
+**Empirical finding -- geodesic arcs bulge inside their chord.** A ring stored
+as a few vertices joined by great-circle arcs encloses *more* than the
+polyline obtained by resampling those arcs linearly: the arc bows toward the
+enclosed pole. So an inward offset measured from the resampled chord can leave
+seeds outside the true separatrix, which is precisely the failure the offset
+exists to prevent. The shrink scales with spacing squared -- measured 0.0727 rad
+at 12 points, under 1e-3 at 192 -- so it vanishes on a refined boundary. This
+is why the module carries the exact predicate and a warning: the honest answer
+is "your boundary is too coarse to seed this way", not a silent seed set that
+leaks.
+
+**Empirical finding -- Laplacian smoothing is a curve-shortening flow.** It
+moves a ring inward, and the shrink is proportional to spacing squared, so it
+is benign for seeds (it shrinks the seed ring slightly further inside, the safe
+direction) and it is not zero. Tests assert boundedness and convergence, not
+`shrink == 0`; a test that asserted the latter would be a test of a lie.
+
+**Bug found by tests.** `generate_seeds` computed a seed's parent vertex index
+with `% len(pts)`, which wrapped arc length across the ring seam and produced
+parent index 0 for the last segment. Clamped with `min(..., len(pts) - 1)`.
+
+**3. `gba_topology2/src/gradient_paths.py` (step 3).** `RegularGridField` is a
+trilinear interpolator over the Tecplot ordered grid, with `from_zone0` reading
+the cached `<stem>_zone0.vts` (or the `.plt` through the existing
+`parse_tecplot_zone0`). Tecplot is I-fastest, so the flat array reshapes
+`(nz, ny, nx)` and the module's index convention is `[k, j, i]` = (z, y, x).
+Integration is RK4 on the *unit* gradient, so arc length is the step parameter
+and the path geometry is independent of the density's steepness.
+
+Four bugs, all found by analytic tests, all worth recording:
+
+* **Trilinear weights applied `tz` twice.** The 2D weight table already carried
+  the `z` factor, and the loop multiplied by `(1 - tz)`/`tz` again. Rewritten as
+  three nested `(index, weight)` loops. Caught because a Gaussian's interpolated
+  gradient did not match the analytic one at the grid nodes, where interpolation
+  must be exact.
+* **`_weights()` raised on NaN** (`cannot convert float NaN to integer`) instead
+  of reporting "outside". Returns `None`, which callers treat as outside.
+* **A fixed step never arrives at a critical point.** Integrating `grad/|grad|`
+  with a fixed step marches straight through the sink and orbits it forever: the
+  unit field has no length scale near a critical point, so "small step" is never
+  small enough. `TraceBudget` gained `gradient_scale` (derived from the field,
+  so the scaling is dataset-relative) and the step is scaled by
+  `min(1, |grad| / gradient_scale)`.
+* **Scaling alone is still not enough -- the step must not overshoot.** With the
+  adaptive step the path reached r = 0.019 of a Gaussian centre and then crawled
+  to `max_length`: the interpolated node gradient on a 0.15-spacing grid floors
+  `|grad|` far above any global floor, and RK4's stages straddle the sink. The
+  fix is `_step_no_overshoot`: halve the step until it stops crossing the
+  critical point, up to `MAX_STEP_HALVINGS`. The crossing test is the sign of
+  `direction * dot(grad_new, step)` -- after a correct step the flow must still
+  point forward. A growing `|grad|` is deliberately *not* the signal: on the
+  approach to a maximum the gradient legitimately grows (a Gaussian peaks in
+  steepness at one sigma), and using it stalls every path in the steep wall.
+  `length` now accumulates the **actual displacement**, not the nominal step;
+  near the sink those differ by orders of magnitude, and counting the nominal
+  step reports a path that travelled metres to move a micrometre.
+* **Terminus classification is positional, not symptomatic.** A non-finite
+  gradient *outside* the volume means the path ran out of the data
+  (`out_of_bounds`); the same NaN *inside* means the data is broken
+  (`degenerate`). Both previously reported `degenerate`, which reads as "the
+  dataset is corrupt" when it means "the path left the box" -- a normal,
+  reportable end for a wedge side.
+
+**4. Test design.** 126 tests across the two modules, all analytic: small
+circles about a pole for the seeds, an isotropic Gaussian (whose gradient paths
+are the radial lines, known in closed form) and the two-basin density
+`-((x^2-1)^2 + y^2)` (separatrix `x = 0`, saddle at the origin) for the paths.
+No `.plt`, no viewer, nothing from `../Data`.
+
+**Gotcha for the next test author:** `np.meshgrid(..., indexing="xy")` permutes
+the axes relative to this module's `[k, j, i]` = (z, y, x) convention. Build
+test grids with `indexing="ij"` and unpack `z, y, x =`, or the grid encodes a
+density that is not the one the test describes and the failures look like
+integrator bugs.
+
+**5. State of the gates.** `tests/test_wedge_seeds.py` and
+`tests/test_gradient_paths.py`: 126 passed. `ruff format`, `ruff check`, `mypy`
+clean on the four new files. The repo-wide gates cannot run on this branch: the
+working tree carries an in-flight repair of the atom-inventory removal
+(`sphere_viewer.py` imports the deleted `atom_inventory`), which breaks
+collection of 15 test modules and leaves 16 mypy errors in 2 files. That repair
+is the operator's, and steps 2/3 are pure modules that do not import the viewer,
+so they are unaffected. The full gates run as soon as the tree is repaired,
+before anything here is merged.
