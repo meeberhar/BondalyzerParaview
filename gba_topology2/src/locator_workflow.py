@@ -21,9 +21,21 @@ The one rule that matters
 **Changing mode is a panel-visibility event, never a scene event.** Clicking
 "View wedge" collapses the basin controls and must leave the 3D view exactly as
 the operator left it: same rings, same glyphs, same camera. The wedge panel
-starts with one control, "Select wedge for viewing", and the scene changes only
-when the operator *uses* it. A mode switch that redrew the scene would destroy
-the image the operator is looking at, which is the image they wanted to keep.
+starts with one control, "Isolate wedge to be viewed", and the scene changes
+only when the operator *uses* it. A mode switch that redrew the scene would
+destroy the image the operator is looking at, which is the image they wanted to
+keep.
+
+The handoff is one-way
+----------------------
+What "View wedge" receives from the basin locator is the *image*: the sphere
+with the set of boundaries the locator had on screen. The wedge viewer treats
+that image as its starting point and never writes back into it. Isolation
+rewrites the boundary switches, so the viewer snapshots them at mode entry and
+restores the snapshot on "Show all" and on leaving wedge mode -- the basin
+locator's own switches are exactly as the operator left them. Inside wedge mode
+the display rule is the refined boundary and nothing else: no basin rings, no
+Step 3 connection loops.
 
 Purity contract
 ---------------
@@ -40,6 +52,7 @@ from typing import Any
 
 __all__ = [
     "DEFAULT_MODE",
+    "ISOLATE_BUTTON_LABEL",
     "MODE_FIND_BASINS",
     "MODE_ICONS",
     "MODE_LABELS",
@@ -48,8 +61,11 @@ __all__ = [
     "PICK_IDLE_MESSAGE",
     "PICK_REJECTED_MESSAGE",
     "PICK_SELECTED_MESSAGE",
+    "PICK_SHOWN_ALL_MESSAGE",
+    "SHOW_ALL_BUTTON_LABEL",
     "WORKFLOW_MODES",
     "WedgeSelection",
+    "all_boundary_switch_keys",
     "basin_display_for_selection",
     "basin_panel_v_if",
     "cp_label",
@@ -90,7 +106,7 @@ MODE_ICONS: dict[str, str] = {
 #: basin exists, so the basin locator is the only sensible entry point.
 DEFAULT_MODE: str = MODE_FIND_BASINS
 
-#: The wedge panel's one control, before a pick has been armed.
+#: The wedge panel's message before a pick has been armed.
 PICK_IDLE_MESSAGE = (
     "Select a basin to view its wedge: press the button, then click the "
     "extremum in the 3D view."
@@ -102,11 +118,21 @@ PICK_ARMED_MESSAGE = "Click a maximum (or minimum) in the 3D view to select its 
 #: The wedge panel's message after a successful pick. ``{label}`` and
 #: ``{polarity}`` are filled by :func:`wedge_status_message`.
 PICK_SELECTED_MESSAGE = (
-    "Wedge basin selected: {label} ({polarity}). Its boundary is highlighted."
+    "Wedge basin selected: {label} ({polarity}). Its refined boundary is "
+    "isolated; press Show all to bring back the full set."
 )
 
 #: The wedge panel's message when the click landed on something with no basin.
 PICK_REJECTED_MESSAGE = "{what} has no basin of its own. Click a maximum or a minimum."
+
+#: The wedge panel's message after "Show all" restored the handoff image.
+PICK_SHOWN_ALL_MESSAGE = "Showing every boundary the basin locator handed over."
+
+#: The wedge panel's primary control.
+ISOLATE_BUTTON_LABEL = "Isolate wedge to be viewed"
+
+#: The wedge panel's secondary control, which restores the handoff image.
+SHOW_ALL_BUTTON_LABEL = "Show all"
 
 
 def is_valid_mode(mode: Any) -> bool:
@@ -340,7 +366,7 @@ def select_wedge_for_viewing(
     Args:
         cp: The CP row nearest the click, or ``None`` when the click hit no CP.
         mode: The current workflow mode.
-        armed: Whether "Select wedge for viewing" is armed.
+        armed: Whether "Isolate wedge to be viewed" is armed.
 
     Returns:
         The new :class:`WedgeSelection`. ``cp_id`` is ``None`` when the click
@@ -388,6 +414,31 @@ _BOUNDARY_FAMILIES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def all_boundary_switch_keys() -> tuple[str, ...]:
+    """Every display switch that draws a boundary, in family order.
+
+    This is the set the wedge viewer snapshots when the handoff happens: the
+    switches that together ARE the image the basin locator hands over. The
+    level-2 smoothing switches are excluded -- they choose the quality of a
+    drawn curve, not which boundaries are drawn, and isolation never writes
+    them, so there is nothing to restore.
+
+    Returns:
+        The twelve viewer state keys, keyed by the viewer's own names.
+    """
+    keys: list[str] = []
+    for max_key, min_key, selected_prefix in _BOUNDARY_FAMILIES:
+        keys.extend(
+            (
+                max_key,
+                min_key,
+                f"{selected_prefix}_maximum",
+                f"{selected_prefix}_minimum",
+            )
+        )
+    return tuple(keys)
+
+
 def basin_display_for_selection(polarity: str | None) -> dict[str, bool]:
     """The basin-ring switches that draw exactly one basin boundary.
 
@@ -413,20 +464,25 @@ def basin_display_for_selection(polarity: str | None) -> dict[str, bool]:
 
 
 def wedge_display_for_selection(polarity: str | None) -> dict[str, bool]:
-    """Every viewer switch needed to show ONE basin boundary and nothing else.
+    """Every viewer switch needed to isolate ONE refined boundary.
 
-    The operator's request is that the other boundaries disappear. Three
-    independent families draw a boundary, each with its own show-all gate, so
-    narrowing only the basin rings leaves the Step 3 loops and the Step 4 refined
-    curves on screen -- and the refined family's gate is the refinement switch
-    itself, which a saved snapshot routinely leaves on.
+    The wedge viewer's display rule, in the operator's words: the image handed
+    over shows the sphere and the locator's boundaries, and isolating a basin
+    shows ONLY that basin's refined boundary -- the Step 4 curves that the wedge
+    is traced from. The basin rings and the Step 3 connection loops are locator
+    furniture and go dark, so the rule is narrower than "narrow every family to
+    the selection": in the refined family the selected side goes on, and in the
+    other two families everything goes off.
 
-    For each family: the show-all gate goes off, the opposite polarity's
-    selected-side switch goes off, and the selected polarity's selected-side
-    switch goes on. The Step 4 level-2 smoothing switches are deliberately NOT
-    touched: they choose the quality of the drawn curve, not which boundaries are
-    drawn, and level 2 needs its level-1 gate, which this function turns on for
-    the selected side.
+    So the map is: every switch off, except the selected polarity's
+    ``show_refined_for_selected_*``, which goes on. The refinement switches
+    themselves stay OFF -- they are the refined family's show-all gate, and the
+    emit code draws EVERY refined path when the gate is on
+    (``wanted = None if show_all``), so turning the gate on to "enable" the
+    selected boundary is exactly what re-draws all of them. The selected-side
+    switch alone narrows the drawing to the boundary of the centre on screen.
+    The level-2 smoothing switches are deliberately NOT touched: they choose
+    the quality of the drawn curve, not which boundaries are drawn.
 
     Args:
         polarity: The selected basin's polarity, or ``None`` to draw nothing.
@@ -436,10 +492,11 @@ def wedge_display_for_selection(polarity: str | None) -> dict[str, bool]:
     """
     switches: dict[str, bool] = {}
     for max_key, min_key, selected_prefix in _BOUNDARY_FAMILIES:
+        refined = selected_prefix == "show_refined_for_selected"
         switches[max_key] = False
         switches[min_key] = False
-        switches[f"{selected_prefix}_maximum"] = polarity == "maximum"
-        switches[f"{selected_prefix}_minimum"] = polarity == "minimum"
+        switches[f"{selected_prefix}_maximum"] = refined and polarity == "maximum"
+        switches[f"{selected_prefix}_minimum"] = refined and polarity == "minimum"
     return switches
 
 

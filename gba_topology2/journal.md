@@ -9288,3 +9288,86 @@ disarms on rejection so the next click re-arms deliberately.
   click on the sphere, not the marker.
 - Suite: **1862 passed, 7 skipped** (excluding
   `tests/test_sphere_viewer_basin_groups.py`, the in-flight repair).
+
+---
+
+## 2026-12-11 — The wedge handoff is one-way, and isolation draws ONE boundary
+
+### The operator's rule
+
+After the highlight fix the wedge panel worked, but it inherited the basin
+locator's display state: picking a maximum turned on the selected-side switch
+of ALL THREE boundary families, so the refined boundary arrived together with
+the basin ring and the Step 3 connection loop. The operator's rule for wedge
+mode is narrower: "the image passed to view wedges will show the sphere and
+the set of boundaries found in sphere viewer. Then the option will be *isolate
+wedge to be viewed*. Clicking on a maximum or minimum brings up ONLY its
+boundary. The option *show all* will bring back the full set of boundaries as
+passed to the view wedge option."
+
+Three consequences, all implemented here:
+
+1. **Isolation shows the refined family only.** Rings and loops are basin-
+   locator furniture; in wedge mode their show-all AND selected switches are
+   off. Only `show_refined_for_selected_<polarity>` goes on.
+2. **The handoff is one-way.** Wedge mode receives the locator's image (the
+   boundary switches as they stand at mode entry) and never writes back into
+   it. Entering "View wedge" snapshots the twelve boundary switches; "Show all"
+   and leaving wedge mode restore the snapshot. The locator's own switches are
+   exactly as the operator left them.
+3. **The snapshot survives "Show all".** The handoff image is fixed for the
+   wedge session, so a second isolate followed by a second "Show all" restores
+   the same image. Only leaving wedge mode releases it.
+
+### The gate trap, again
+
+The first draft of the refined-only rule turned `refine_max_boundary` ON for
+the selected polarity, reasoning that the refinement switch gates the family.
+It is the gate — and it is the family's SHOW-ALL gate: the emit draws EVERY
+refined path when it is on (`wanted = None if show_all`). Turning the gate on
+to "enable" the selected boundary re-draws all of them, which is the original
+complaint. Isolation therefore keeps both refinement switches OFF and draws
+the selected boundary through the selected-side switch alone. Pinned by
+`test_the_wedge_display_isolates_the_refined_boundary_only`.
+
+### What changed
+
+- `locator_workflow.py`: `wedge_display_for_selection` rewritten to the
+  refined-only rule; new `all_boundary_switch_keys()` (the snapshot set: the
+  three families' twelve switches, level-2 smoothing excluded because it
+  chooses curve quality, not scope); new `ISOLATE_BUTTON_LABEL`,
+  `SHOW_ALL_BUTTON_LABEL`, `PICK_SHOWN_ALL_MESSAGE`.
+- `sphere_viewer.py`: `wedge_handoff` closure variable (deliberately NOT
+  trame state — the front end has no business editing the handoff);
+  `_snapshot_wedge_handoff` / `_restore_wedge_handoff`;
+  `on_locator_mode_change` snapshots on entry and restores on exit; new
+  `show_all_wedge_boundaries` controller; the wedge card's button renamed to
+  "Isolate wedge to be viewed" with a "Show all" companion.
+- `tests/test_locator_workflow.py`: 70 tests. The three-family tests are
+  replaced (their meaning changed); new tests pin the refined-only map, the
+  snapshot coverage, the "restore does not clear" rule, and the
+  snapshot-on-entry/restore-on-exit shape of the mode handler.
+
+### Verification
+
+Live browser run on the operator's snapshot, full cycle: enter wedge mode
+(snapshot captured with `refine_max_boundary: true`), isolate `E-MAX_MC5`
+(only its refined gold boundary on screen — screenshot checked), "Show all"
+(the full refined set back), isolate again, "Show all" again (same image —
+the snapshot survived), leave wedge mode (locator switches restored). Server
+log confirms the order: SNAPSHOT, PICK, SHOW_ALL + RESTORE, PICK, SHOW_ALL +
+RESTORE, RESTORE.
+
+### Notes for the next agent
+
+- The client-side `state.get` in a browser test LAGS the server by one
+  round-trip; a "nothing changed" reading right after a click is often a
+  stale read. Confirm with the server log (a temporary print) before
+  believing a failure.
+- The pixel-scan trick from the previous entry generalises: replicate
+  `on_scene_click`'s FULL resolution order (cluster proximity wins over the
+  effective-CP glyph, and the screen-space fallbacks run when the picker hits
+  nothing) — scanning for raw CP proximity alone finds no clickable pixel,
+  because the cluster check wins everywhere.
+- Suite: **1870 passed, 7 skipped** (excluding
+  `tests/test_sphere_viewer_basin_groups.py`, the in-flight repair).

@@ -193,9 +193,14 @@ from gba_topology2.src.locator_workflow import (
     DEFAULT_MODE as LOCATOR_DEFAULT_MODE,
 )
 from gba_topology2.src.locator_workflow import (
+    ISOLATE_BUTTON_LABEL,
     MODE_FIND_BASINS,
     MODE_VIEW_WEDGE,
+    PICK_SHOWN_ALL_MESSAGE,
+    SHOW_ALL_BUTTON_LABEL,
     WedgeSelection,
+    all_boundary_switch_keys,
+    is_wedge_mode,
     normalize_mode,
     select_wedge_for_viewing,
     wedge_display_for_selection,
@@ -3177,6 +3182,13 @@ def run_sphere_viewer(
     # through mustache.
     state.wedge_selection = WedgeSelection().to_dict()
     state.wedge_status = wedge_status_message(WedgeSelection())
+    # The handoff image: the boundary switches as the basin locator left them,
+    # captured on entering "View wedge". The wedge viewer treats that image as
+    # its input and never writes back into it -- isolation rewrites the
+    # switches, and "Show all" (and leaving wedge mode) restores this snapshot.
+    # It is a closure variable, not trame state: the front end has no business
+    # editing the handoff, and a state key invites exactly that.
+    wedge_handoff: dict[str, bool] | None = None
     state.plt_file = os.path.basename(session.plt_path)
     # The absolute path, for the overlay card's cross-system notice: an overlay
     # records its source as an absolute path, so comparing against a bare
@@ -5768,10 +5780,10 @@ def run_sphere_viewer(
         state.wedge_status = wedge_status_message(selection)
         if not selection.has_selection:
             return
-        # The highlight IS the viewer's own single-basin rule, applied to all
-        # three boundary families: draw the boundary of the ONE centre named by
-        # the selection and turn every show-all gate off, so the selected
-        # boundary is the only one on screen.
+        # The wedge display rule: the selected basin's REFINED boundary and
+        # nothing else. Rings and Step 3 loops are basin-locator furniture and
+        # go dark; the refinement switches (the refined family's show-all gate)
+        # stay off so only the selected centre's boundary draws.
         for key, value in wedge_display_for_selection(selection.polarity).items():
             setattr(state, key, value)
 
@@ -5786,24 +5798,76 @@ def run_sphere_viewer(
         state.wedge_selection = selection.to_dict()
         state.wedge_status = wedge_status_message(selection)
 
+    def _snapshot_wedge_handoff() -> dict[str, bool]:
+        """Capture the boundary switches as the basin locator left them.
+
+        This snapshot IS the handoff: the image "View wedge" receives is the
+        sphere with exactly these switches on. It is taken on entering wedge
+        mode, before the panel has touched anything, so "Show all" can restore
+        precisely what the locator handed over.
+
+        Returns:
+            The current value of every boundary-display switch.
+        """
+        return {key: bool(getattr(state, key)) for key in all_boundary_switch_keys()}
+
+    def _restore_wedge_handoff() -> None:
+        """Write the handoff snapshot back into the display switches.
+
+        No-op when no snapshot exists (the operator has never entered wedge
+        mode, so there is nothing that was handed over). Every switch in the
+        snapshot is written, on and off alike: restoring an image means setting
+        all of it, not only turning things back on.
+        """
+        if wedge_handoff is None:
+            return
+        for key, value in wedge_handoff.items():
+            setattr(state, key, value)
+
+    @ctrl.add("show_all_wedge_boundaries")
+    def show_all_wedge_boundaries() -> None:
+        """Restore the full boundary set the basin locator handed over.
+
+        The wedge panel's "Show all": it undoes an isolation by writing the
+        handoff snapshot back, clears the wedge selection (nothing is isolated
+        any more), and disarms the picker. The snapshot itself SURVIVES -- the
+        handoff image is fixed for the whole wedge session, so a second
+        isolate followed by a second "Show all" restores the same image. Only
+        leaving wedge mode releases it.
+        """
+        _restore_wedge_handoff()
+        state.wedge_selection = WedgeSelection().to_dict()
+        state.wedge_status = PICK_SHOWN_ALL_MESSAGE
+
     @state.change("locator_mode")
     def on_locator_mode_change(locator_mode: str | None = None, **kwargs: Any) -> None:
-        """Normalise the mode and keep the wedge panel's copy of it honest.
+        """Normalise the mode, snapshot the handoff, keep the panel honest.
 
         The collapse itself is Vue's: every basin card carries
         ``v_if="locator_mode === 'find_basins'"`` and the wedge card carries the
         complement, so nothing here draws or hides a panel. What this does is
         refuse a mode the workflow does not know -- a mode that matches no card
-        would leave the drawer empty, which reads as a crash -- and refresh the
-        wedge panel's status line, which is worded for the mode it is shown in.
+        would leave the drawer empty, which reads as a crash -- and manage the
+        one-way handoff. Entering wedge mode captures the boundary switches as
+        they stand (the image the wedge viewer is given); leaving it restores
+        them, so an isolation performed in wedge mode never leaks back into the
+        basin locator. The wedge panel's status line is refreshed because it is
+        worded for the mode it is shown in.
 
         Args:
             locator_mode: The mode the front end sent.
             **kwargs: Unused trame change payload.
         """
+        nonlocal wedge_handoff
         mode = normalize_mode(locator_mode)
         if mode != locator_mode:
             state.locator_mode = mode
+        if is_wedge_mode(mode):
+            if wedge_handoff is None:
+                wedge_handoff = _snapshot_wedge_handoff()
+        else:
+            _restore_wedge_handoff()
+            wedge_handoff = None
         state.wedge_status = wedge_status_message(
             WedgeSelection.from_dict(state.wedge_selection)
         )
@@ -7488,11 +7552,12 @@ def run_sphere_viewer(
                 #
                 # The wedge viewer consumes what the basin locator produced, in
                 # this same process: the topology and the boundaries are already
-                # in memory, so no file and no subprocess sit between them. This
-                # step deliberately ships one button. Selecting a basin is the
-                # whole wedge UI until the wedge geometry itself is designed, and
-                # the scene changes only when the operator uses the button --
-                # switching to this tab leaves the basin image untouched.
+                # in memory, so no file and no subprocess sit between them. Two
+                # controls: "Isolate wedge to be viewed" arms the picker, and a
+                # click on an extremum leaves ONLY that basin's refined boundary
+                # on screen; "Show all" restores the full boundary set the
+                # locator handed over. Switching to this tab leaves the basin
+                # image untouched -- the scene changes only on a pick.
                 # -----------------------------------------------------------------
                 with v3.VCard(
                     v_if=wedge_panel_v_if(),
@@ -7511,12 +7576,12 @@ def run_sphere_viewer(
                             )
                             html.Span("View Wedge")
                         v3.VCardSubtitle(
-                            "Pick a basin; its boundary is highlighted for wedge tracing"
+                            "Pick a basin; only its refined boundary is shown for wedge tracing"
                         )
                     v3.VDivider()
                     with v3.VCardText(classes="pt-3 pb-2"):
                         v3.VBtn(
-                            "Select wedge for viewing",
+                            ISOLATE_BUTTON_LABEL,
                             prepend_icon="mdi-crosshairs-question",
                             click=ctrl.arm_wedge_selection,
                             variant="tonal",
@@ -7524,6 +7589,15 @@ def run_sphere_viewer(
                             color="primary",
                             block=True,
                             disabled=("wedge_selection.armed",),
+                        )
+                        v3.VBtn(
+                            SHOW_ALL_BUTTON_LABEL,
+                            prepend_icon="mdi-eye",
+                            click=ctrl.show_all_wedge_boundaries,
+                            variant="text",
+                            density="compact",
+                            block=True,
+                            classes="mt-1",
                         )
                         v3.VAlert(
                             "{{ wedge_status }}",

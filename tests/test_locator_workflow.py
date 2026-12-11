@@ -28,6 +28,7 @@ import pytest
 
 from gba_topology2.src.locator_workflow import (
     DEFAULT_MODE,
+    ISOLATE_BUTTON_LABEL,
     MODE_FIND_BASINS,
     MODE_ICONS,
     MODE_LABELS,
@@ -36,8 +37,11 @@ from gba_topology2.src.locator_workflow import (
     PICK_IDLE_MESSAGE,
     PICK_REJECTED_MESSAGE,
     PICK_SELECTED_MESSAGE,
+    PICK_SHOWN_ALL_MESSAGE,
+    SHOW_ALL_BUTTON_LABEL,
     WORKFLOW_MODES,
     WedgeSelection,
+    all_boundary_switch_keys,
     basin_display_for_selection,
     basin_panel_v_if,
     cp_label,
@@ -447,25 +451,126 @@ def test_the_wedge_panel_is_bound_to_the_wedge_mode_in_the_viewer() -> None:
     assert 'v_model=("locator_mode"' in source
 
 
-def test_the_wedge_display_silences_every_boundary_family() -> None:
-    """Three families draw a boundary; the wedge must narrow all three.
+def test_the_panel_buttons_use_the_operators_words() -> None:
+    """The labels are the operator's: "Isolate wedge to be viewed", "Show all"."""
+    assert ISOLATE_BUTTON_LABEL == "Isolate wedge to be viewed"
+    assert SHOW_ALL_BUTTON_LABEL == "Show all"
 
-    The operator's request is that the other boundaries disappear. Turning off
-    only the basin rings leaves the Step 3 connection loops and the Step 4
-    refined curves on screen, and the refined family's show-all gate is the
-    REFINEMENT switch itself -- which a saved snapshot routinely leaves on, so
-    the selected basin stays indistinguishable from every other one.
+
+def test_the_viewer_wires_both_wedge_buttons() -> None:
+    """Both labels and both handlers must be bound in the viewer source.
+
+    A button whose click target does not exist on the controller is a silent
+    no-op in the browser, which is the failure this pins.
+    """
+    import inspect
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = inspect.getsource(sv)
+    assert "ISOLATE_BUTTON_LABEL," in source
+    assert "SHOW_ALL_BUTTON_LABEL," in source
+    assert 'ctrl.add("arm_wedge_selection")' in source
+    assert 'ctrl.add("show_all_wedge_boundaries")' in source
+    assert "click=ctrl.show_all_wedge_boundaries" in source
+
+
+def test_show_all_restores_the_snapshot_it_does_not_clear_it() -> None:
+    """The handoff image is fixed for the wedge session.
+
+    "Show all" restores the snapshot and KEEPS it, so a second isolate followed
+    by a second "Show all" restores the same image. Only leaving wedge mode
+    releases the snapshot; a "Show all" that cleared it would restore the
+    isolated scene on the next restore, which is not the handed-over image.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    tree = ast.parse(source)
+    handler = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "show_all_wedge_boundaries"
+    )
+    # The handler restores, and it must not assign None to the snapshot.
+    assert any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "_restore_wedge_handoff"
+        for n in ast.walk(handler)
+    )
+    assert "wedge_handoff = None" not in ast.unparse(handler)
+
+
+def test_mode_switch_snapshots_on_entry_and_restores_on_exit() -> None:
+    """The handoff is one-way: enter captures, leaving restores.
+
+    Wedge isolation writes the boundary switches; if leaving wedge mode did not
+    restore the snapshot, the basin locator would come back showing the wedge's
+    isolated scene -- the settings would have leaked backwards, which the
+    operator explicitly ruled out.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    tree = ast.parse(source)
+    handler = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "on_locator_mode_change"
+    )
+    body = ast.unparse(handler)
+    assert "_snapshot_wedge_handoff()" in body
+    assert "_restore_wedge_handoff()" in body
+    assert "is_wedge_mode(mode)" in body
+
+
+def test_the_wedge_display_isolates_the_refined_boundary_only() -> None:
+    """Isolation shows the selected basin's REFINED boundary and nothing else.
+
+    The operator's rule for wedge mode: rings and Step 3 connection loops are
+    basin-locator furniture and go dark -- their show-all AND selected switches
+    are off. Only the Step 4 refined family draws, and only through its
+    selected-side switch: the refinement switch IS the family's show-all gate
+    (the emit draws EVERY refined path when it is on), so it must stay off for
+    the isolation to draw one boundary instead of all of them.
     """
     switches = wedge_display_for_selection("maximum")
-    # Basin rings.
+    # Basin rings: fully off, selected side included.
     assert switches["show_all_maximum_basins"] is False
-    assert switches["show_basin_for_selected_maximum"] is True
-    # Step 3 connection loops.
+    assert switches["show_all_minimum_basins"] is False
+    assert switches["show_basin_for_selected_maximum"] is False
+    assert switches["show_basin_for_selected_minimum"] is False
+    # Step 3 connection loops: fully off, selected side included.
     assert switches["show_all_max_connection_loops"] is False
-    assert switches["show_connection_loops_for_selected_maximum"] is True
-    # Step 4 refined boundary: the refinement switch IS the show-all gate.
+    assert switches["show_all_min_connection_loops"] is False
+    assert switches["show_connection_loops_for_selected_maximum"] is False
+    assert switches["show_connection_loops_for_selected_minimum"] is False
+    # Step 4 refined boundary: the gate stays off, the selected side draws.
     assert switches["refine_max_boundary"] is False
+    assert switches["refine_min_boundary"] is False
     assert switches["show_refined_for_selected_maximum"] is True
+    assert switches["show_refined_for_selected_minimum"] is False
+
+
+def test_the_wedge_display_isolates_a_minimum_the_same_way() -> None:
+    """A minimum pick draws the minimum's refined boundary, symmetrically."""
+    switches = wedge_display_for_selection("minimum")
+    assert switches["show_refined_for_selected_minimum"] is True
+    assert switches["show_refined_for_selected_maximum"] is False
+    assert switches["refine_min_boundary"] is False
+    assert not any(
+        v for k, v in switches.items() if "refined" not in k and "refine_" not in k
+    )
 
 
 def test_the_wedge_display_clears_the_opposite_polarity() -> None:
@@ -484,12 +589,39 @@ def test_the_wedge_display_draws_nothing_without_a_selection() -> None:
 def test_the_wedge_display_leaves_level2_smoothing_alone() -> None:
     """Level 2 chooses curve quality, not which boundaries are drawn.
 
-    It also needs its level-1 gate, which this function turns on for the
-    selected side, so leaving the level-2 switches untouched is correct.
+    Isolation never writes it: the operator's smoothing choice survives a pick
+    untouched, and the handoff snapshot excludes it for the same reason.
     """
     switches = wedge_display_for_selection("maximum")
     assert "refine_max_boundary_l2" not in switches
     assert "refine_min_boundary_l2" not in switches
+
+
+def test_the_handoff_snapshot_covers_every_boundary_switch() -> None:
+    """The snapshot IS the handoff image, so it must cover all of it.
+
+    A switch missing from the snapshot is a switch "Show all" cannot restore:
+    an isolation would leak out of wedge mode through it. The snapshot set is
+    exactly the keys the isolation writes, minus the level-2 switches it never
+    touches.
+    """
+    keys = all_boundary_switch_keys()
+    for polarity in ("maximum", "minimum", None):
+        assert set(wedge_display_for_selection(polarity)) <= set(keys)
+    assert "refine_max_boundary_l2" not in keys
+    assert "refine_min_boundary_l2" not in keys
+    assert len(keys) == len(set(keys))
+
+
+def test_the_handoff_snapshot_keys_are_all_real_viewer_state() -> None:
+    """A snapshot key that is not real state restores nothing, silently."""
+    import inspect
+
+    from gba_topology2.src import sphere_viewer as sv
+
+    source = inspect.getsource(sv)
+    for key in all_boundary_switch_keys():
+        assert f"state.{key}" in source, key
 
 
 def test_the_wedge_display_keys_are_all_real_viewer_state() -> None:
@@ -543,6 +675,12 @@ def test_the_selected_message_names_the_basin() -> None:
     msg = wedge_status_message(WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum"))
     assert msg == PICK_SELECTED_MESSAGE.format(label="E-MAX_MC5", polarity="maximum")
     assert "E-MAX_MC5" in msg
+
+
+def test_the_shown_all_message_names_the_handoff() -> None:
+    """ "Show all" reports that the locator's full set is back on screen."""
+    assert "boundary" in PICK_SHOWN_ALL_MESSAGE.lower()
+    assert "locator" in PICK_SHOWN_ALL_MESSAGE.lower()
 
 
 def test_the_rejected_message_names_what_was_clicked() -> None:
