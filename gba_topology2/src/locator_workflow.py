@@ -60,6 +60,7 @@ __all__ = [
     "normalize_mode",
     "polarity_of",
     "select_wedge_for_viewing",
+    "wedge_display_for_selection",
     "wedge_panel_v_if",
     "wedge_status_message",
 ]
@@ -359,8 +360,36 @@ def select_wedge_for_viewing(
     )
 
 
+#: Every switch family that draws basin boundaries, as
+#: ``(show_all_keys, selected_key_by_polarity)``.
+#:
+#: Three families draw a boundary, and a wedge selection must silence the
+#: "show all" gate of EACH of them. Leaving one on leaves every other boundary on
+#: screen, which is exactly the "the selected basin is indistinguishable" symptom:
+#:
+#: - the basin rings (``show_all_maximum_basins``),
+#: - the Step 3 connection loops (``show_all_max_connection_loops``),
+#: - the Step 4 refined boundary, whose show-all gate is the REFINEMENT switch
+#:   itself (``refine_max_boundary``), not a ``show_all_*`` key. A snapshot with
+#:   the refinement on therefore draws every refined boundary no matter what the
+#:   basin switches say.
+_BOUNDARY_FAMILIES: tuple[tuple[str, str, str], ...] = (
+    ("show_all_maximum_basins", "show_all_minimum_basins", "show_basin_for_selected"),
+    (
+        "show_all_max_connection_loops",
+        "show_all_min_connection_loops",
+        "show_connection_loops_for_selected",
+    ),
+    (
+        "refine_max_boundary",
+        "refine_min_boundary",
+        "show_refined_for_selected",
+    ),
+)
+
+
 def basin_display_for_selection(polarity: str | None) -> dict[str, bool]:
-    """The viewer switches that draw exactly one basin boundary.
+    """The basin-ring switches that draw exactly one basin boundary.
 
     This is the highlight, and it reuses the viewer's existing display rule
     rather than inventing a second one: ``show_basin_for_selected_*`` draws the
@@ -373,7 +402,7 @@ def basin_display_for_selection(polarity: str | None) -> dict[str, bool]:
         polarity: The selected basin's polarity, or ``None`` to draw none.
 
     Returns:
-        The four switch values, keyed by the viewer's own state names.
+        The four basin-ring switch values, keyed by the viewer's own state names.
     """
     return {
         "show_basin_for_selected_maximum": polarity == "maximum",
@@ -381,6 +410,37 @@ def basin_display_for_selection(polarity: str | None) -> dict[str, bool]:
         "show_all_maximum_basins": False,
         "show_all_minimum_basins": False,
     }
+
+
+def wedge_display_for_selection(polarity: str | None) -> dict[str, bool]:
+    """Every viewer switch needed to show ONE basin boundary and nothing else.
+
+    The operator's request is that the other boundaries disappear. Three
+    independent families draw a boundary, each with its own show-all gate, so
+    narrowing only the basin rings leaves the Step 3 loops and the Step 4 refined
+    curves on screen -- and the refined family's gate is the refinement switch
+    itself, which a saved snapshot routinely leaves on.
+
+    For each family: the show-all gate goes off, the opposite polarity's
+    selected-side switch goes off, and the selected polarity's selected-side
+    switch goes on. The Step 4 level-2 smoothing switches are deliberately NOT
+    touched: they choose the quality of the drawn curve, not which boundaries are
+    drawn, and level 2 needs its level-1 gate, which this function turns on for
+    the selected side.
+
+    Args:
+        polarity: The selected basin's polarity, or ``None`` to draw nothing.
+
+    Returns:
+        The switch values, keyed by the viewer's own state variable names.
+    """
+    switches: dict[str, bool] = {}
+    for max_key, min_key, selected_prefix in _BOUNDARY_FAMILIES:
+        switches[max_key] = False
+        switches[min_key] = False
+        switches[f"{selected_prefix}_maximum"] = polarity == "maximum"
+        switches[f"{selected_prefix}_minimum"] = polarity == "minimum"
+    return switches
 
 
 def wedge_status_message(selection: WedgeSelection) -> str:

@@ -48,6 +48,7 @@ from gba_topology2.src.locator_workflow import (
     normalize_mode,
     polarity_of,
     select_wedge_for_viewing,
+    wedge_display_for_selection,
     wedge_panel_v_if,
     wedge_status_message,
 )
@@ -334,6 +335,68 @@ def test_no_selection_draws_no_boundary() -> None:
     assert not any(basin_display_for_selection("nonsense").values())
 
 
+def test_the_wedge_pick_is_applied_before_the_boundary_emits() -> None:
+    """The switch writes must precede every emit that reads them.
+
+    Selecting a basin works by flipping the show-all / show-for-selected
+    switches. The emits that draw boundaries -- ``compute_and_show_max_basin``,
+    ``_apply_basin_groups``, ``_emit_connection_loops``,
+    ``_emit_refined_connections`` -- read those switches. Calling
+    ``_apply_wedge_pick`` AFTER them draws the scene from the OLD switches, so
+    the click reports a selection in the panel and changes nothing on screen.
+    That is the "selecting a maximum did not change the boundaries" symptom, and
+    it is invisible to any test that checks the switches' final values, because
+    they do end up correct.
+
+    Pinned on source: both functions live in the ``run_sphere_viewer`` closure.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    tree = ast.parse(pathlib.Path(str(inspect.getfile(sv))).read_text())
+    emits = (
+        "compute_and_show_max_basin",
+        "compute_and_show_basin",
+        "_apply_basin_groups",
+        "_emit_connection_loops",
+        "_emit_refined_connections",
+    )
+
+    class _CallOrder(ast.NodeVisitor):
+        """Call names in source order (``ast.walk`` is breadth-first)."""
+
+        def __init__(self) -> None:
+            self.names: list[str] = []
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Name):
+                self.names.append(node.func.id)
+            self.generic_visit(node)
+
+    checked = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        if node.name not in ("select_cp", "select_basin_center"):
+            continue
+        visitor = _CallOrder()
+        visitor.visit(node)
+        calls = visitor.names
+        assert "_apply_wedge_pick" in calls, f"{node.name} never picks a wedge"
+        pick_at = calls.index("_apply_wedge_pick")
+        for emit in emits:
+            if emit in calls:
+                assert pick_at < calls.index(emit), (
+                    f"{node.name} calls _apply_wedge_pick AFTER {emit}(), so the "
+                    "boundary switches are set after the scene was drawn from them"
+                )
+        checked += 1
+    assert checked == 2, "the wedge pick hooks left select_cp / select_basin_center"
+
+
 def test_the_mode_handler_never_rebuilds_the_pipeline() -> None:
     """Switching to "View wedge" must not recompute the analysis.
 
@@ -382,6 +445,67 @@ def test_the_wedge_panel_is_bound_to_the_wedge_mode_in_the_viewer() -> None:
     assert "v_if=wedge_panel_v_if()" in source
     assert f'v_if="{basin_panel_v_if()}"' in source
     assert 'v_model=("locator_mode"' in source
+
+
+def test_the_wedge_display_silences_every_boundary_family() -> None:
+    """Three families draw a boundary; the wedge must narrow all three.
+
+    The operator's request is that the other boundaries disappear. Turning off
+    only the basin rings leaves the Step 3 connection loops and the Step 4
+    refined curves on screen, and the refined family's show-all gate is the
+    REFINEMENT switch itself -- which a saved snapshot routinely leaves on, so
+    the selected basin stays indistinguishable from every other one.
+    """
+    switches = wedge_display_for_selection("maximum")
+    # Basin rings.
+    assert switches["show_all_maximum_basins"] is False
+    assert switches["show_basin_for_selected_maximum"] is True
+    # Step 3 connection loops.
+    assert switches["show_all_max_connection_loops"] is False
+    assert switches["show_connection_loops_for_selected_maximum"] is True
+    # Step 4 refined boundary: the refinement switch IS the show-all gate.
+    assert switches["refine_max_boundary"] is False
+    assert switches["show_refined_for_selected_maximum"] is True
+
+
+def test_the_wedge_display_clears_the_opposite_polarity() -> None:
+    """Selecting a maximum must not leave every minimum boundary drawn."""
+    switches = wedge_display_for_selection("maximum")
+    for key, value in switches.items():
+        if "minimum" in key or "_min_" in key:
+            assert value is False, key
+
+
+def test_the_wedge_display_draws_nothing_without_a_selection() -> None:
+    """No basin selected => every switch off, so the scene is left alone."""
+    assert not any(wedge_display_for_selection(None).values())
+
+
+def test_the_wedge_display_leaves_level2_smoothing_alone() -> None:
+    """Level 2 chooses curve quality, not which boundaries are drawn.
+
+    It also needs its level-1 gate, which this function turns on for the
+    selected side, so leaving the level-2 switches untouched is correct.
+    """
+    switches = wedge_display_for_selection("maximum")
+    assert "refine_max_boundary_l2" not in switches
+    assert "refine_min_boundary_l2" not in switches
+
+
+def test_the_wedge_display_keys_are_all_real_viewer_state() -> None:
+    """A key that is not a real state variable silently draws nothing.
+
+    ``setattr`` on a typo'd name creates a state key nothing reads, so the
+    switch appears to work and the boundary stays on screen.
+    """
+    import inspect
+
+    from gba_topology2.src import sphere_viewer as sv
+
+    source = inspect.getsource(sv)
+    for polarity in ("maximum", "minimum", None):
+        for key in wedge_display_for_selection(polarity):
+            assert f"state.{key}" in source, key
 
 
 def test_the_switch_keys_are_the_viewer_state_names() -> None:

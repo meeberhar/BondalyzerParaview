@@ -9228,3 +9228,63 @@ the fields it knows and ignores the rest.
   repair of the deleted `atom_inventory` is in flight. `gba_topology2/src/atom_inventory.py`
   was restored from `HEAD` (it is committed; only the local deletion was
   uncommitted), which is what made the viewer runnable again.
+
+---
+
+## 2026-12-11 — The wedge pick lands BEFORE the paint
+
+### Symptom
+
+The operator ran the viewer on `arwen.plt` atom 10, found the maximum basins,
+switched to **View wedge**, armed "Select wedge for viewing", and clicked a
+maximum. The panel collapsed correctly, the status line updated — and the scene
+did not. Every basin boundary stayed on screen and the selected one was
+indistinguishable from the rest.
+
+### Two causes, both invisible to a value check
+
+1. **Ordering.** `_apply_wedge_pick` ran at the END of `select_cp` /
+   `select_basin_center`, after `compute_and_show_max_basin`,
+   `_apply_basin_groups`, `_emit_connection_loops` and
+   `_emit_refined_connections` had already drawn the scene from the OLD
+   switches. The switches ended up correct — a test that reads their final
+   values passes — but the paint happened first, so the click changed nothing.
+   Fix: the pick now runs at the TOP of both functions, right after the
+   selected ids are set. Pinned by an AST test that compares call order
+   (source order, via a `NodeVisitor` — `ast.walk` is breadth-first and would
+   make the assertion vacuous).
+
+2. **Three boundary families, not one.** `basin_display_for_selection` only
+   silenced the basin rings. The Step 3 connection loops have their own
+   show-all switches, and the Step 4 refined boundary's show-all gate is the
+   REFINEMENT switch itself (`refine_max_boundary`) — which the operator's
+   saved snapshot leaves ON, so every refined boundary drew regardless of the
+   basin switches. New `wedge_display_for_selection` turns off all three
+   show-all gates and turns on the selected-polarity selected-side switch for
+   all three families. The level-2 smoothing switches are deliberately
+   untouched: they choose curve quality, not scope, and level 2 needs its
+   level-1 gate, which this function turns on for the selected side.
+
+### Verification
+
+Live browser run on the operator's exact snapshot
+(`arwen_atom10_20261211T080741Z_params.json`, `refine_max_boundary: true`):
+arm, click `E-MAX_MC5`, and only that basin's boundary remains, highlighted;
+status reads "Wedge basin selected: E-MAX_MC5 (maximum)". A click on
+background resolves to "Nothing" and is rejected with a message; the picker
+disarms on rejection so the next click re-arms deliberately.
+
+### Notes for the next agent
+
+- `@ctrl.add(...)` handlers are NOT wslink triggers; `server.trigger` names
+  are. Driving the viewer from a browser test must go through real UI clicks
+  (button) plus a scene click at a pixel the PICKER resolves — the
+  `vtkCellPicker` needs to hit an actor, and the 0.15 Å CP radius is small on
+  screen. A temporary `@server.trigger` that scans pixels with the real
+  picker is the reliable way to find a clickable maximum; remove it before
+  committing.
+- `basin_centers_list` positions are in the CENTRED atom frame;
+  `all_cps_list` positions are world. Projecting the wrong frame puts the
+  click on the sphere, not the marker.
+- Suite: **1862 passed, 7 skipped** (excluding
+  `tests/test_sphere_viewer_basin_groups.py`, the in-flight repair).

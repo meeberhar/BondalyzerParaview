@@ -196,9 +196,9 @@ from gba_topology2.src.locator_workflow import (
     MODE_FIND_BASINS,
     MODE_VIEW_WEDGE,
     WedgeSelection,
-    basin_display_for_selection,
     normalize_mode,
     select_wedge_for_viewing,
+    wedge_display_for_selection,
     wedge_panel_v_if,
     wedge_status_message,
 )
@@ -4693,6 +4693,15 @@ def run_sphere_viewer(
 
     def select_cp(cp_item: dict[str, Any] | None) -> None:
         state.selected_cp = cp_item
+        # VIEW WEDGE: the glyph-click half of the wedge picker, and it MUST run
+        # before the basin resolution below. Selecting a basin works by flipping
+        # the show-all / show-for-selected switches, and the emits that read them
+        # (compute_and_show_max_basin, _apply_basin_groups, _emit_connection_loops,
+        # _emit_refined_connections) all happen inside select_basin_center. Set the
+        # switches after those emits and the scene is drawn from the OLD switches,
+        # so the click changes nothing on screen -- which is the "selecting a
+        # maximum did not change the boundaries" symptom.
+        _apply_wedge_pick(cp_item)
         if cp_item is None:
             highlight_actor.SetVisibility(False)
         else:
@@ -4752,9 +4761,6 @@ def run_sphere_viewer(
         state.highlighted_cluster_id = cluster_id_for_cp(
             cp_item, _state_list(state.clusters_list, "clusters_list")
         )
-        # VIEW WEDGE: the glyph-click half of the wedge picker; the basin-centre
-        # half is in select_basin_center. Same gate, same effect.
-        _apply_wedge_pick(cp_item)
         render_window.Render()
         request_view_update()
 
@@ -5690,6 +5696,12 @@ def run_sphere_viewer(
             if basin_item is not None and basin_item.get("polarity") == "maximum"
             else None
         )
+        # VIEW WEDGE: the basin-centre half of the wedge picker. It runs HERE,
+        # after the selected ids are set and before every emit below, because
+        # selecting a basin works by flipping the show-all / show-for-selected
+        # switches and the emits read them. Set after them and the scene is drawn
+        # from the OLD switches, so the click changes nothing on screen.
+        _apply_wedge_pick(basin_item)
         if basin_item is None:
             basin_center_actor.SetVisibility(False)
         else:
@@ -5730,14 +5742,6 @@ def run_sphere_viewer(
         # basin Step 4: same for the refined boundary of the CP on screen, whose
         # connections ARE the ring's edges.
         _emit_refined_connections()
-        # VIEW WEDGE: the same click, when the wedge picker is armed, also
-        # selects the wedge basin. Placed last so it runs after the normal
-        # selection has settled, and it is the only wedge code that touches the
-        # scene -- the mode switch itself never gets here. The gate lives in
-        # locator_workflow: wedge mode, armed, an extremum. Everything else
-        # returns a selection that changes nothing, so orbiting the scene in
-        # wedge mode cannot replace the basin on screen.
-        _apply_wedge_pick(basin_item)
         render_window.Render()
         request_view_update()
 
@@ -5764,10 +5768,11 @@ def run_sphere_viewer(
         state.wedge_status = wedge_status_message(selection)
         if not selection.has_selection:
             return
-        # The highlight IS the viewer's own single-basin rule: draw the boundary
-        # of the ONE centre named by the selection and turn every show-all switch
-        # off, so the selected ring is the only ring on screen.
-        for key, value in basin_display_for_selection(selection.polarity).items():
+        # The highlight IS the viewer's own single-basin rule, applied to all
+        # three boundary families: draw the boundary of the ONE centre named by
+        # the selection and turn every show-all gate off, so the selected
+        # boundary is the only one on screen.
+        for key, value in wedge_display_for_selection(selection.polarity).items():
             setattr(state, key, value)
 
     @ctrl.add("arm_wedge_selection")
