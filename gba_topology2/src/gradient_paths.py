@@ -61,8 +61,10 @@ __all__ = [
     "TERMINUS_OUT_OF_BOUNDS",
     "TERMINUS_REASONS",
     "GradientPath",
+    "GriddedField",
     "PathSet",
     "RegularGridField",
+    "RotatedGridField",
     "ScalarField",
     "nearest_critical_point",
     "path_set_from_dict",
@@ -139,6 +141,37 @@ class ScalarField(Protocol):
             ``(value, gradient)``, the gradient a length-3 array in the same
             units as ``value`` per unit length.
         """
+        ...
+
+
+class GriddedField(Protocol):
+    """:class:`ScalarField` plus the grid geometry a budget is scaled from.
+
+    The extra members exist only so :meth:`TraceBudget.for_field` can size a
+    step from the spacing, a max length from the bounds, and a gradient floor
+    from the field's own gradient magnitudes. Both grid fields satisfy it.
+    They are declared as properties because both implement them that way.
+    """
+
+    @property
+    def min_spacing(self) -> float:
+        """Smallest grid spacing, the step the integrator scales from."""
+        ...
+
+    @property
+    def bounds(self) -> tuple[Point, Point]:
+        """``(min_corner, max_corner)`` of the grid, world units."""
+        ...
+
+    @property
+    def gradient(self) -> NDArray[np.float64]:
+        """Node gradients, for measuring the field's own gradient scale."""
+        ...
+
+    def value_and_gradient(
+        self, point: Sequence[float]
+    ) -> tuple[float, NDArray[np.float64]]:
+        """Density and its gradient at one point."""
         ...
 
 
@@ -400,6 +433,305 @@ class RegularGridField:
         )
 
 
+@dataclass(frozen=True)
+class RotatedGridField:
+    """A uniform 3D grid whose axes are rotated in world space.
+
+    Every rotated crystal dataset in the project (all of the ``Pd*.plt``
+    volumes) stores Zone 0 as a lattice that is uniform and orthogonal but NOT
+    axis-aligned -- ``Pd_06_10K.plt`` is rotated 45 deg about z. Tracing
+    gradient paths through those volumes needs a field that samples that
+    lattice, and reading it as an axis-aligned box would sample the wrong
+    points entirely.
+
+    The lattice is the affine map ``world(i, j, k) = origin + i*vi + j*vj +
+    k*vk``. Sampling inverts it: a world point is expressed in lattice
+    coordinates, and the same trilinear weights as :class:`RegularGridField`
+    interpolate value and node gradient. The node gradients are differentiated
+    along the LATTICE axes and rotated into world frame, so the integrator
+    still steps in world coordinates.
+
+    Attributes:
+        origin: World position of lattice node ``(0, 0, 0)``.
+        axes: ``(vi, vj, vk)``, the lattice step vectors in world units.
+        dims: ``(nx, ny, nz)``, node counts per lattice axis.
+        values: ``(nz, ny, nx)`` node values, Tecplot's ``[k, j, i]`` order.
+        gradient: ``(nz, ny, nx, 3)`` node gradients in WORLD components.
+        name: The array's name, for the viewer's provenance line.
+    """
+
+    origin: Point
+    axes: tuple[Point, Point, Point]
+    dims: tuple[int, int, int]
+    values: NDArray[np.float64]
+    gradient: NDArray[np.float64]
+    name: str = ""
+
+    @classmethod
+    def from_lattice(
+        cls,
+        origin: Sequence[float],
+        axes: Sequence[Sequence[float]] | NDArray[np.float64],
+        values: NDArray[np.float64],
+        name: str = "",
+        *,
+        orthogonality_tol: float = 1e-3,
+    ) -> RotatedGridField:
+        """Build a field from a rotated uniform lattice.
+
+        Args:
+            origin: World position of node ``(0, 0, 0)``.
+            axes: ``(vi, vj, vk)`` step vectors, world units.
+            values: ``(nz, ny, nx)`` node values.
+            name: Label for the field.
+            orthogonality_tol: Largest allowed absolute off-diagonal of the
+                normalised axis Gram matrix. The trilinear weights and the
+                central differences are only meaningful on an orthogonal
+                lattice, so a skewed one is refused rather than sampled wrong.
+
+        Returns:
+            The field, with node gradients rotated into world frame.
+
+        Raises:
+            ValueError: ``values`` is not 3D with at least 2 nodes per axis,
+                an axis is degenerate, the axes are not orthogonal to within
+                ``orthogonality_tol``, or the shapes do not agree.
+        """
+        vals = np.asarray(values, dtype=np.float64)
+        if vals.ndim != 3:
+            raise ValueError(f"values must be (nz, ny, nx), got shape {vals.shape}")
+        if min(vals.shape) < 2:
+            raise ValueError(
+                f"every axis needs at least 2 nodes, got shape {vals.shape}"
+            )
+        A = np.asarray(axes, dtype=np.float64)
+        if A.shape != (3, 3) or not bool(np.all(np.isfinite(A))):
+            raise ValueError(f"axes must be 3 finite vectors, got {axes!r}")
+        lengths = np.linalg.norm(A, axis=1)
+        if bool(np.any(lengths <= 0.0)):
+            raise ValueError(f"every lattice axis must be non-degenerate, got {axes!r}")
+        unit = A / lengths[:, None]
+        gram = unit @ unit.T
+        off = gram - np.diag(np.diag(gram))
+        if float(np.max(np.abs(off))) > orthogonality_tol:
+            raise ValueError(
+                "lattice axes are not orthogonal (max off-diagonal "
+                f"{float(np.max(np.abs(off))):.3e} > {orthogonality_tol:.1e}); "
+                "a skewed lattice needs a different interpolation"
+            )
+        org = tuple(float(v) for v in origin)
+        if len(org) != 3:
+            raise ValueError(f"origin must be 3 numbers, got {origin!r}")
+        nz, ny, nx = vals.shape
+        # ``np.gradient`` takes (axis0, axis1, axis2) spacings and returns the
+        # derivatives in that SAME axis order. ``values`` is [k, j, i], so axis
+        # 0 is k, axis 1 is j, axis 2 is i.
+        #
+        # The central difference along a lattice axis gives d/di = grad .
+        # unit_vi, so the lattice-frame components are ``world @ unit.T`` and
+        # inverting that relation recovers the WORLD gradient the integrator
+        # steps along.
+        gk, gj, gi = np.gradient(vals, lengths[2], lengths[1], lengths[0], edge_order=2)
+        lattice = np.stack((gi, gj, gk), axis=-1)
+        world = lattice @ np.linalg.inv(unit.T)
+        return cls(
+            origin=(org[0], org[1], org[2]),
+            axes=(
+                (A[0, 0], A[0, 1], A[0, 2]),
+                (A[1, 0], A[1, 1], A[1, 2]),
+                (A[2, 0], A[2, 1], A[2, 2]),
+            ),
+            dims=(nx, ny, nz),
+            values=vals,
+            gradient=world,
+            name=name,
+        )
+
+    @classmethod
+    def from_zone0(
+        cls,
+        plt_path: str,
+        array_name: str,
+        *,
+        uniformity_tol: float = 1e-3,
+        orthogonality_tol: float = 1e-3,
+    ) -> RotatedGridField:
+        """Build a field from Zone 0 of a ``.plt``, accepting a rotated lattice.
+
+        Accepts what :meth:`RegularGridField.from_zone0` refuses: a volume
+        whose grid is rotated in world space, which is the shape every rotated
+        crystal dataset has. The lattice is read from the corner step vectors
+        and checked against the whole coordinate array, so a curvilinear
+        volume -- where the step vectors vary across the grid -- is refused
+        rather than approximated.
+
+        Args:
+            plt_path: Path to the ``.plt``.
+            array_name: The point-data array to trace, e.g.
+                ``"Electron Density (condensed)"``.
+            uniformity_tol: Largest allowed deviation of any node from the
+                affine lattice, in world units.
+            orthogonality_tol: Passed to :meth:`from_lattice`.
+
+        Returns:
+            The field.
+
+        Raises:
+            FileNotFoundError: The ``.plt`` is absent.
+            KeyError: The file has no such array, or no X/Y/Z coordinates.
+            ValueError: Zone 0 is not an ordered, uniform, orthogonal lattice,
+                or a coordinate axis is degenerate.
+        """
+        data = _parse_zone0(plt_path)
+        zone = data["zone"]
+        nx, ny, nz = int(zone["imax"]), int(zone["jmax"]), int(zone["kmax"])
+        if nx < 2 or ny < 2 or nz < 2:
+            raise ValueError(
+                f"Zone 0 is {nx}x{ny}x{nz}; a 3D volume needs at least 2 per axis"
+            )
+        var_names = [str(v) for v in data["var_names"]]
+        var_data = data["variables_data"]
+        lower = [v.strip().lower() for v in var_names]
+        try:
+            xi, yi, zi = lower.index("x"), lower.index("y"), lower.index("z")
+        except ValueError as exc:
+            raise KeyError("Zone 0 has no X/Y/Z coordinate variables") from exc
+        # Tecplot ordered grid: I varies fastest, then J, then K.
+        points = np.stack(
+            [
+                np.asarray(var_data[var_names[a]], dtype=np.float64).reshape(
+                    (nz, ny, nx)
+                )
+                for a in (xi, yi, zi)
+            ],
+            axis=-1,
+        )
+        origin = points[0, 0, 0]
+        axes = np.stack(
+            (
+                points[0, 0, 1] - origin,
+                points[0, 1, 0] - origin,
+                points[1, 0, 0] - origin,
+            )
+        )
+        # Verify the corner step vectors describe the WHOLE grid: an affine
+        # lattice reproduces every node, a curvilinear one does not.
+        ii = np.arange(nx)[None, None, :, None]
+        jj = np.arange(ny)[None, :, None, None]
+        kk = np.arange(nz)[:, None, None, None]
+        model = origin + ii * axes[0] + jj * axes[1] + kk * axes[2]
+        err = float(np.max(np.linalg.norm(model - points, axis=-1)))
+        if err > uniformity_tol:
+            raise ValueError(
+                f"Zone 0 is not a uniform lattice (max node deviation {err:.3e} "
+                f"> {uniformity_tol:.1e}); this reader needs an affine grid"
+            )
+        if array_name not in var_data:
+            raise KeyError(
+                f"Zone 0 has no array {array_name!r}. Available: "
+                + ", ".join(repr(v) for v in var_names[3:] if v not in ("X", "Y", "Z"))
+            )
+        values = np.asarray(var_data[array_name], dtype=np.float64).reshape(
+            (nz, ny, nx)
+        )
+        return cls.from_lattice(
+            origin, axes, values, name=array_name, orthogonality_tol=orthogonality_tol
+        )
+
+    @property
+    def bounds(self) -> tuple[Point, Point]:
+        """``(min_corner, max_corner)`` of the lattice's world bounding box."""
+        nx, ny, nz = self.dims
+        corners = np.array(
+            [
+                self.origin
+                + i * np.array(self.axes[0])
+                + j * np.array(self.axes[1])
+                + k * np.array(self.axes[2])
+                for i in (0, nx - 1)
+                for j in (0, ny - 1)
+                for k in (0, nz - 1)
+            ]
+        )
+        lo = corners.min(axis=0)
+        hi = corners.max(axis=0)
+        return (float(lo[0]), float(lo[1]), float(lo[2])), (
+            float(hi[0]),
+            float(hi[1]),
+            float(hi[2]),
+        )
+
+    @property
+    def min_spacing(self) -> float:
+        """Smallest lattice step, the step the integrator scales from."""
+        return float(min(float(np.linalg.norm(a)) for a in self.axes))
+
+    def contains(self, point: Sequence[float]) -> bool:
+        """True when ``point`` maps inside the lattice, inclusive of the faces."""
+        f = self._lattice_coords(point)
+        if f is None:
+            return False
+        return bool(
+            np.all(f >= -1e-9) and np.all(f <= np.array(self.dims) - 1.0 + 1e-9)
+        )
+
+    def _lattice_coords(self, point: Sequence[float]) -> NDArray[np.float64] | None:
+        """Fractional lattice coordinates ``(i, j, k)`` of a world point.
+
+        Returns:
+            ``(3,)`` fractional indices, or ``None`` for a non-finite point.
+        """
+        p = np.asarray(point, dtype=np.float64)
+        if p.shape != (3,) or not bool(np.all(np.isfinite(p))):
+            return None
+        A = np.array(self.axes, dtype=np.float64)
+        # world - origin = c . axes, with axes as ROWS, so solve c = solve(A^T).
+        return np.linalg.solve(A.T, p - np.asarray(self.origin, dtype=np.float64))
+
+    def value_and_gradient(
+        self, point: Sequence[float]
+    ) -> tuple[float, NDArray[np.float64]]:
+        """Trilinear value and interpolated node gradient at one point.
+
+        Args:
+            point: The query point, world units.
+
+        Returns:
+            ``(value, gradient)`` in world components. Both are ``nan`` when
+            the point maps outside the lattice, which the integrator turns into
+            :data:`TERMINUS_OUT_OF_BOUNDS`.
+        """
+        f = self._lattice_coords(point)
+        if f is None:
+            return math.nan, np.full(3, math.nan)
+        nx, ny, nz = self.dims
+        idx: list[int] = []
+        frac: list[float] = []
+        for a, n in enumerate((nx, ny, nz)):
+            if f[a] < -1e-9 or f[a] > n - 1.0 + 1e-9:
+                return math.nan, np.full(3, math.nan)
+            i = min(max(int(f[a]), 0), n - 2)
+            idx.append(i)
+            frac.append(min(max(float(f[a]) - i, 0.0), 1.0))
+        i0, j0, k0 = idx
+        tx, ty, tz = frac
+        i1, j1, k1 = min(i0 + 1, nx - 1), min(j0 + 1, ny - 1), min(k0 + 1, nz - 1)
+        value = 0.0
+        grad = np.zeros(3, dtype=np.float64)
+        for di, wx in ((0, 1.0 - tx), (1, tx)):
+            for dj, wy in ((0, 1.0 - ty), (1, ty)):
+                for dk, wz in ((0, 1.0 - tz), (1, tz)):
+                    ww = wx * wy * wz
+                    if ww == 0.0:
+                        continue
+                    i = i0 if di == 0 else i1
+                    j = j0 if dj == 0 else j1
+                    k = k0 if dk == 0 else k1
+                    value += ww * self.values[k, j, i]
+                    grad += ww * self.gradient[k, j, i]
+        return float(value), grad
+
+
 def _parse_zone0(plt_path: str) -> dict[str, Any]:
     """Parse Zone 0 of a ``.plt`` through the project's existing reader.
 
@@ -501,7 +833,7 @@ class TraceBudget:
     @classmethod
     def for_field(
         cls,
-        field: RegularGridField,
+        field: GriddedField,
         *,
         step_fraction: float = DEFAULT_STEP_FRACTION,
         max_length: float | None = None,
@@ -554,7 +886,7 @@ class TraceBudget:
         )
 
 
-def _gradient_scale(field: RegularGridField) -> float:
+def _gradient_scale(field: GriddedField) -> float:
     """Median nonzero node-gradient magnitude, the field's own gradient scale.
 
     Args:
@@ -674,11 +1006,15 @@ def trace_gradient_path(
     p0 = (float(start[0]), float(start[1]), float(start[2]))
     v0, g0 = field.value_and_gradient(p0)
     if not math.isfinite(v0) or not bool(np.all(np.isfinite(g0))):
+        # The same classification as mid-path: a seed outside the volume is a
+        # normal, reportable end (the seeds came from a sphere that need not sit
+        # inside the grid), while a NaN INSIDE the volume means the data is
+        # broken. Reporting both as "degenerate" hides the first case.
         return GradientPath(
             seed_index=seed_index,
             points=(p0,),
             terminus=p0,
-            reason=TERMINUS_DEGENERATE,
+            reason=_nonfinite_reason(field, np.asarray(p0, dtype=np.float64)),
             length=0.0,
             n_steps=0,
             start_value=v0,
@@ -747,7 +1083,9 @@ def _nonfinite_reason(field: ScalarField, pos: NDArray[np.float64]) -> str:
     Returns:
         :data:`TERMINUS_OUT_OF_BOUNDS` or :data:`TERMINUS_DEGENERATE`.
     """
-    if isinstance(field, RegularGridField) and not field.contains(tuple(pos)):
+    if isinstance(field, RegularGridField | RotatedGridField) and not field.contains(
+        tuple(pos)
+    ):
         return TERMINUS_OUT_OF_BOUNDS
     return TERMINUS_DEGENERATE
 

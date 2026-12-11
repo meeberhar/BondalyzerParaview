@@ -27,6 +27,7 @@ import pytest
 from numpy.typing import NDArray
 
 from gba_topology2.src.gradient_paths import (
+    DEFAULT_STEP_FRACTION,
     PATH_SCHEMA_VERSION,
     TERMINUS_CRITICAL_POINT,
     TERMINUS_DEGENERATE,
@@ -37,6 +38,7 @@ from gba_topology2.src.gradient_paths import (
     GradientPath,
     PathSet,
     RegularGridField,
+    RotatedGridField,
     TraceBudget,
     nearest_critical_point,
     path_set_from_dict,
@@ -571,3 +573,239 @@ class TestPathDocuments:
         )
         assert p.n_points == 2
         assert p.reached_critical_point
+
+
+def rotated_gaussian_grid(
+    n: int = 41, half: float = 3.0, sigma: float = 1.0, angle: float = math.pi / 4
+) -> RotatedGridField:
+    """An isotropic Gaussian on a lattice rotated ``angle`` about z.
+
+    The lattice is the same uniform grid as :func:`gaussian_grid`, spun about
+    the origin. Because the Gaussian is isotropic, its peak stays at the origin
+    and its gradient paths stay radial, so the rotated field must reproduce the
+    axis-aligned results exactly -- which is what the tests below assert.
+    """
+    axis = np.linspace(-half, half, n)
+    dx = axis[1] - axis[0]
+    z, y, x = np.meshgrid(axis, axis, axis, indexing="ij")
+    values = np.exp(-(x * x + y * y + z * z) / (2.0 * sigma**2))
+    c, s = math.cos(angle), math.sin(angle)
+    axes = np.array([[c * dx, s * dx, 0.0], [-s * dx, c * dx, 0.0], [0.0, 0.0, dx]])
+    # The Gaussian's peak is the centre node, so put THAT node at the world
+    # origin: the rotated field must then reproduce the axis-aligned results.
+    mid = n // 2
+    origin = -(mid * axes[0] + mid * axes[1] + mid * axes[2])
+    return RotatedGridField.from_lattice(origin, axes, values, name="rho")
+
+
+class TestRotatedGridField:
+    def test_node_values_match_the_axis_aligned_grid(self) -> None:
+        """The lattice nodes sample the same Gaussian, just rotated."""
+        rot = rotated_gaussian_grid(n=11, half=1.0)
+        straight = gaussian_grid(n=11, half=1.0)
+        assert rot.dims == straight.dims
+        np.testing.assert_allclose(rot.values, straight.values, atol=1e-12)
+
+    def test_value_is_exact_at_nodes(self) -> None:
+        f = rotated_gaussian_grid(n=11, half=1.0)
+        A = np.array(f.axes)
+        for i, j, k in [(0, 0, 0), (5, 5, 5), (10, 3, 7)]:
+            p = np.array(f.origin) + i * A[0] + j * A[1] + k * A[2]
+            v, _ = f.value_and_gradient(tuple(p))
+            assert v == pytest.approx(f.values[k, j, i], abs=1e-12)
+
+    def test_gradient_of_a_linear_field_is_rotated_into_world_frame(self) -> None:
+        """The world gradient of ``2x + 3y - z`` is the same on any lattice.
+
+        Sampling a linear field on a rotated lattice and differentiating along
+        the lattice axes must give the WORLD gradient, not the lattice-frame
+        one. This is the test that catches a missing rotation.
+        """
+        a = math.pi / 5.0
+        c, s = math.cos(a), math.sin(a)
+        dx = 0.2
+        A = np.array([[c * dx, s * dx, 0.0], [-s * dx, c * dx, 0.0], [0.0, 0.0, dx]])
+        # Sample the linear function at the NODES' world positions, so the
+        # values really do belong to this lattice.
+        n = 6
+        ii = np.arange(n)[None, None, :, None]
+        jj = np.arange(n)[None, :, None, None]
+        kk = np.arange(n)[:, None, None, None]
+        nodes = ii * A[0] + jj * A[1] + kk * A[2]
+        values = 2.0 * nodes[..., 0] + 3.0 * nodes[..., 1] - nodes[..., 2]
+        f = RotatedGridField.from_lattice((0.0, 0.0, 0.0), A, values)
+        for q in [(0.1, 0.1, 0.1), (0.55, 0.9, 0.3), (0.0, 0.0, 0.0)]:
+            _, g = f.value_and_gradient(q)
+            np.testing.assert_allclose(g, [2.0, 3.0, -1.0], atol=1e-9)
+
+    def test_trilinear_midpoint_of_a_linear_field_is_exact(self) -> None:
+        axis = np.linspace(0.0, 1.0, 5)
+        z, y, x = np.meshgrid(axis, axis, axis, indexing="ij")
+        values = 2.0 * x + 3.0 * y - z
+        dx = axis[1] - axis[0]
+        A = np.array([[dx, 0.0, 0.0], [0.0, dx, 0.0], [0.0, 0.0, dx]])
+        f = RotatedGridField.from_lattice((0.0, 0.0, 0.0), A, values)
+        p = (0.37, 0.62, 0.11)
+        v, _ = f.value_and_gradient(p)
+        assert v == pytest.approx(2.0 * p[0] + 3.0 * p[1] - p[2], abs=1e-12)
+
+    def test_min_spacing_is_the_smallest_lattice_step(self) -> None:
+        f = rotated_gaussian_grid(n=11, half=1.0)
+        assert f.min_spacing == pytest.approx(2.0 / 10)
+
+    def test_bounds_cover_the_rotated_lattice(self) -> None:
+        """A 45 deg rotation widens the box; the corners must all be inside."""
+        f = rotated_gaussian_grid(n=11, half=1.0, angle=math.pi / 4)
+        lo, hi = f.bounds
+        A = np.array(f.axes)
+        for i in (0, 10):
+            for j in (0, 10):
+                for k in (0, 10):
+                    p = np.array(f.origin) + i * A[0] + j * A[1] + k * A[2]
+                    for a in range(3):
+                        assert lo[a] - 1e-12 <= p[a] <= hi[a] + 1e-12
+
+    def test_contains_is_inclusive_of_faces(self) -> None:
+        f = rotated_gaussian_grid(n=11, half=1.0)
+        A = np.array(f.axes)
+        assert f.contains((0.0, 0.0, 0.0))
+        o = np.array(f.origin)
+        assert f.contains(tuple(o + 10 * (A[0] + A[1] + A[2])))
+        assert not f.contains(tuple(o + 20.0 * A[0]))
+
+    def test_outside_point_returns_nan(self) -> None:
+        f = rotated_gaussian_grid(n=9, half=1.0)
+        v, g = f.value_and_gradient((50.0, 0.0, 0.0))
+        assert math.isnan(v)
+        assert not bool(np.all(np.isfinite(g)))
+
+    def test_non_finite_point_returns_nan(self) -> None:
+        f = rotated_gaussian_grid(n=9, half=1.0)
+        v, g = f.value_and_gradient((math.nan, 0.0, 0.0))
+        assert math.isnan(v)
+        assert not bool(np.all(np.isfinite(g)))
+
+    def test_an_axis_aligned_lattice_agrees_with_the_regular_field(self) -> None:
+        """With identity axes the two readers must be identical."""
+        axis = np.linspace(-1.0, 1.0, 9)
+        z, y, x = np.meshgrid(axis, axis, axis, indexing="ij")
+        values = np.exp(-(x * x + y * y + z * z))
+        dx = axis[1] - axis[0]
+        A = np.array([[dx, 0.0, 0.0], [0.0, dx, 0.0], [0.0, 0.0, dx]])
+        rot = RotatedGridField.from_lattice((-1.0, -1.0, -1.0), A, values)
+        reg = RegularGridField.from_grid((-1.0, -1.0, -1.0), (dx, dx, dx), values)
+        for p in [(0.13, -0.42, 0.77), (0.0, 0.0, 0.0), (-0.9, 0.9, -0.9)]:
+            vr, gr = rot.value_and_gradient(p)
+            vg, gg = reg.value_and_gradient(p)
+            assert vr == pytest.approx(vg, abs=1e-12)
+            np.testing.assert_allclose(gr, gg, atol=1e-12)
+
+    def test_rejects_a_skewed_lattice(self) -> None:
+        """A non-orthogonal lattice needs a different interpolation."""
+        values = np.zeros((4, 4, 4))
+        A = np.array([[1.0, 0.0, 0.0], [0.9, 0.43589, 0.0], [0.0, 0.0, 1.0]])
+        with pytest.raises(ValueError, match="not orthogonal"):
+            RotatedGridField.from_lattice((0.0, 0.0, 0.0), A, values)
+
+    def test_rejects_a_degenerate_axis(self) -> None:
+        with pytest.raises(ValueError, match="non-degenerate"):
+            RotatedGridField.from_lattice(
+                (0.0, 0.0, 0.0),
+                np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+                np.zeros((3, 3, 3)),
+            )
+
+    def test_rejects_non_3d_values(self) -> None:
+        with pytest.raises(ValueError, match=r"must be \(nz, ny, nx\)"):
+            RotatedGridField.from_lattice((0.0, 0.0, 0.0), np.eye(3), np.zeros((4, 4)))
+
+    def test_rejects_a_flat_axis(self) -> None:
+        with pytest.raises(ValueError, match="at least 2 nodes"):
+            RotatedGridField.from_lattice(
+                (0.0, 0.0, 0.0), np.eye(3), np.zeros((5, 5, 1))
+            )
+
+    def test_rejects_a_bad_origin(self) -> None:
+        with pytest.raises(ValueError, match="origin must be 3 numbers"):
+            RotatedGridField.from_lattice((0.0, 0.0), np.eye(3), np.zeros((3, 3, 3)))
+
+    def test_rejects_bad_axes_shape(self) -> None:
+        with pytest.raises(ValueError, match="3 finite vectors"):
+            RotatedGridField.from_lattice(
+                (0.0, 0.0, 0.0), np.eye(2), np.zeros((3, 3, 3))
+            )
+
+
+class TestRotatedGridPaths:
+    def test_path_on_a_rotated_lattice_terminates_near_the_centre(self) -> None:
+        """The isotropic Gaussian is rotation-invariant, so the path is radial."""
+        f = rotated_gaussian_grid(n=41, half=3.0, sigma=1.0)
+        budget = TraceBudget.for_field(f, gradient_floor=1e-4)
+        path = trace_gradient_path(f, (1.4, -0.9, 0.6), budget)
+        assert path.reason == TERMINUS_CRITICAL_POINT
+        assert np.linalg.norm(np.asarray(path.terminus)) < 3.0 * f.min_spacing
+
+    def test_rotated_and_axis_aligned_paths_agree(self) -> None:
+        """Same field, two lattices: the path must be the same curve."""
+        rot = rotated_gaussian_grid(n=41, half=3.0, sigma=1.0)
+        straight = gaussian_grid(n=41, half=3.0, sigma=1.0)
+        seed = (1.2, 0.7, -0.4)
+        pr = trace_gradient_path(
+            rot, seed, TraceBudget.for_field(rot, gradient_floor=1e-4)
+        )
+        ps = trace_gradient_path(
+            straight, seed, TraceBudget.for_field(straight, gradient_floor=1e-4)
+        )
+        assert pr.reason == ps.reason == TERMINUS_CRITICAL_POINT
+        # Both lattices sample the same continuous Gaussian, so the paths
+        # agree to within the trilinear interpolation error -- a fraction of
+        # the spacing, not to machine precision.
+        assert np.linalg.norm(np.asarray(pr.terminus) - np.asarray(ps.terminus)) < (
+            0.2 * rot.min_spacing
+        )
+
+    def test_budget_is_scaled_by_the_lattice_spacing(self) -> None:
+        f = rotated_gaussian_grid(n=21, half=2.0)
+        budget = TraceBudget.for_field(f)
+        assert budget.step == pytest.approx(DEFAULT_STEP_FRACTION * f.min_spacing)
+        lo, hi = f.bounds
+        assert budget.max_length == pytest.approx(
+            math.sqrt(sum((hi[a] - lo[a]) ** 2 for a in range(3)))
+        )
+
+    def test_a_path_off_the_lattice_is_out_of_bounds(self) -> None:
+        f = rotated_gaussian_grid(n=11, half=1.0)
+        budget = TraceBudget.for_field(f, gradient_floor=1e-4, max_length=1e6)
+        A = np.array(f.axes)
+        path = trace_gradient_path(f, tuple(30.0 * A[0]), budget)
+        assert path.reason == TERMINUS_OUT_OF_BOUNDS
+
+
+class TestSeedOutsideTheVolume:
+    """A seed off the grid is a normal end, not broken data.
+
+    The sphere a basin is drawn on need not sit inside Zone 0, so a seed can
+    start outside the volume. Classifying that as ``degenerate`` hides the real
+    cause -- the seeds are off the data -- inside the reason that means "the
+    density array contains a NaN".
+    """
+
+    def test_a_seed_outside_a_regular_grid_is_out_of_bounds(self) -> None:
+        f = gaussian_grid(n=11, half=1.0)
+        budget = TraceBudget.for_field(f, gradient_floor=1e-4)
+        path = trace_gradient_path(f, (9.0, 0.0, 0.0), budget)
+        assert path.reason == TERMINUS_OUT_OF_BOUNDS
+        assert path.n_points == 1
+
+    def test_a_seed_outside_a_rotated_lattice_is_out_of_bounds(self) -> None:
+        f = rotated_gaussian_grid(n=11, half=1.0)
+        budget = TraceBudget.for_field(f, gradient_floor=1e-4)
+        A = np.array(f.axes)
+        path = trace_gradient_path(f, tuple(np.array(f.origin) + 20.0 * A[0]), budget)
+        assert path.reason == TERMINUS_OUT_OF_BOUNDS
+        assert path.n_points == 1
+
+    def test_a_non_grid_field_still_reports_degenerate(self) -> None:
+        """A field with no geometry cannot be "outside", so the data is at fault."""
+        path = trace_gradient_path(NaNField(), (0.0, 0.0, 0.0), analytic_budget())
+        assert path.reason == TERMINUS_DEGENERATE

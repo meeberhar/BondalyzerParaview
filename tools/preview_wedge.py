@@ -43,7 +43,9 @@ if _ROOT not in sys.path:
 from gba_topology2.src.basin_overlay import BoundaryOverlay, OverlayCP, read_overlay
 from gba_topology2.src.data_paths import default_output_path
 from gba_topology2.src.gradient_paths import (
+    GriddedField,
     RegularGridField,
+    RotatedGridField,
     TraceBudget,
     trace_gradient_paths,
     zone0_array_names,
@@ -74,6 +76,37 @@ def _write_polydata(path: str, *datasets: vtkPolyData) -> str:
     writer.SetInputConnection(app.GetOutputPort())
     writer.Write()
     return path
+
+
+def _load_field(plt_path: str, array: str) -> GriddedField:
+    """Read Zone 0 as a field, axis-aligned if it is, rotated if it is not.
+
+    Every rotated crystal dataset in the project stores Zone 0 on a lattice
+    that is rotated in world space, so the axis-aligned reader refuses it.
+    Trying the cheap reader first keeps the common molecular case on the code
+    path that has always worked.
+
+    Args:
+        plt_path: The ``.plt`` to read.
+        array: The point-data array name.
+
+    Returns:
+        The field.
+
+    Raises:
+        KeyError: The file has no such array.
+        ValueError: Zone 0 is neither an axis-aligned nor an orthogonal
+            uniform grid.
+    """
+    try:
+        return RegularGridField.from_zone0(plt_path, array)
+    except ValueError as axis_aligned_error:
+        field = RotatedGridField.from_zone0(plt_path, array)
+        print(
+            f"Zone 0 is not axis-aligned ({axis_aligned_error}); "
+            "reading it as a rotated lattice."
+        )
+        return field
 
 
 def _target_cp(overlay: BoundaryOverlay, ring_index: int) -> OverlayCP | None:
@@ -178,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         print(f"Reading Zone 0 of {args.plt} ({args.array}) ...", flush=True)
-        field = RegularGridField.from_zone0(args.plt, args.array)
+        field = _load_field(args.plt, args.array)
         if spacing is None:
             spacing = field.min_spacing
             print(f"Grid spacing from Zone 0: {spacing:.6f} A")
