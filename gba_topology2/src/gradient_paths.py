@@ -868,7 +868,7 @@ def _step_no_overshoot(
 
 def trace_gradient_paths(
     field: ScalarField,
-    seeds: Sequence[Sequence[float]],
+    seeds: Sequence[Sequence[float]] | NDArray[np.float64],
     budget: TraceBudget,
     *,
     enclosed_id: str = "",
@@ -878,7 +878,9 @@ def trace_gradient_paths(
 
     Args:
         field: The scalar field to ascend.
-        seeds: Seed positions, typically :meth:`wedge_seeds.SeedSet.positions`.
+        seeds: Seed positions, typically :meth:`wedge_seeds.SeedSet.positions`
+            (an ``(N, 3)`` array, which is why the annotation admits an array
+            and not only a sequence of sequences).
         budget: Step size and limits.
         enclosed_id: The basin label carried onto the set.
         field_name: The array label carried onto the set.
