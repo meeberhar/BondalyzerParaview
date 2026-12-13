@@ -9431,3 +9431,21 @@ it is drawn from the pin, not from the actors.
   remains; mousemove after a pick → handler fires with the glyph visible
   (`hl=1 bc=1` in the probe log) and the scene updates; "Show all" → pin
   cleared, full handed-over set restored.
+
+## 2026-12-13 — Consolidation: `feat/wedge-workflow-window` → `main`
+
+Branch lineage (4 commits, linear, fast-forward into `main`; tagged
+`consolidation/wedge-workflow` as the rollback point):
+
+* `5431522` feat(viewer): add the Find rho basins / View wedge workflow switch
+  — the two-mode drawer (mode state machine in `locator_workflow.py`, tab
+  collapse, one-way handoff scaffolding).
+* `935cf9f` fix: wedge pick lands before the paint and silences all boundary
+  families — the pick must run before the emits that read the switches.
+* `fe22dfd` feat: wedge isolation shows one refined boundary and the handoff
+  is one-way — refined-only isolation, snapshot/restore, Isolate/Show all.
+* `57aaee0` feat: the isolated wedge boundary is pinned until Show all — the
+  wedge pin, pin-preserving rejects, mouse-move highlight clearing.
+
+Next step on a fresh branch from `main`: Step 2 of the wedge plan — seed
+points just inside the selected basin boundary for the 3D gradient tracing.
