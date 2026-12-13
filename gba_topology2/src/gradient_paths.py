@@ -66,10 +66,12 @@ __all__ = [
     "RegularGridField",
     "RotatedGridField",
     "ScalarField",
+    "load_zone0_field",
     "nearest_critical_point",
     "path_set_from_dict",
     "path_set_to_dict",
     "path_to_dict",
+    "resolve_zone0_field",
     "trace_gradient_path",
     "trace_gradient_paths",
 ]
@@ -152,6 +154,11 @@ class GriddedField(Protocol):
     from the field's own gradient magnitudes. Both grid fields satisfy it.
     They are declared as properties because both implement them that way.
     """
+
+    @property
+    def name(self) -> str:
+        """The array's name, for the viewer's provenance line."""
+        ...
 
     @property
     def min_spacing(self) -> float:
@@ -765,6 +772,64 @@ def zone0_array_names(plt_path: str) -> tuple[str, ...]:
     data = _parse_zone0(plt_path)
     names = [str(v) for v in data["var_names"]]
     return tuple(n for n in names[3:] if n.strip().lower() not in ("x", "y", "z"))
+
+
+def resolve_zone0_field(selected: str, available: Sequence[str]) -> str:
+    """Which Zone 0 array to trace, given the viewer's selected field.
+
+    The wedge wants the CHARGE DENSITY: its gradient is the physics, and the
+    viewer's field dropdown is a sphere-surface selector that happily offers
+    shape index and curvedness. Tracing the shape index would produce paths
+    that mean nothing, so the rule is: honour the selection when Zone 0
+    carries it, otherwise trace "Electron Density" when present, otherwise
+    the first array the volume carries.
+
+    Args:
+        selected: The viewer's ``selected_field`` (may be empty).
+        available: Zone 0 array names, from :func:`zone0_array_names`.
+
+    Returns:
+        The array name to load.
+
+    Raises:
+        ValueError: ``available`` is empty -- the volume carries no field.
+    """
+    names = [str(n) for n in available]
+    if not names:
+        raise ValueError("Zone 0 carries no point-data arrays to trace")
+    if selected and selected in names:
+        return selected
+    for candidate in ("Electron Density", "Electron Density (condensed)"):
+        if candidate in names:
+            return candidate
+    return names[0]
+
+
+def load_zone0_field(plt_path: str, array_name: str) -> GriddedField:
+    """Load Zone 0 of a ``.plt`` as a traceable field, rotated lattice included.
+
+    Every dataset in the project is one of two shapes: an axis-aligned uniform
+    volume (the molecules) or a rotated uniform lattice (the Pd crystals). The
+    axis-aligned reader refuses the second with a clear ``ValueError``, so the
+    loader tries it first and falls through to the lattice reader.
+
+    Args:
+        plt_path: The ``.plt`` to read.
+        array_name: The point-data array, from :func:`resolve_zone0_field`.
+
+    Returns:
+        The field, ready for :func:`trace_gradient_paths`.
+
+    Raises:
+        FileNotFoundError: The ``.plt`` is absent.
+        KeyError: The volume has no such array.
+        ValueError: Zone 0 is neither an axis-aligned uniform grid nor an
+            orthogonal uniform lattice.
+    """
+    try:
+        return RegularGridField.from_zone0(plt_path, array_name)
+    except ValueError:
+        return RotatedGridField.from_zone0(plt_path, array_name)
 
 
 @dataclass(frozen=True)

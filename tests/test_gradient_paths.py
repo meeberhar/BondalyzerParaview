@@ -43,6 +43,7 @@ from gba_topology2.src.gradient_paths import (
     nearest_critical_point,
     path_set_from_dict,
     path_set_to_dict,
+    resolve_zone0_field,
     trace_gradient_path,
     trace_gradient_paths,
 )
@@ -809,3 +810,39 @@ class TestSeedOutsideTheVolume:
         """A field with no geometry cannot be "outside", so the data is at fault."""
         path = trace_gradient_path(NaNField(), (0.0, 0.0, 0.0), analytic_budget())
         assert path.reason == TERMINUS_DEGENERATE
+
+
+# ------------------------------------------------------- Zone 0 field loading
+
+
+class TestResolveZone0Field:
+    """The wedge traces the DENSITY; the sphere's dropdown is not the authority."""
+
+    def test_selected_field_wins_when_the_volume_carries_it(self) -> None:
+        names = ("Electron Density", "V (condensed)")
+        assert resolve_zone0_field("V (condensed)", names) == "V (condensed)"
+
+    def test_density_is_the_fallback_when_the_selection_is_absent(self) -> None:
+        """A sphere-surface field like shape index has no Zone 0 meaning."""
+        names = ("Electron Density", "Kinetic Energy Density")
+        assert resolve_zone0_field("shape index", names) == "Electron Density"
+
+    def test_empty_selection_falls_back_to_density(self) -> None:
+        names = ("Kinetic Energy Density", "Electron Density")
+        assert resolve_zone0_field("", names) == "Electron Density"
+
+    def test_condensed_density_is_accepted(self) -> None:
+        """arwen's snapshot selects 'Electron Density (condensed)'."""
+        names = ("Electron Density", "Electron Density (condensed)")
+        assert (
+            resolve_zone0_field("Electron Density (condensed)", names)
+            == "Electron Density (condensed)"
+        )
+
+    def test_first_array_when_no_density_exists(self) -> None:
+        names = ("Kinetic Energy Density", "V (condensed)")
+        assert resolve_zone0_field("nope", names) == "Kinetic Energy Density"
+
+    def test_empty_volume_raises(self) -> None:
+        with pytest.raises(ValueError, match="no point-data arrays"):
+            resolve_zone0_field("x", ())

@@ -9535,3 +9535,56 @@ Follow-up (same day): the seed glyphs were shrunk to a quarter of their
 radius (0.030 -> 0.0075 A) at the operator's request -- at the old size the
 spheres merged into the inner curve and hid it; as fine dots the curve and
 the picket-fence spacing both read clearly.
+
+---
+
+## 2026-12-13 — Wedge Step 3: gradient paths traced from the seed skeleton
+
+**Goal (operator's words).** Seed 3D gradient paths from each Step 2 seed
+point, using the gradients the `.plt` file's Zone 0 volume carries, and show
+them. The outward-facing bundle is the wedge wall; the inward paths should be
+radial spokes into the nucleus. Seeds that fall between mesh points need
+interpolated gradients.
+
+**Field resolution.** `gradient_paths.resolve_zone0_field(selected, available)`
+picks the Zone 0 array to trace: the viewer's selected field when the volume
+carries it, else "Electron Density", else the "(condensed)" variant, else the
+first array. The rule exists because the sphere's dropdown is a SURFACE-field
+selector — tracing shape index through the volume would produce paths that
+mean nothing. `load_zone0_field()` reads Zone 0 through the legacy
+`parse_tecplot_zone0`, trying the axis-aligned reader and falling through to
+the rotated-lattice reader, so Pd crystals work too. Six resolver tests in
+`tests/test_gradient_paths.py`.
+
+**Viewer wiring.** The Step 2 emit was split: `_build_wedge_seed_set(pin)`
+generates the SeedSet (no drawing) and both `_emit_wedge_seeds` and the new
+`_emit_wedge_paths` call it, so the bundle is traced from exactly the seeds
+the skeleton draws. `_emit_wedge_paths` is gated on the pin + the new
+`show_wedge_paths` switch, traces with
+`TraceBudget.for_field(field, direction=-1|+1)` (outward = `-grad rho`), and
+draws via `wedge_scene.build_paths_scene`: one tube actor coloured by terminus
+reason through a lookup table built from `REASON_COLORS`, plus terminus
+glyphs. The status line is `PathsScene.summary()` — reason counts are the
+operator's verification instrument.
+
+**Caching.** Zone 0 is ~15M nodes (~8 s to read on arwen), so the field is
+cached by (file, array) and survives topology rebuilds; the array-name list
+is cached per file. The PathSet is cached by (pin, spacing, direction, field)
+— a slider drag retires the bundle (paths from old seeds must not linger over
+new seeds) and the next toggle retraces; a flip back to a traced direction is
+free. The overlay pattern is respected: the pin watcher, the refresh tail, and
+the analysis-overlay reset all hide/refresh the bundle with the skeleton.
+
+**Verification (live, arwen atom 10, MAX_784, 35 seeds at 10°).**
+Outward: `35 paths (out_of_bounds: 35)` — every path leaves the volume, which
+is the EXPECTED majority: the wedge wall is open, not broken. Inward:
+`35 paths (critical_point: 35)` — every radial spoke lands on the nucleus,
+the check the operator asked for. Zoomed out, the outward bundle fans from the
+seed ring as a wall of green tubes capped by purple terminus glyphs at the
+volume edge. Field resolved to "Electron Density (condensed)" (the snapshot's
+selection, carried by Zone 0). Direction toggle re-renders instantly from the
+cache. Gates: ruff/mypy clean, full suite 1917 passed / 7 skipped.
+
+**Next.** The operator wants to discuss how to CONNECT the paths and where to
+terminate them artificially for the best visual effect — deferred by plan
+until the paths themselves were on screen.

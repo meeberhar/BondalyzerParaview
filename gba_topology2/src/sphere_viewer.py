@@ -27,7 +27,7 @@ import numpy.typing as npt
 
 # VTK Imports
 from vtkmodules.util import numpy_support
-from vtkmodules.vtkCommonCore import vtkPoints
+from vtkmodules.vtkCommonCore import vtkLookupTable, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 from vtkmodules.vtkFiltersCore import vtkContourFilter, vtkGlyph3D, vtkTubeFilter
 from vtkmodules.vtkFiltersSources import vtkCubeSource, vtkSphereSource
@@ -186,6 +186,16 @@ from gba_topology2.src.excision_launch_seeds import (
     expand_excision_seed,
     summarize_outcomes,
 )
+from gba_topology2.src.gradient_paths import (
+    TERMINUS_REASONS,
+    GriddedField,
+    PathSet,
+    TraceBudget,
+    load_zone0_field,
+    resolve_zone0_field,
+    trace_gradient_paths,
+    zone0_array_names,
+)
 from gba_topology2.src.harmonic_nudge import (
     harmonic_nudge_critical_point,
     perfect_boundary_ports,
@@ -274,7 +284,12 @@ from gba_topology2.src.string_aggregator import (
     MacroString,
     aggregate_cluster_strings,
 )
-from gba_topology2.src.wedge_scene import INNER_COLOR, SEED_COLOR
+from gba_topology2.src.wedge_scene import (
+    INNER_COLOR,
+    REASON_COLORS,
+    SEED_COLOR,
+    build_paths_scene,
+)
 from gba_topology2.src.wedge_seeds import SeedSet, generate_seeds_by_angle
 
 __all__ = [
@@ -3001,6 +3016,38 @@ def run_sphere_viewer(
         renderer, SEED_COLOR, 0.0075
     )
 
+    # 8c. Wedge Step 3: the gradient-path bundle of the pinned basin. One
+    # actor for the paths (tubes, coloured by terminus reason through a
+    # lookup table built from wedge_scene's palette, so the scene builder's
+    # indices and the viewer's colours cannot drift) and one for the terminus
+    # glyphs. The scalar array is the numeric reason index the scene builder
+    # publishes as the active scalars.
+    wedge_paths_poly = vtkPolyData()
+    _paths_tubes = vtkTubeFilter()
+    _paths_tubes.SetInputData(wedge_paths_poly)
+    _paths_tubes.SetRadius(0.004)
+    _paths_tubes.SetNumberOfSides(6)
+    _paths_mapper = vtkPolyDataMapper()
+    _paths_mapper.SetInputConnection(_paths_tubes.GetOutputPort())
+    _paths_mapper.SetScalarModeToUsePointFieldData()
+    _paths_mapper.ScalarVisibilityOn()
+    wedge_paths_lut = vtkLookupTable()
+    wedge_paths_lut.SetNumberOfTableValues(len(TERMINUS_REASONS))
+    for _i, _reason in enumerate(TERMINUS_REASONS):
+        wedge_paths_lut.SetTableValue(_i, *REASON_COLORS[_reason], 1.0)
+    wedge_paths_lut.SetRange(0.0, max(len(TERMINUS_REASONS) - 1, 1))
+    wedge_paths_lut.Build()
+    _paths_mapper.SetLookupTable(wedge_paths_lut)
+    wedge_paths_actor = vtkActor()
+    wedge_paths_actor.SetMapper(_paths_mapper)
+    wedge_paths_actor.GetProperty().SetAmbient(0.8)
+    wedge_paths_actor.GetProperty().SetDiffuse(0.2)
+    wedge_paths_actor.SetVisibility(False)
+    renderer.AddActor(wedge_paths_actor)
+    wedge_term_poly, wedge_term_actor, _wedge_term_src = _make_glyph_actor(
+        renderer, SEED_COLOR, 0.012
+    )
+
     # 9. Saddle Launch Seed Rays (Basin Locator Step 2)
     # Ascent = ridge / unstable manifold (towards maxima), Descent = valley /
     # stable manifold (towards minima). Rendered as short tubes so they read as
@@ -3255,6 +3302,15 @@ def run_sphere_viewer(
     state.wedge_seed_spacing_deg = 10.0
     state.show_wedge_seeds = False
     state.wedge_seed_status = ""
+    # Wedge Step 3: the gradient-path bundle of the pinned basin. The paths
+    # run DOWNHILL (-grad rho) from each seed, outward from the sphere: the
+    # user's reading of the wedge is the petal surface the outward bundle
+    # sweeps, while the uphill paths are the radial spokes to the nucleus.
+    # The switch is opt-in and the trace is lazy -- Zone 0 of the .plt is
+    # ~15M nodes, so the field loads once per (file, array) and is cached.
+    state.show_wedge_paths = False
+    state.wedge_path_direction = "outward"
+    state.wedge_path_status = ""
     # The handoff image: the boundary switches as the basin locator left them,
     # captured on entering "View wedge". The wedge viewer treats that image as
     # its input and never writes back into it -- isolation rewrites the
@@ -3543,6 +3599,15 @@ def run_sphere_viewer(
     # time a refine toggle is on and reused until the vertex table changes -- the
     # same lazy pattern as the loops, and cleared at the same site.
     runtime_connection_refined: dict[str, list[RefinedConnection]] = {}
+    # Wedge Step 3 caches. The Zone 0 field is keyed by (plt path, array) and
+    # survives a vertex-table rebuild -- it depends on the FILE, not the
+    # topology, and reading 15M nodes costs ~8 s, so it is the one cache that
+    # must NOT be cleared with the others. The PathSet is keyed by everything
+    # the trace depends on (pin, spacing, direction, field); a slider drag
+    # that lands on a key already traced is free.
+    runtime_zone0_field: dict[tuple[str, str], GriddedField] = {}
+    runtime_zone0_names: dict[str, tuple[str, ...]] = {}
+    runtime_wedge_paths: dict[tuple[str, str], PathSet] = {}
     # Refinement LEVEL 2, cached per kind beside level 1's cache and cleared at the
     # same site. Smoothing is pure geometry -- no field sampling -- so it is cheap
     # (a windowed average and a SQUAD per connection), but it is keyed by the same
@@ -5812,114 +5877,7 @@ def run_sphere_viewer(
             and is_wedge_mode(state.locator_mode)
             and pin.cp_id
         ):
-            kind = "descent" if pin.polarity == "maximum" else "ascent"
-            report = _connection_loop_report(kind)
-            loops = report.drawable if report is not None else None
-            # A completed ring is the pin's boundary too, and the refined emit
-            # draws it, so the seed chain must be able to walk it.
-            boundary: ConnectionLoops | LoopCompletion | None = next(
-                (
-                    loop
-                    for loop in (loops.loops if loops is not None else ())
-                    if loop.enclosed_id == pin.cp_id and len(loop.points) > 3
-                ),
-                None,
-            )
-            if boundary is None and loops is not None:
-                boundary = next(
-                    (
-                        c
-                        for c in loops.completions
-                        if c.enclosed_id == pin.cp_id and len(c.points) > 3
-                    ),
-                    None,
-                )
-            if boundary is None:
-                note = f"No boundary polyline for {pin.cp_id}."
-            else:
-                center = np.asarray(session.center, dtype=np.float64)
-
-                def _seed_boundary_points(
-                    seed_kind: str,
-                    nodes: Sequence[str],
-                    edges: Sequence[str],
-                    fallback: Any,
-                ) -> Sequence[Sequence[float]]:
-                    """The boundary polyline the operator SEES for this pin.
-
-                    The refined curves are built exactly as
-                    :meth:`_emit_refined_connections` builds them -- level 2
-                    when its switch is on (connector segments keeping their
-                    level-1 points), level 1 otherwise -- and chained through
-                    the ring's nodes. When the refinement has produced nothing
-                    (no vertex table, no field inputs) the Step 3 ring's own
-                    polyline is the boundary on screen, so it seeds the ring.
-                    """
-                    refined = _refined_connections(seed_kind)
-                    if not refined:
-                        return list(fallback.points)
-                    _, l2_key = refine_switch_keys(seed_kind)
-                    if bool(getattr(state, l2_key)):
-                        smoothed = _smoothed_connections(seed_kind, refined)
-                        curves_src: Sequence[Sequence[Sequence[float]]] = [
-                            to_global_array(
-                                s.path_unit * session.sphere_radius, session.center
-                            ).tolist()
-                            for s in smoothed
-                        ]
-                        curves_src = [
-                            c.points
-                            if boundary_segment_source(c) == SEGMENT_CONNECTOR
-                            else pt
-                            for c, pt in zip(refined, curves_src)
-                        ]
-                    else:
-                        curves_src = [c.points for c in refined]
-                    chained = chain_refined_boundary(
-                        nodes,
-                        edges,
-                        [
-                            (c.label, c.saddle_id, c.target_id, pts)
-                            for c, pts in zip(refined, curves_src)
-                        ],
-                    )
-                    return chained if len(chained) > 3 else list(fallback.points)
-
-                pts = np.asarray(
-                    _seed_boundary_points(
-                        kind, boundary.node_ids, boundary.edge_ids, boundary
-                    ),
-                    dtype=np.float64,
-                )
-                local = pts - center
-                radius = session.sphere_radius
-                unit_ring = local / np.linalg.norm(local, axis=1)[:, None]
-                # The interior direction is the ring's own centroid, not the
-                # enclosed CP: a boundary that carries a great-circle connector
-                # has arcs whose great circle PASSES THROUGH that CP, and the
-                # inward normal is undefined on such an arc. The centroid of a
-                # small closed ring is strictly inside it, so it never is.
-                centroid = unit_ring.mean(axis=0)
-                norm = float(np.linalg.norm(centroid))
-                if norm < 1e-9:
-                    note = f"Boundary of {pin.cp_id} has no interior direction."
-                    wedge_seed_inner = None
-                else:
-                    target_unit = centroid / norm
-                    spacing = radius * session.delta_theta_rad
-                    try:
-                        wedge_seed_inner = generate_seeds_by_angle(
-                            unit_ring.tolist(),
-                            target_unit.tolist(),
-                            session.center,
-                            radius,
-                            spacing,
-                            spacing_deg=float(state.wedge_seed_spacing_deg),
-                            enclosed_id=str(pin.cp_id),
-                            enclosed_polarity=str(pin.polarity),
-                        )
-                    except ValueError as exc:
-                        note = f"Seeds rejected: {exc}"
+            wedge_seed_inner, note = _build_wedge_seed_set(pin)
         if wedge_seed_inner is None:
             wedge_inner_actor.SetVisibility(False)
             wedge_seed_actor.SetVisibility(False)
@@ -5953,6 +5911,226 @@ def run_sphere_viewer(
         if wedge_seed_inner.warnings:
             status += f" | {len(wedge_seed_inner.warnings)} seed(s) outside boundary"
         state.wedge_seed_status = status
+
+    def _build_wedge_seed_set(pin: WedgeSelection) -> tuple[SeedSet | None, str]:
+        """Generate the pinned basin's seed skeleton (no drawing).
+
+        The Step 3 path emit traces from the SAME seeds the Step 2 skeleton
+        draws, so the generation lives here and both emits call it: a path
+        bundle that used its own seed ring would silently disagree with the
+        skeleton on screen. Returns the SeedSet, or a status note explaining
+        why there is none (no boundary polyline, degenerate ring, rejected
+        spacing) -- the caller publishes the note and hides its actors.
+        """
+        kind = "descent" if pin.polarity == "maximum" else "ascent"
+        report = _connection_loop_report(kind)
+        loops = report.drawable if report is not None else None
+        # A completed ring is the pin's boundary too, and the refined emit
+        # draws it, so the seed chain must be able to walk it.
+        boundary: ConnectionLoops | LoopCompletion | None = next(
+            (
+                loop
+                for loop in (loops.loops if loops is not None else ())
+                if loop.enclosed_id == pin.cp_id and len(loop.points) > 3
+            ),
+            None,
+        )
+        if boundary is None and loops is not None:
+            boundary = next(
+                (
+                    c
+                    for c in loops.completions
+                    if c.enclosed_id == pin.cp_id and len(c.points) > 3
+                ),
+                None,
+            )
+        if boundary is None:
+            return None, f"No boundary polyline for {pin.cp_id}."
+        center = np.asarray(session.center, dtype=np.float64)
+
+        def _seed_boundary_points(
+            seed_kind: str,
+            nodes: Sequence[str],
+            edges: Sequence[str],
+            fallback: Any,
+        ) -> Sequence[Sequence[float]]:
+            """The boundary polyline the operator SEES for this pin.
+
+            The refined curves are built exactly as
+            :meth:`_emit_refined_connections` builds them -- level 2
+            when its switch is on (connector segments keeping their
+            level-1 points), level 1 otherwise -- and chained through
+            the ring's nodes. When the refinement has produced nothing
+            (no vertex table, no field inputs) the Step 3 ring's own
+            polyline is the boundary on screen, so it seeds the ring.
+            """
+            refined = _refined_connections(seed_kind)
+            if not refined:
+                return list(fallback.points)
+            _, l2_key = refine_switch_keys(seed_kind)
+            if bool(getattr(state, l2_key)):
+                smoothed = _smoothed_connections(seed_kind, refined)
+                curves_src: Sequence[Sequence[Sequence[float]]] = [
+                    to_global_array(
+                        s.path_unit * session.sphere_radius, session.center
+                    ).tolist()
+                    for s in smoothed
+                ]
+                curves_src = [
+                    c.points if boundary_segment_source(c) == SEGMENT_CONNECTOR else pt
+                    for c, pt in zip(refined, curves_src)
+                ]
+            else:
+                curves_src = [c.points for c in refined]
+            chained = chain_refined_boundary(
+                nodes,
+                edges,
+                [
+                    (c.label, c.saddle_id, c.target_id, pts)
+                    for c, pts in zip(refined, curves_src)
+                ],
+            )
+            return chained if len(chained) > 3 else list(fallback.points)
+
+        pts = np.asarray(
+            _seed_boundary_points(kind, boundary.node_ids, boundary.edge_ids, boundary),
+            dtype=np.float64,
+        )
+        local = pts - center
+        radius = session.sphere_radius
+        unit_ring = local / np.linalg.norm(local, axis=1)[:, None]
+        # The interior direction is the ring's own centroid, not the
+        # enclosed CP: a boundary that carries a great-circle connector
+        # has arcs whose great circle PASSES THROUGH that CP, and the
+        # inward normal is undefined on such an arc. The centroid of a
+        # small closed ring is strictly inside it, so it never is.
+        centroid = unit_ring.mean(axis=0)
+        norm = float(np.linalg.norm(centroid))
+        if norm < 1e-9:
+            return None, f"Boundary of {pin.cp_id} has no interior direction."
+        target_unit = centroid / norm
+        spacing = radius * session.delta_theta_rad
+        try:
+            return (
+                generate_seeds_by_angle(
+                    unit_ring.tolist(),
+                    target_unit.tolist(),
+                    session.center,
+                    radius,
+                    spacing,
+                    spacing_deg=float(state.wedge_seed_spacing_deg),
+                    enclosed_id=str(pin.cp_id),
+                    enclosed_polarity=str(pin.polarity),
+                ),
+                "",
+            )
+        except ValueError as exc:
+            return None, f"Seeds rejected: {exc}"
+
+    def _wedge_zone0_field() -> tuple[GriddedField | None, str]:
+        """The Zone 0 field the wedge paths trace, loaded once and cached.
+
+        Zone 0 is the full 3D volume behind the sphere -- ~15M nodes on arwen,
+        ~8 s to read -- so the field is cached by (file, array) and survives
+        every topology rebuild. The array is the viewer's selected field when
+        the volume carries it, else the electron density: the wedge is a
+        statement about the DENSITY's gradient, and the sphere's dropdown is a
+        surface-field selector that must not silently redirect the trace.
+
+        Returns:
+            ``(field, "")`` on success, ``(None, note)`` when the volume has
+            no usable array or the read failed.
+        """
+        try:
+            names = runtime_zone0_names.get(session.plt_path)
+            if names is None:
+                names = zone0_array_names(session.plt_path)
+                runtime_zone0_names[session.plt_path] = names
+            array = resolve_zone0_field(str(state.selected_field or ""), names)
+        except (FileNotFoundError, KeyError) as exc:
+            return None, f"Zone 0 unavailable: {exc}"
+        key = (session.plt_path, array)
+        cached = runtime_zone0_field.get(key)
+        if cached is not None:
+            return cached, ""
+        try:
+            field = load_zone0_field(session.plt_path, array)
+        except (FileNotFoundError, KeyError, ValueError) as exc:
+            return None, f"Zone 0 field '{array}' failed: {exc}"
+        runtime_zone0_field[key] = field
+        return field, ""
+
+    def _emit_wedge_paths() -> None:
+        """Trace and draw the Step 3 gradient-path bundle of the pinned basin.
+
+        One path per seed of the Step 2 skeleton, integrated through Zone 0
+        of the .plt by :func:`gradient_paths.trace_gradient_paths`. The
+        operator's reading of the wedge is the OUTWARD bundle: from a seed
+        just inside the boundary, ``-grad rho`` leaves the basin across the
+        separatrix and runs down the density to the volume's edge, sweeping
+        the petal surface. ``+grad rho`` (inward) is the radial-spoke check
+        the user described -- every path should fall on the nucleus -- kept
+        behind the same switch's direction selector for verification.
+
+        The paths are coloured by terminus reason (the scene builder's
+        palette, via the viewer's lookup table): green paths that found a
+        critical point, purple paths that left the volume, which on the
+        outward bundle is the EXPECTED majority and says the wedge wall is
+        open, not broken.
+
+        Everything is conditional on the pin and the switch. The trace is
+        lazy and cached by (pin, spacing, direction, field): the first toggle
+        pays the Zone 0 read and ~35 RK4 integrations, a re-toggle is free.
+        """
+        pin = WedgeSelection.from_dict(state.wedge_selection)
+        direction = str(state.wedge_path_direction or "outward")
+        if not (
+            bool(state.show_wedge_paths)
+            and is_wedge_mode(state.locator_mode)
+            and pin.cp_id
+        ):
+            wedge_paths_actor.SetVisibility(False)
+            wedge_term_actor.SetVisibility(False)
+            return
+        seeds, note = _build_wedge_seed_set(pin)
+        if seeds is None:
+            wedge_paths_actor.SetVisibility(False)
+            wedge_term_actor.SetVisibility(False)
+            state.wedge_path_status = note
+            return
+        field, note = _wedge_zone0_field()
+        if field is None:
+            wedge_paths_actor.SetVisibility(False)
+            wedge_term_actor.SetVisibility(False)
+            state.wedge_path_status = note
+            return
+        key = (
+            f"{pin.cp_id}|{float(state.wedge_seed_spacing_deg):g}|{direction}",
+            field.name,
+        )
+        path_set = runtime_wedge_paths.get(key)
+        if path_set is None:
+            budget = TraceBudget.for_field(
+                field, direction=-1 if direction == "outward" else 1
+            )
+            path_set = trace_gradient_paths(
+                field,
+                seeds.positions(),
+                budget,
+                enclosed_id=str(pin.cp_id),
+                field_name=field.name,
+            )
+            runtime_wedge_paths[key] = path_set
+        scene = build_paths_scene(path_set, nucleus=session.center)
+        wedge_paths_poly.ShallowCopy(scene.paths)
+        wedge_paths_poly.Modified()
+        wedge_paths_actor.SetVisibility(scene.n_paths > 0)
+        wedge_term_poly.ShallowCopy(scene.terminus)
+        wedge_term_poly.Modified()
+        wedge_term_actor.SetVisibility(scene.n_paths > 0)
+        state.wedge_path_status = (
+            f"{scene.summary()} | {direction} | field: {field.name}"
+        )
 
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
@@ -6099,8 +6277,15 @@ def run_sphere_viewer(
         the same argument that keeps the basin toggles out of ``update_field``.
         The slider fires per drag tick; generation is a resample plus a capped
         Laplacian on a few hundred points, cheap enough to keep up.
+
+        The Step 3 bundle is keyed by spacing, so a spacing change retires it:
+        paths traced from the old seeds must not linger over the new skeleton.
+        The retrace is lazy -- it happens on the next toggle, not per drag
+        tick, which is why this watcher hides rather than re-emits.
         """
         _emit_wedge_seeds()
+        wedge_paths_actor.SetVisibility(False)
+        wedge_term_actor.SetVisibility(False)
         render_window.Render()
         request_view_update()
 
@@ -6112,8 +6297,27 @@ def run_sphere_viewer(
         pin -- a pick, "Show all", leaving wedge mode -- must redraw them. The
         emit is a no-op (hide + clear) with no pin, so the release path needs
         no special case here.
+
+        The Step 3 paths ride along: they are traced FROM these seeds, so a
+        pin change retires the bundle with the skeleton it belongs to.
         """
         _emit_wedge_seeds()
+        _emit_wedge_paths()
+        render_window.Render()
+        request_view_update()
+
+    @state.change("show_wedge_paths", "wedge_path_direction")
+    def on_wedge_path_param_change(**kwargs: Any) -> None:
+        """Retrace (or hide) the gradient bundle when its switch flips.
+
+        The first outward toggle pays the Zone 0 read (~8 s on arwen) and the
+        integrations; the cache key means a flip back to a traced direction is
+        free. The status line carries the reason counts, which is the operator's
+        Step 3 verification: outward paths SHOULD mostly end out_of_bounds (the
+        wedge wall is open), inward paths SHOULD all end critical_point at the
+        nucleus.
+        """
+        _emit_wedge_paths()
         render_window.Render()
         request_view_update()
 
@@ -6462,6 +6666,10 @@ def run_sphere_viewer(
         # selection and the loop report, so a rebuild that leaves the previous
         # basin's seeds on screen is the failure this pattern exists to prevent.
         _emit_wedge_seeds()
+        # The Step 3 bundle is the eighth: same pin, same rule. A rebuild that
+        # moves the boundary moves the seeds, and paths traced from the old
+        # seeds over a new skeleton are exactly the desync this pattern kills.
+        _emit_wedge_paths()
 
     @state.change(
         "selected_field",
@@ -6585,6 +6793,9 @@ def run_sphere_viewer(
         wedge_inner_actor.SetVisibility(False)
         wedge_seed_actor.SetVisibility(False)
         state.wedge_seed_status = ""
+        wedge_paths_actor.SetVisibility(False)
+        wedge_term_actor.SetVisibility(False)
+        state.wedge_path_status = ""
         launch_ascent_actor.SetVisibility(False)
         launch_descent_actor.SetVisibility(False)
         launch_unv_ascent_actor.SetVisibility(False)
@@ -7982,6 +8193,54 @@ def run_sphere_viewer(
                                     density="compact",
                                     classes="text-caption",
                                     v_if="wedge_seed_status",
+                                )
+                        # Wedge Step 3: gradient paths traced from the seeds
+                        # through Zone 0 of the .plt. Outward (-grad rho) is
+                        # the petal wall; inward (+grad rho) is the radial-
+                        # spoke check against the nucleus. The first toggle
+                        # reads the volume, so the status line doubles as
+                        # progress: it names the field and the terminus
+                        # reason counts once the bundle lands.
+                        with html.Div(v_if="wedge_selection.cp_id", classes="mt-3"):
+                            v3.VSwitch(
+                                label="Show gradient paths",
+                                v_model=("show_wedge_paths",),
+                                density="compact",
+                                color="tertiary",
+                            )
+                            with html.Div(v_if="show_wedge_paths"):
+                                v3.VBtnToggle(
+                                    v_model=("wedge_path_direction",),
+                                    density="compact",
+                                    divided=True,
+                                    mandatory=True,
+                                    classes="mt-1",
+                                    children=[
+                                        v3.VBtn(
+                                            "Outward",
+                                            value="outward",
+                                            size="small",
+                                        ),
+                                        v3.VBtn(
+                                            "Inward",
+                                            value="inward",
+                                            size="small",
+                                        ),
+                                    ],
+                                )
+                                html.Div(
+                                    "Paths trace the Zone 0 density from each"
+                                    " seed; the first trace reads the volume"
+                                    " and takes a few seconds.",
+                                    classes="text-caption mt-1",
+                                )
+                                v3.VAlert(
+                                    "{{ wedge_path_status }}",
+                                    type="info",
+                                    variant="tonal",
+                                    density="compact",
+                                    classes="text-caption",
+                                    v_if="wedge_path_status",
                                 )
 
                 # Atom Selector -- the FIRST control, because which atom to
