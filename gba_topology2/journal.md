@@ -9530,3 +9530,8 @@ the fix is doing real work on the reported section — while seeds hug the
 boundary they were built from within 1.5 spacings (offset 1.0 + cap 0.5,
 exactly by design). 35 seeds at 10°, 14 at 25°; the slider path is
 unchanged. Gates: ruff/mypy clean, full suite 1911 passed / 7 skipped.
+
+Follow-up (same day): the seed glyphs were shrunk to a quarter of their
+radius (0.030 -> 0.0075 A) at the operator's request -- at the old size the
+spheres merged into the inner curve and hid it; as fine dots the curve and
+the picket-fence spacing both read clearly.

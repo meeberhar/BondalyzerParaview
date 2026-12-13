@@ -2998,7 +2998,7 @@ def run_sphere_viewer(
     # viewer cannot drift apart.
     wedge_inner_poly, wedge_inner_actor = _make_seed_actor(renderer, INNER_COLOR)
     wedge_seed_poly, wedge_seed_actor, _wedge_seed_src = _make_glyph_actor(
-        renderer, SEED_COLOR, 0.030
+        renderer, SEED_COLOR, 0.0075
     )
 
     # 9. Saddle Launch Seed Rays (Basin Locator Step 2)
