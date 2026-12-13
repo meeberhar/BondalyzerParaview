@@ -9588,3 +9588,10 @@ cache. Gates: ruff/mypy clean, full suite 1917 passed / 7 skipped.
 **Next.** The operator wants to discuss how to CONNECT the paths and where to
 terminate them artificially for the best visual effect — deferred by plan
 until the paths themselves were on screen.
+
+Follow-up (same day): the direction toggle rendered FOUR buttons, two dead.
+`VBtnToggle(children=[...])` is a constructor kwarg trame renders twice --
+the outer pair is an unbound duplicate, the inner pair the real slot. The
+file's convention (see the mode `VTabs`) is the `with` context-manager form,
+which binds one pair; verified live that Outward/Inward now switch the trace
+and the cache makes the re-toggle instant.

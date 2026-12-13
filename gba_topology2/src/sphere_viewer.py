@@ -8209,25 +8209,23 @@ def run_sphere_viewer(
                                 color="tertiary",
                             )
                             with html.Div(v_if="show_wedge_paths"):
-                                v3.VBtnToggle(
+                                with v3.VBtnToggle(
                                     v_model=("wedge_path_direction",),
                                     density="compact",
                                     divided=True,
                                     mandatory=True,
                                     classes="mt-1",
-                                    children=[
-                                        v3.VBtn(
-                                            "Outward",
-                                            value="outward",
-                                            size="small",
-                                        ),
-                                        v3.VBtn(
-                                            "Inward",
-                                            value="inward",
-                                            size="small",
-                                        ),
-                                    ],
-                                )
+                                ):
+                                    v3.VBtn(
+                                        "Outward",
+                                        value="outward",
+                                        size="small",
+                                    )
+                                    v3.VBtn(
+                                        "Inward",
+                                        value="inward",
+                                        size="small",
+                                    )
                                 html.Div(
                                     "Paths trace the Zone 0 density from each"
                                     " seed; the first trace reads the volume"
