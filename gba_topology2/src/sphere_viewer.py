@@ -29,7 +29,12 @@ import numpy.typing as npt
 from vtkmodules.util import numpy_support
 from vtkmodules.vtkCommonCore import vtkLookupTable, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
-from vtkmodules.vtkFiltersCore import vtkContourFilter, vtkGlyph3D, vtkTubeFilter
+from vtkmodules.vtkFiltersCore import (
+    vtkAppendPolyData,
+    vtkContourFilter,
+    vtkGlyph3D,
+    vtkTubeFilter,
+)
 from vtkmodules.vtkFiltersSources import vtkCubeSource, vtkSphereSource
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
@@ -6078,9 +6083,17 @@ def run_sphere_viewer(
         outward bundle is the EXPECTED majority and says the wedge wall is
         open, not broken.
 
+        "Both" draws the two bundles together: the operator's side-by-side
+        view of the petal wall and the radial spokes, which is how a leaked
+        seed reads (a spoke that misses the nucleus, next to a wall path that
+        should not be there). The append filter merges the two scene polydatas
+        -- the terminus-index arrays share names, so the lookup table colours
+        each bundle by its own reasons.
+
         Everything is conditional on the pin and the switch. The trace is
         lazy and cached by (pin, spacing, direction, field): the first toggle
-        pays the Zone 0 read and ~35 RK4 integrations, a re-toggle is free.
+        pays the Zone 0 read and ~35 RK4 integrations, a re-toggle is free,
+        and "both" reuses the two single-direction caches.
         """
         pin = WedgeSelection.from_dict(state.wedge_selection)
         direction = str(state.wedge_path_direction or "outward")
@@ -6104,33 +6117,50 @@ def run_sphere_viewer(
             wedge_term_actor.SetVisibility(False)
             state.wedge_path_status = note
             return
-        key = (
-            f"{pin.cp_id}|{float(state.wedge_seed_spacing_deg):g}|{direction}",
-            field.name,
-        )
-        path_set = runtime_wedge_paths.get(key)
-        if path_set is None:
-            budget = TraceBudget.for_field(
-                field, direction=-1 if direction == "outward" else 1
+
+        def _trace_one(name: str) -> Any:
+            key = (
+                f"{pin.cp_id}|{float(state.wedge_seed_spacing_deg):g}|{name}",
+                field.name,
             )
-            path_set = trace_gradient_paths(
-                field,
-                seeds.positions(),
-                budget,
-                enclosed_id=str(pin.cp_id),
-                field_name=field.name,
-            )
-            runtime_wedge_paths[key] = path_set
-        scene = build_paths_scene(path_set, nucleus=session.center)
-        wedge_paths_poly.ShallowCopy(scene.paths)
+            path_set = runtime_wedge_paths.get(key)
+            if path_set is None:
+                budget = TraceBudget.for_field(
+                    field, direction=-1 if name == "outward" else 1
+                )
+                path_set = trace_gradient_paths(
+                    field,
+                    seeds.positions(),
+                    budget,
+                    enclosed_id=str(pin.cp_id),
+                    field_name=field.name,
+                )
+                runtime_wedge_paths[key] = path_set
+            return build_paths_scene(path_set, nucleus=session.center)
+
+        names = ("outward", "inward") if direction == "both" else (direction,)
+        scenes = [_trace_one(name) for name in names]
+        if len(scenes) == 1:
+            paths, terminus = scenes[0].paths, scenes[0].terminus
+        else:
+            paths_app = vtkAppendPolyData()
+            terminus_app = vtkAppendPolyData()
+            for scene in scenes:
+                paths_app.AddInputData(scene.paths)
+                terminus_app.AddInputData(scene.terminus)
+            paths_app.Update()
+            terminus_app.Update()
+            paths = paths_app.GetOutput()
+            terminus = terminus_app.GetOutput()
+        wedge_paths_poly.DeepCopy(paths)
         wedge_paths_poly.Modified()
-        wedge_paths_actor.SetVisibility(scene.n_paths > 0)
-        wedge_term_poly.ShallowCopy(scene.terminus)
+        wedge_term_poly.DeepCopy(terminus)
         wedge_term_poly.Modified()
-        wedge_term_actor.SetVisibility(scene.n_paths > 0)
-        state.wedge_path_status = (
-            f"{scene.summary()} | {direction} | field: {field.name}"
-        )
+        n_paths = sum(scene.n_paths for scene in scenes)
+        wedge_paths_actor.SetVisibility(n_paths > 0)
+        wedge_term_actor.SetVisibility(n_paths > 0)
+        joined = " + ".join(scene.summary() for scene in scenes)
+        state.wedge_path_status = f"{joined} | {direction} | field: {field.name}"
 
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
@@ -8224,6 +8254,11 @@ def run_sphere_viewer(
                                     v3.VBtn(
                                         "Inward",
                                         value="inward",
+                                        size="small",
+                                    )
+                                    v3.VBtn(
+                                        "Both",
+                                        value="both",
                                         size="small",
                                     )
                                 html.Div(

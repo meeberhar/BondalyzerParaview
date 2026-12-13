@@ -9595,3 +9595,13 @@ the outer pair is an unbound duplicate, the inner pair the real slot. The
 file's convention (see the mode `VTabs`) is the `with` context-manager form,
 which binds one pair; verified live that Outward/Inward now switch the trace
 and the cache makes the re-toggle instant.
+
+Follow-up (same day): the direction toggle gained a third option, "Both" --
+the two bundles traced from the same seeds and merged with
+`vtkAppendPolyData` (the terminus-index arrays share names, so the lookup
+table colours each bundle by its own reasons; the merged polydata is
+DeepCopied because the appender is a local and a ShallowCopy would die with
+it). The two single-direction caches are reused, so "both" after tracing
+each direction once is a merge, not a re-trace: toggles measured ~200 ms
+live. Status shows both summaries: "35 paths (out_of_bounds: 35) + 35 paths
+(critical_point: 35) | both".
