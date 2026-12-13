@@ -33,6 +33,7 @@ from vtkmodules.vtkFiltersCore import (
     vtkAppendPolyData,
     vtkContourFilter,
     vtkGlyph3D,
+    vtkPolyDataNormals,
     vtkTubeFilter,
 )
 from vtkmodules.vtkFiltersSources import vtkCubeSource, vtkSphereSource
@@ -296,6 +297,7 @@ from gba_topology2.src.wedge_scene import (
     build_paths_scene,
 )
 from gba_topology2.src.wedge_seeds import SeedSet, generate_seeds_by_angle
+from gba_topology2.src.wedge_surface import SURFACE_COLOR, knit_surface
 
 __all__ = [
     "DEFAULT_UI_STATE",
@@ -3053,6 +3055,31 @@ def run_sphere_viewer(
         renderer, SEED_COLOR, 0.012
     )
 
+    # 8d. Wedge Step 4: the translucent sheet knitted between adjacent outward
+    # paths. One polydata filled by wedge_surface.knit_surface, smoothed by a
+    # normals filter (auto-oriented, so the sheet shades consistently from
+    # both sides), and drawn translucent in the scene's teal. Translucent
+    # geometry is drawn in VTK's translucent pass, after the opaque paths, so
+    # the tube skeleton reads THROUGH the sheet.
+    wedge_surface_poly = vtkPolyData()
+    _surface_normals = vtkPolyDataNormals()
+    _surface_normals.SetInputData(wedge_surface_poly)
+    _surface_normals.SetAutoOrientNormals(True)
+    _surface_normals.SetConsistency(True)
+    _surface_normals.SetSplitting(False)
+    _surface_mapper = vtkPolyDataMapper()
+    _surface_mapper.SetInputConnection(_surface_normals.GetOutputPort())
+    _surface_mapper.ScalarVisibilityOff()
+    wedge_surface_actor = vtkActor()
+    wedge_surface_actor.SetMapper(_surface_mapper)
+    wedge_surface_actor.GetProperty().SetColor(*SURFACE_COLOR)
+    wedge_surface_actor.GetProperty().SetOpacity(0.4)
+    wedge_surface_actor.GetProperty().SetAmbient(0.6)
+    wedge_surface_actor.GetProperty().SetDiffuse(0.4)
+    wedge_surface_actor.GetProperty().SetBackfaceCulling(False)
+    wedge_surface_actor.SetVisibility(False)
+    renderer.AddActor(wedge_surface_actor)
+
     # 9. Saddle Launch Seed Rays (Basin Locator Step 2)
     # Ascent = ridge / unstable manifold (towards maxima), Descent = valley /
     # stable manifold (towards minima). Rendered as short tubes so they read as
@@ -3316,6 +3343,14 @@ def run_sphere_viewer(
     state.show_wedge_paths = False
     state.wedge_path_direction = "outward"
     state.wedge_path_status = ""
+    # Step 4: the translucent sheet knitted between adjacent OUTWARD paths.
+    # The surface is always the outward bundle -- inward paths converge on
+    # the nucleus, and a sheet pinched to a point is slivers, not a wedge.
+    state.show_wedge_surface = False
+    state.wedge_surface_opacity = 0.4
+    state.wedge_surface_trim_a = 0.0  # 0.0 = auto: the shortest path's length
+    state.wedge_surface_rows = 24
+    state.wedge_surface_status = ""
     # The handoff image: the boundary switches as the basin locator left them,
     # captured on entering "View wedge". The wedge viewer treats that image as
     # its input and never writes back into it -- isolation rewrites the
@@ -6065,6 +6100,35 @@ def run_sphere_viewer(
         runtime_zone0_field[key] = field
         return field, ""
 
+    def _wedge_path_set(pin: WedgeSelection, field: GriddedField, name: str) -> PathSet:
+        """The traced PathSet of one direction, from the cache or a fresh trace.
+
+        Shared by the path emit and the surface knit so both consume the
+        SAME integration: a surface knitted from paths the viewer is not
+        drawing is the desync this helper exists to prevent. Seeds come
+        from the same generator as the skeleton (cheap; no caching needed).
+        """
+        key = (
+            f"{pin.cp_id}|{float(state.wedge_seed_spacing_deg):g}|{name}",
+            field.name,
+        )
+        path_set = runtime_wedge_paths.get(key)
+        if path_set is not None:
+            return path_set
+        seeds, _note = _build_wedge_seed_set(pin)
+        if seeds is None:
+            return PathSet(enclosed_id=str(pin.cp_id), field_name=field.name)
+        budget = TraceBudget.for_field(field, direction=-1 if name == "outward" else 1)
+        path_set = trace_gradient_paths(
+            field,
+            seeds.positions(),
+            budget,
+            enclosed_id=str(pin.cp_id),
+            field_name=field.name,
+        )
+        runtime_wedge_paths[key] = path_set
+        return path_set
+
     def _emit_wedge_paths() -> None:
         """Trace and draw the Step 3 gradient-path bundle of the pinned basin.
 
@@ -6119,24 +6183,9 @@ def run_sphere_viewer(
             return
 
         def _trace_one(name: str) -> Any:
-            key = (
-                f"{pin.cp_id}|{float(state.wedge_seed_spacing_deg):g}|{name}",
-                field.name,
+            return build_paths_scene(
+                _wedge_path_set(pin, field, name), nucleus=session.center
             )
-            path_set = runtime_wedge_paths.get(key)
-            if path_set is None:
-                budget = TraceBudget.for_field(
-                    field, direction=-1 if name == "outward" else 1
-                )
-                path_set = trace_gradient_paths(
-                    field,
-                    seeds.positions(),
-                    budget,
-                    enclosed_id=str(pin.cp_id),
-                    field_name=field.name,
-                )
-                runtime_wedge_paths[key] = path_set
-            return build_paths_scene(path_set, nucleus=session.center)
 
         names = ("outward", "inward") if direction == "both" else (direction,)
         scenes = [_trace_one(name) for name in names]
@@ -6161,6 +6210,65 @@ def run_sphere_viewer(
         wedge_term_actor.SetVisibility(n_paths > 0)
         joined = " + ".join(scene.summary() for scene in scenes)
         state.wedge_path_status = f"{joined} | {direction} | field: {field.name}"
+
+    def _emit_wedge_surface() -> None:
+        """Knit and draw the translucent wedge sheet of the pinned basin.
+
+        Step 4: the surface swept between adjacent OUTWARD gradient paths.
+        The knit (trim -> arc-length rows -> cyclic quad mesh) lives in
+        :mod:`wedge_surface`; this emit supplies the paths from the SAME
+        cache the tube bundle draws from, so the sheet and the skeleton on
+        screen are always the same integration.
+
+        The trim slider is in Angstroms from the seed; 0 means "auto": the
+        shortest path's length, so the default sheet cuts nothing and every
+        path reaches the fringe whole. The rows slider is the mesh density
+        along each path. Both re-knit from cached paths -- sub-millisecond,
+        safe to drag -- and never re-trace.
+        """
+        pin = WedgeSelection.from_dict(state.wedge_selection)
+        if not (
+            bool(state.show_wedge_surface)
+            and is_wedge_mode(state.locator_mode)
+            and pin.cp_id
+        ):
+            wedge_surface_actor.SetVisibility(False)
+            return
+        field, note = _wedge_zone0_field()
+        if field is None:
+            wedge_surface_actor.SetVisibility(False)
+            state.wedge_surface_status = note
+            return
+        path_set = _wedge_path_set(pin, field, "outward")
+        if path_set.n_paths < 2:
+            wedge_surface_actor.SetVisibility(False)
+            state.wedge_surface_status = (
+                f"Need at least two outward paths, have {path_set.n_paths}."
+            )
+            return
+        lengths = [p.length for p in path_set.paths]
+        trim = float(state.wedge_surface_trim_a or 0.0)
+        if trim <= 0.0:
+            trim = min(lengths)
+        try:
+            surface = knit_surface(
+                path_set.paths,
+                trim_length=trim,
+                n_rows=int(state.wedge_surface_rows),
+            )
+        except ValueError as exc:
+            wedge_surface_actor.SetVisibility(False)
+            state.wedge_surface_status = f"Surface: {exc}"
+            return
+        wedge_surface_poly.DeepCopy(surface.polydata)
+        wedge_surface_poly.Modified()
+        wedge_surface_actor.GetProperty().SetOpacity(float(state.wedge_surface_opacity))
+        wedge_surface_actor.SetVisibility(surface.n_cells > 0)
+        state.wedge_surface_status = (
+            f"{surface.summary()} | auto"
+            if float(state.wedge_surface_trim_a or 0.0) <= 0.0
+            else surface.summary()
+        )
 
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
@@ -6316,6 +6424,7 @@ def run_sphere_viewer(
         _emit_wedge_seeds()
         wedge_paths_actor.SetVisibility(False)
         wedge_term_actor.SetVisibility(False)
+        wedge_surface_actor.SetVisibility(False)
         render_window.Render()
         request_view_update()
 
@@ -6333,6 +6442,7 @@ def run_sphere_viewer(
         """
         _emit_wedge_seeds()
         _emit_wedge_paths()
+        _emit_wedge_surface()
         render_window.Render()
         request_view_update()
 
@@ -6348,6 +6458,26 @@ def run_sphere_viewer(
         nucleus.
         """
         _emit_wedge_paths()
+        render_window.Render()
+        request_view_update()
+
+    # Stacked single-line decorators, matching the wedge family's other
+    # watchers: the wedge keys are session-scoped workflow state and are
+    # deliberately NOT in DEFAULT_UI_STATE (the params snapshot), and the
+    # reduction test parses the FIRST multi-line @state.change block -- a
+    # multi-line decorator here would claim that slot for keys the snapshot
+    # must not carry.
+    @state.change("show_wedge_surface", "wedge_surface_trim_a")
+    @state.change("wedge_surface_opacity", "wedge_surface_rows")
+    def on_wedge_surface_param_change(**kwargs: Any) -> None:
+        """Re-knit (or hide) the wedge sheet when its switch or sliders move.
+
+        The knit consumes the CACHED outward PathSet, so a slider drag costs
+        a resample of ~35 polylines -- sub-millisecond -- and never re-traces.
+        The opacity change re-knits too: the emit is cheap and the gate logic
+        (pin, mode, switch) lives in one place.
+        """
+        _emit_wedge_surface()
         render_window.Render()
         request_view_update()
 
@@ -6700,6 +6830,9 @@ def run_sphere_viewer(
         # moves the boundary moves the seeds, and paths traced from the old
         # seeds over a new skeleton are exactly the desync this pattern kills.
         _emit_wedge_paths()
+        # The Step 4 sheet is the ninth: knitted from the bundle above, so it
+        # re-knits with it.
+        _emit_wedge_surface()
 
     @state.change(
         "selected_field",
@@ -6826,6 +6959,8 @@ def run_sphere_viewer(
         wedge_paths_actor.SetVisibility(False)
         wedge_term_actor.SetVisibility(False)
         state.wedge_path_status = ""
+        wedge_surface_actor.SetVisibility(False)
+        state.wedge_surface_status = ""
         launch_ascent_actor.SetVisibility(False)
         launch_descent_actor.SetVisibility(False)
         launch_unv_ascent_actor.SetVisibility(False)
@@ -8274,6 +8409,68 @@ def run_sphere_viewer(
                                     density="compact",
                                     classes="text-caption",
                                     v_if="wedge_path_status",
+                                )
+                        # Wedge Step 4: the translucent sheet knitted between
+                        # adjacent outward paths. Always the outward bundle
+                        # (inward paths pinch to the nucleus); the trim slider
+                        # is the petal height, 0 = auto (shortest path), and
+                        # the rows slider is the mesh density. All re-knit
+                        # from the cached paths -- dragging is free.
+                        with html.Div(v_if="wedge_selection.cp_id", classes="mt-3"):
+                            v3.VSwitch(
+                                label="Show wedge surface",
+                                v_model=("show_wedge_surface",),
+                                density="compact",
+                                color="secondary",
+                            )
+                            with html.Div(v_if="show_wedge_surface"):
+                                html.Div(
+                                    "Opacity: {{ wedge_surface_opacity }}",
+                                    classes="text-caption mt-1",
+                                )
+                                v3.VSlider(
+                                    min=0.05,
+                                    max=1.0,
+                                    step=0.05,
+                                    v_model=("wedge_surface_opacity",),
+                                    density="compact",
+                                    thumb_label=False,
+                                    color="secondary",
+                                )
+                                html.Div(
+                                    "Trim: {{ wedge_surface_trim_a }} A"
+                                    " (0 = auto: shortest path)",
+                                    classes="text-caption mt-1",
+                                )
+                                v3.VSlider(
+                                    min=0.0,
+                                    max=25.0,
+                                    step=0.5,
+                                    v_model=("wedge_surface_trim_a",),
+                                    density="compact",
+                                    thumb_label=False,
+                                    color="secondary",
+                                )
+                                html.Div(
+                                    "Rows per path: {{ wedge_surface_rows }}",
+                                    classes="text-caption mt-1",
+                                )
+                                v3.VSlider(
+                                    min=8,
+                                    max=64,
+                                    step=1,
+                                    v_model=("wedge_surface_rows",),
+                                    density="compact",
+                                    thumb_label=False,
+                                    color="secondary",
+                                )
+                                v3.VAlert(
+                                    "{{ wedge_surface_status }}",
+                                    type="info",
+                                    variant="tonal",
+                                    density="compact",
+                                    classes="text-caption",
+                                    v_if="wedge_surface_status",
                                 )
 
                 # Atom Selector -- the FIRST control, because which atom to

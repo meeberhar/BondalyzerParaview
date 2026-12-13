@@ -9605,3 +9605,54 @@ it). The two single-direction caches are reused, so "both" after tracing
 each direction once is a merge, not a re-trace: toggles measured ~200 ms
 live. Status shows both summaries: "35 paths (out_of_bounds: 35) + 35 paths
 (critical_point: 35) | both".
+
+---
+
+## 2026-12-13 — Wedge Step 4: the translucent surface knitted between paths
+
+**Goal (the deferred Step 3 discussion).** Connect adjacent gradient paths
+into the wedge SURFACE: the seeds form a closed ring, so knitting path i to
+path i+1 cyclically yields a closed cylinder -- the petal wall -- open at the
+seed ring and at the trimmed fringe. The operator's choices, fixed before
+coding: trim at a FIXED ARC LENGTH (slider, 0 = auto = the shortest path, so
+the default cuts nothing), the OUTWARD bundle only (inward paths converge on
+the nucleus; a sheet pinched to a point is slivers), single translucent teal
+at 0.4 opacity, and three live controls (opacity, trim, rows-per-path).
+
+**Why a common parameterization is the whole problem.** Paths are integrated
+with an adaptive RK4 step, so they have different point counts, lengths, and
+termini; adjacent polylines cannot be stitched directly. `wedge_surface.py`
+(pure, tested) does: `trim_path` (arc-length truncation, cut point
+interpolated), `resample_path` (rows parameterized over the TRIM SPAN, not
+each path's own length -- a path shorter than the span has every row past its
+end clamped ONTO its terminus; parameterizing over the path's own length
+would spread the short path's rows over its length and SHEAR the sheet), and
+`knit_surface` (cyclic quad mesh, one vtkPolyData). The sliver test is the
+cross product of the quad's diagonals: a quad collapsed to a line segment
+(the common case -- two adjacent short paths clamping the same rows) has
+parallel diagonals and zero area, and is dropped; a quad with two coinciding
+corners is a triangle with real area and stays.
+
+**Viewer wiring.** `_wedge_path_set(pin, field, name)` now serves BOTH the
+tube emit and the surface knit, so the sheet and the skeleton on screen are
+always the same integration. The surface actor runs through
+`vtkPolyDataNormals` (auto-oriented, consistent, no splitting) so the sheet
+shades from both sides, and VTK's translucent pass draws it after the opaque
+tubes, which read through it. The switch + three sliders re-knit from the
+cached PathSet -- no re-trace. The new watcher uses STACKED single-line
+`@state.change` decorators: the reduction test parses the FIRST multi-line
+decorator block and requires its keys in `DEFAULT_UI_STATE`, and the wedge
+keys are session-scoped workflow state that must NOT enter the params
+snapshot.
+
+**Verification (live, arwen atom 10, MAX_784, 35 seeds at 10 deg).** Auto
+trim: "35x24 surface, trim 2.28 A | auto" -- the shortest outward path, so
+nothing is cut and every path reaches the fringe whole. Sliders (trim 8,
+rows 48, opacity 0.7) re-knit in 129 ms: "35x48 surface, trim 8.00 A, 597
+sliver(s) dropped" -- the trim cuts the long paths and clamps the short ones,
+and the drop count is the ragged fringe made visible. Gates: ruff/mypy
+clean, full suite 1939 passed / 7 skipped.
+
+**Next.** Visual shaping: the operator reads the sheet and decides the
+default trim, the seed spacing that makes the wall smooth, and whether the
+fringe wants a rim.
