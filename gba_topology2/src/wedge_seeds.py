@@ -54,12 +54,14 @@ VecLike = Sequence[float] | NDArray[np.float64]
 __all__ = [
     "DEFAULT_N_SEEDS_PER_SEGMENT",
     "DEFAULT_OFFSET_SPACINGS",
+    "DEFAULT_SMOOTH_CAP_SPACINGS",
     "DEFAULT_SMOOTH_ITERATIONS",
     "SEED_SCHEMA_VERSION",
     "SeedPoint",
     "SeedSet",
     "enclosed_target_unit",
     "generate_seeds",
+    "generate_seeds_by_angle",
     "inside_ring",
     "inward_unit_normals",
     "offset_ring_inward",
@@ -69,6 +71,7 @@ __all__ = [
     "seed_set_to_dict",
     "seeds_from_overlay",
     "smooth_ring",
+    "smooth_ring_capped",
     "unit_arc_lengths",
 ]
 
@@ -93,6 +96,12 @@ DEFAULT_SMOOTH_ITERATIONS = 3
 #: Smoothing strength per pass, in ``(0, 0.5]``. Above 0.5 the Laplacian
 #: over-relaxes and a closed ring can invert.
 SMOOTH_LAMBDA = 0.25
+
+#: Largest distance a smoothing pass may carry a seed from its boundary point,
+#: in mesh spacings. Half a spacing is the operator's cap: the smoothing is
+#: there to remove the boundary's little wiggles, not to move seeds onto a
+#: different part of the sphere.
+DEFAULT_SMOOTH_CAP_SPACINGS = 0.5
 
 #: Tolerance on the unit-norm check of an input ring, shared with the overlay
 #: reader so both modules accept the same files.
@@ -416,6 +425,68 @@ def smooth_ring(
         pts = pts + lam * (neighbours - pts)
         pts = pts / np.linalg.norm(pts, axis=1)[:, None]
     return tuple(_pt(p) for p in pts)
+
+
+def smooth_ring_capped(
+    unit_points: PointLike,
+    max_displacement: float,
+    radius: float,
+    iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+    lam: float = SMOOTH_LAMBDA,
+) -> tuple[Point, ...]:
+    """Laplacian-smooth a ring, clamping every point's travel to a cap.
+
+    The operator's rule for the seed ring: smooth as much as the geometry
+    wants, but a seed may not wander far from the boundary point it came
+    from -- the seeds must stay "just inside" the boundary, and an uncapped
+    Laplacian on a coarse ring shrinks the polygon measurably (the flow is
+    curve shortening). So after every pass each point is pulled back along
+    the great circle to its ORIGINAL position if it has travelled further
+    than ``max_displacement``. The cap is a ceiling, not a target: a point
+    the smoothing leaves alone is left alone.
+
+    Args:
+        unit_points: The ring as unit radials.
+        max_displacement: Largest allowed travel per point, same units as
+            ``radius`` (Angstrom). Must be positive.
+        radius: Sphere radius, so the cap becomes the angle
+            ``max_displacement / radius`` on the unit sphere. Must be positive.
+        iterations: Number of smoothing passes; 0 returns the ring unchanged.
+        lam: Smoothing strength per pass, in ``(0, 0.5]``.
+
+    Returns:
+        The smoothed, capped ring as unit radials.
+
+    Raises:
+        ValueError: Invalid ring, non-positive cap/radius, negative
+            ``iterations``, or ``lam`` outside ``(0, 0.5]``.
+    """
+    if max_displacement <= 0.0:
+        raise ValueError(f"max_displacement must be positive, got {max_displacement}")
+    if radius <= 0.0:
+        raise ValueError(f"radius must be positive, got {radius}")
+    pts = _as_unit_array(unit_points, "smooth_ring_capped")
+    origin = pts.copy()
+    max_angle = min(max_displacement / radius, math.pi)
+    smoothed = smooth_ring(pts, iterations=iterations, lam=lam)
+    out = np.asarray(smoothed, dtype=np.float64)
+    # Clamp each point's angular distance from its origin to max_angle.
+    dots = np.clip(np.einsum("ij,ij->i", out, origin), -1.0, 1.0)
+    angles = np.arccos(dots)
+    over = angles > max_angle
+    if bool(np.any(over)):
+        # slerp(origin, out, max_angle / angle) per over-cap point.
+        t = np.where(over, max_angle / np.where(angles > 0.0, angles, 1.0), 1.0)
+        sin_a = np.sin(angles)
+        safe = np.where(sin_a > _DEGENERATE_ARC, sin_a, 1.0)
+        w0 = np.sin((1.0 - t) * angles) / safe
+        w1 = np.sin(t * angles) / safe
+        clamped = w0[:, None] * origin + w1[:, None] * out
+        # Degenerate arcs (angle ~ 0) cannot slerp; the point is at its origin.
+        clamped = np.where((sin_a > _DEGENERATE_ARC)[:, None], clamped, origin)
+        out = np.where(over[:, None], clamped, out)
+        out = out / np.linalg.norm(out, axis=1)[:, None]
+    return tuple(_pt(p) for p in out)
 
 
 @dataclass(frozen=True)
@@ -843,6 +914,143 @@ def generate_seeds(
         offset_distance=distance,
         n_seeds_per_segment=int(n_seeds_per_segment),
         n_segments=int(segments),
+        boundary_unit_points=_to_world(resampled, (0.0, 0.0, 0.0), 1.0),
+        inner_unit_points=_to_world(inner, (0.0, 0.0, 0.0), 1.0),
+        seeds=tuple(seeds),
+        target_unit=_pt(t_unit),
+        warnings=warnings,
+    )
+
+
+def generate_seeds_by_angle(
+    unit_points: PointLike,
+    target_unit: VecLike,
+    center: Sequence[float],
+    radius: float,
+    spacing: float,
+    *,
+    spacing_deg: float,
+    enclosed_id: str = "",
+    enclosed_polarity: str = "maximum",
+    offset_spacings: float = DEFAULT_OFFSET_SPACINGS,
+    smooth_cap_spacings: float = DEFAULT_SMOOTH_CAP_SPACINGS,
+    smooth_iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+) -> SeedSet:
+    """Build the inner seed ring with seeds spaced by ANGLE, not per segment.
+
+    The operator's Step 2 rule: the seed skeleton is uniform in angle --
+    ``spacing_deg`` apart along the boundary -- because the wedge wall wants
+    an even picket fence, and a per-segment count makes the density follow
+    whatever segmentation the boundary's chaining happens to have. The count
+    follows from the ring's own total angle: ``n = round(total / spacing)``,
+    at least 3.
+
+    The pipeline matches :func:`generate_seeds` (resample, offset inward,
+    smooth) with one change: smoothing is CAPPED. Each seed may travel at
+    most ``smooth_cap_spacings`` mesh spacings from its boundary point, so
+    the smoothing removes the boundary's little wiggles without letting a
+    seed drift off the "just inside" shell the offset defines.
+
+    Args:
+        unit_points: The boundary as unit radials, endpoints not repeated.
+        target_unit: Unit radial of the extremum the boundary encloses.
+        center: Nucleus, world frame.
+        radius: Sphere radius, Angstrom.
+        spacing: Mesh spacing of the 3D volume, Angstrom.
+        spacing_deg: Angular spacing between seeds, degrees. Must be in
+            ``(0, 120]``; the count is clamped to at least 3 seeds.
+        enclosed_id: Label for the enclosed extremum.
+        enclosed_polarity: ``"maximum"`` or ``"minimum"``.
+        offset_spacings: Inward step in mesh spacings.
+        smooth_cap_spacings: Largest smoothing travel, in mesh spacings.
+        smooth_iterations: Laplacian passes on the inner ring.
+
+    Returns:
+        The :class:`SeedSet`. ``n_segments`` is 1 and
+        ``n_seeds_per_segment`` is the seed count: angular spacing has no
+        segment structure, and the fields stay for the document schema.
+
+    Raises:
+        ValueError: Invalid ring/target/radius/spacing, ``spacing_deg``
+            outside ``(0, 120]``, a negative offset, or a ring too short to
+            offset (see :func:`generate_seeds`).
+    """
+    if not 0.0 < spacing_deg <= 120.0:
+        raise ValueError(f"spacing_deg must be in (0, 120], got {spacing_deg}")
+    if radius <= 0.0:
+        raise ValueError(f"radius must be positive, got {radius}")
+    if spacing <= 0.0:
+        raise ValueError(f"spacing must be positive, got {spacing}")
+    if offset_spacings < 0.0:
+        raise ValueError(f"offset_spacings must not be negative, got {offset_spacings}")
+    pts = _as_unit_array(unit_points, "generate_seeds_by_angle")
+    t_unit: NDArray[np.float64] = np.asarray(target_unit, dtype=np.float64)
+    if t_unit.shape != (3,) or abs(float(np.linalg.norm(t_unit)) - 1.0) > UNIT_NORM_TOL:
+        raise ValueError("generate_seeds_by_angle: target_unit must be a unit radial")
+
+    arcs = unit_arc_lengths(pts)
+    total_angle = float(arcs.sum())
+    if total_angle <= _DEGENERATE_ARC:
+        raise ValueError("generate_seeds_by_angle: ring has zero total arc length")
+    spacing_rad = math.radians(spacing_deg)
+    n_points = max(round(total_angle / spacing_rad), 3)
+
+    distance = float(spacing) * float(offset_spacings)
+    if distance > 0.0 and total_angle <= distance / radius:
+        raise ValueError(
+            f"generate_seeds_by_angle: ring arc length {total_angle * radius:.4f} A "
+            f"is not greater than the inward offset {distance:.4f} A; the seeds "
+            "would be carried past the far side of the basin"
+        )
+
+    resampled = resample_ring(pts, n_points)
+    inner = offset_ring_inward(resampled, t_unit, distance, radius)
+    cap = float(spacing) * float(smooth_cap_spacings)
+    inner = smooth_ring_capped(
+        inner, max_displacement=cap, radius=radius, iterations=smooth_iterations
+    )
+
+    warnings: tuple[str, ...] = ()
+    inside = inside_ring(pts, t_unit, np.asarray(inner, dtype=np.float64))
+    n_outside = int((~inside).sum())
+    if n_outside:
+        warnings = (
+            (
+                f"{n_outside} of {len(inside)} seeds fall outside the boundary's "
+                f"geodesic arcs: the inward offset {distance:.6f} A crosses the "
+                "boundary, either because it does not clear the arcs' bulge toward "
+                "the enclosed extremum or because it wraps around a concavity. "
+                "Adjust offset_spacings."
+            ),
+        )
+
+    cum = np.concatenate(([0.0], np.cumsum(arcs))) * radius
+    parent = [
+        min(round(j * len(pts) / n_points), len(pts) - 1) for j in range(n_points)
+    ]
+    seeds: list[SeedPoint] = []
+    for j, unit in enumerate(inner):
+        seeds.append(
+            SeedPoint(
+                unit_position=unit,
+                position=_to_world([unit], center, radius)[0],
+                segment_index=0,
+                index_in_segment=j,
+                arc_length=float(cum[parent[j]]),
+                offset_distance=distance,
+            )
+        )
+
+    return SeedSet(
+        enclosed_id=str(enclosed_id),
+        enclosed_polarity=str(enclosed_polarity),
+        center=_pt(center),
+        radius=float(radius),
+        spacing=float(spacing),
+        offset_spacings=float(offset_spacings),
+        offset_distance=distance,
+        n_seeds_per_segment=n_points,
+        n_segments=1,
         boundary_unit_points=_to_world(resampled, (0.0, 0.0, 0.0), 1.0),
         inner_unit_points=_to_world(inner, (0.0, 0.0, 0.0), 1.0),
         seeds=tuple(seeds),

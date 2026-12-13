@@ -272,6 +272,8 @@ from gba_topology2.src.string_aggregator import (
     MacroString,
     aggregate_cluster_strings,
 )
+from gba_topology2.src.wedge_scene import INNER_COLOR, SEED_COLOR
+from gba_topology2.src.wedge_seeds import SeedSet, generate_seeds_by_angle
 
 __all__ = [
     "DEFAULT_UI_STATE",
@@ -2938,6 +2940,16 @@ def run_sphere_viewer(
     basin_center_actor.SetVisibility(False)
     renderer.AddActor(basin_center_actor)
 
+    # 8b. Wedge Step 2: the seed skeleton of the pinned basin. The inner ring
+    # (one mesh spacing inside the boundary, capped-smoothed) is a tube so it
+    # reads as a curve; the seeds are glyphs so each one reads as a point.
+    # Colours come from wedge_scene so the standalone scene builder and the
+    # viewer cannot drift apart.
+    wedge_inner_poly, wedge_inner_actor = _make_seed_actor(renderer, INNER_COLOR)
+    wedge_seed_poly, wedge_seed_actor, _wedge_seed_src = _make_glyph_actor(
+        renderer, SEED_COLOR, 0.030
+    )
+
     # 9. Saddle Launch Seed Rays (Basin Locator Step 2)
     # Ascent = ridge / unstable manifold (towards maxima), Descent = valley /
     # stable manifold (towards minima). Rendered as short tubes so they read as
@@ -3183,6 +3195,15 @@ def run_sphere_viewer(
     # through mustache.
     state.wedge_selection = WedgeSelection().to_dict()
     state.wedge_status = wedge_status_message(WedgeSelection())
+    # Wedge Step 2: the seed skeleton. Seeds sit one mesh spacing INSIDE the
+    # pinned basin's boundary, spaced by ANGLE (degrees) along it, so the
+    # picket fence is uniform no matter how the boundary's chaining segments
+    # it. The switch is opt-in: entering wedge mode shows the handoff image,
+    # not seeds. The status line reports the seed count and any seed the
+    # inside-test flagged (a concave boundary can swallow a seed).
+    state.wedge_seed_spacing_deg = 10.0
+    state.show_wedge_seeds = False
+    state.wedge_seed_status = ""
     # The handoff image: the boundary switches as the basin locator left them,
     # captured on entering "View wedge". The wedge viewer treats that image as
     # its input and never writes back into it -- isolation rewrites the
@@ -5699,6 +5720,115 @@ def run_sphere_viewer(
             refine_connector_poly.SetLines(fb_cells)
             refine_connector_poly.Modified()
 
+    def _emit_wedge_seeds() -> None:
+        """Draw the Step 2 seed skeleton of the pinned wedge basin.
+
+        The wedge viewer's second step: seeds spaced ``wedge_seed_spacing_deg``
+        degrees apart along the PINNED basin's boundary, stepped one mesh
+        spacing inward and capped-smoothed (see
+        :func:`gba_topology2.src.wedge_seeds.generate_seeds_by_angle`). The
+        boundary itself is already on screen -- the pin's refined boundary is
+        the wedge viewer's working image -- so this draws only the inner curve
+        and the seed glyphs, in the wedge_scene colours.
+
+        The ring comes from the same report the refined emit reads: a maximum's
+        boundary is a DESCENT loop, a minimum's an ASCENT one, and the loop
+        that encloses the pinned CP is the boundary. Its ``points`` are the
+        closed world-frame polyline (first point repeated), which is exactly
+        the "endpoints repeated" form ``generate_seeds_by_angle`` wants.
+
+        Everything is conditional on the pin: no pin, no seeds. A pin whose
+        loop has no polyline (the report carries no arc points) leaves the
+        actors hidden and says so in the status line -- a silent empty toggle
+        is the failure mode this viewer has trained the operator to distrust.
+        """
+        wedge_seed_inner: SeedSet | None = None
+        note = ""
+        pin = WedgeSelection.from_dict(state.wedge_selection)
+        if (
+            bool(state.show_wedge_seeds)
+            and is_wedge_mode(state.locator_mode)
+            and pin.cp_id
+        ):
+            kind = "descent" if pin.polarity == "maximum" else "ascent"
+            report = _connection_loop_report(kind)
+            loops = report.drawable if report is not None else None
+            ring = next(
+                (
+                    loop
+                    for loop in (loops.loops if loops is not None else ())
+                    if loop.enclosed_id == pin.cp_id and len(loop.points) > 3
+                ),
+                None,
+            )
+            if ring is None:
+                note = f"No boundary polyline for {pin.cp_id}."
+            else:
+                center = np.asarray(session.center, dtype=np.float64)
+                pts = np.asarray(ring.points, dtype=np.float64)
+                local = pts - center
+                radius = session.sphere_radius
+                unit_ring = local / np.linalg.norm(local, axis=1)[:, None]
+                # The interior direction is the ring's own centroid, not the
+                # enclosed CP: a boundary that carries a great-circle connector
+                # has arcs whose great circle PASSES THROUGH that CP, and the
+                # inward normal is undefined on such an arc. The centroid of a
+                # small closed ring is strictly inside it, so it never is.
+                centroid = unit_ring.mean(axis=0)
+                norm = float(np.linalg.norm(centroid))
+                if norm < 1e-9:
+                    note = f"Boundary of {pin.cp_id} has no interior direction."
+                    wedge_seed_inner = None
+                else:
+                    target_unit = centroid / norm
+                    spacing = radius * session.delta_theta_rad
+                    try:
+                        wedge_seed_inner = generate_seeds_by_angle(
+                            unit_ring.tolist(),
+                            target_unit.tolist(),
+                            session.center,
+                            radius,
+                            spacing,
+                            spacing_deg=float(state.wedge_seed_spacing_deg),
+                            enclosed_id=str(pin.cp_id),
+                            enclosed_polarity=str(pin.polarity),
+                        )
+                    except ValueError as exc:
+                        note = f"Seeds rejected: {exc}"
+        if wedge_seed_inner is None:
+            wedge_inner_actor.SetVisibility(False)
+            wedge_seed_actor.SetVisibility(False)
+            state.wedge_seed_status = note
+            return
+        # Inner curve: one closed lifted polyline, drawn just off the sphere
+        # like every other arc, so it never z-fights with the surface.
+        inner = wedge_seed_inner.inner_positions()
+        pts_v, cells_v = vtkPoints(), vtkCellArray()
+        _append_lifted_arc(
+            pts_v,
+            cells_v,
+            np.vstack([inner, inner[:1]]).tolist(),
+            session.center,
+            lift=1.012,
+        )
+        wedge_inner_poly.SetPoints(pts_v)
+        wedge_inner_poly.SetLines(cells_v)
+        wedge_inner_poly.Modified()
+        wedge_inner_actor.SetVisibility(True)
+        seed_pts = vtkPoints()
+        for p in wedge_seed_inner.positions().tolist():
+            seed_pts.InsertNextPoint(p[0], p[1], p[2])
+        wedge_seed_poly.SetPoints(seed_pts)
+        wedge_seed_actor.SetVisibility(seed_pts.GetNumberOfPoints() > 0)
+        status = (
+            f"{wedge_seed_inner.n_seeds} seeds, "
+            f"{float(state.wedge_seed_spacing_deg):g} deg apart, "
+            f"{wedge_seed_inner.offset_distance:.3f} A inside"
+        )
+        if wedge_seed_inner.warnings:
+            status += f" | {len(wedge_seed_inner.warnings)} seed(s) outside boundary"
+        state.wedge_seed_status = status
+
     def select_basin_center(basin_item: dict[str, Any] | None) -> None:
         state.selected_basin_center = basin_item
         # The two selections are one overlay with two ends: naming a maximum shows
@@ -5832,6 +5962,33 @@ def run_sphere_viewer(
             return
         highlight_actor.SetVisibility(False)
         basin_center_actor.SetVisibility(False)
+        render_window.Render()
+        request_view_update()
+
+    @state.change("show_wedge_seeds", "wedge_seed_spacing_deg")
+    def on_wedge_seed_param_change(**kwargs: Any) -> None:
+        """Redraw the seed skeleton when its switch or spacing changes.
+
+        A pure overlay: the seeds are derived from the boundary polyline the
+        last report already carries, so this must not rebuild the pipeline --
+        the same argument that keeps the basin toggles out of ``update_field``.
+        The slider fires per drag tick; generation is a resample plus a capped
+        Laplacian on a few hundred points, cheap enough to keep up.
+        """
+        _emit_wedge_seeds()
+        render_window.Render()
+        request_view_update()
+
+    @state.change("wedge_selection")
+    def on_wedge_selection_change(**kwargs: Any) -> None:
+        """Re-derive the seeds when the pin moves, lands, or is released.
+
+        The seeds belong to the PINNED basin, so every event that changes the
+        pin -- a pick, "Show all", leaving wedge mode -- must redraw them. The
+        emit is a no-op (hide + clear) with no pin, so the release path needs
+        no special case here.
+        """
+        _emit_wedge_seeds()
         render_window.Render()
         request_view_update()
 
@@ -6176,6 +6333,10 @@ def run_sphere_viewer(
         # previous field's overlay off screen is the failure this pattern exists
         # to prevent, and "the rho basins over Shape Index" is the whole feature.
         _emit_boundary_overlay()
+        # The wedge seed skeleton is the seventh overlay: it reads the pinned
+        # selection and the loop report, so a rebuild that leaves the previous
+        # basin's seeds on screen is the failure this pattern exists to prevent.
+        _emit_wedge_seeds()
 
     @state.change(
         "selected_field",
@@ -6296,6 +6457,9 @@ def run_sphere_viewer(
         state.highlighted_cluster_id = None
         highlight_actor.SetVisibility(False)
         basin_center_actor.SetVisibility(False)
+        wedge_inner_actor.SetVisibility(False)
+        wedge_seed_actor.SetVisibility(False)
+        state.wedge_seed_status = ""
         launch_ascent_actor.SetVisibility(False)
         launch_descent_actor.SetVisibility(False)
         launch_unv_ascent_actor.SetVisibility(False)
@@ -7661,6 +7825,39 @@ def run_sphere_viewer(
                                 size="x-small",
                                 variant="outlined",
                             )
+                        # Wedge Step 2: the seed skeleton, scoped to the pinned
+                        # basin. The slider is the operator's knob for "how many
+                        # seeds does the skeleton need" -- spacing by angle, so
+                        # the count follows the boundary's own total turn.
+                        with html.Div(v_if="wedge_selection.cp_id", classes="mt-3"):
+                            v3.VSwitch(
+                                label="Show seed skeleton",
+                                v_model=("show_wedge_seeds",),
+                                density="compact",
+                                color="secondary",
+                            )
+                            with html.Div(v_if="show_wedge_seeds"):
+                                html.Div(
+                                    "Seed spacing: {{ wedge_seed_spacing_deg }} deg",
+                                    classes="text-caption mt-1",
+                                )
+                                v3.VSlider(
+                                    min=2,
+                                    max=30,
+                                    step=0.5,
+                                    v_model=("wedge_seed_spacing_deg",),
+                                    density="compact",
+                                    thumb_label=False,
+                                    color="secondary",
+                                )
+                                v3.VAlert(
+                                    "{{ wedge_seed_status }}",
+                                    type="info",
+                                    variant="tonal",
+                                    density="compact",
+                                    classes="text-caption",
+                                    v_if="wedge_seed_status",
+                                )
 
                 # Atom Selector -- the FIRST control, because which atom to
                 # work with is the operator's first decision. The list is the

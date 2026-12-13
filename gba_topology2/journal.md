@@ -9449,3 +9449,46 @@ Branch lineage (4 commits, linear, fast-forward into `main`; tagged
 
 Next step on a fresh branch from `main`: Step 2 of the wedge plan — seed
 points just inside the selected basin boundary for the 3D gradient tracing.
+
+## 2026-12-13 — Wedge Step 2: the seed skeleton on the pinned basin
+
+`feat/wedge-seed-generation` (from `main` at the consolidation tag). The
+operator's Step 2 spec: a strictly VISUAL wedge — the quantitative numbers
+come from the basin integrals, not from this. Seeds sit one mesh spacing
+INSIDE the pinned basin's boundary (a seed on the boundary is a separatrix
+path, and separatrix paths wrinkle the wedge wall), spaced uniformly by
+ANGLE, and the smoothing that removes the boundary's little wiggles is
+capped so no seed drifts more than half a mesh spacing from its boundary
+point. The deliverable for this step is the visual: seed points, a smooth
+inner curve, and a control for the seed count.
+
+* `wedge_seeds.py`: `smooth_ring_capped()` — Laplacian smoothing, then each
+  point is slerped back toward its origin if it travelled further than
+  `max_displacement` (great-circle travel, so the cap is exact).
+  `generate_seeds_by_angle()` — `n = max(round(total_angle / spacing_rad), 3)`
+  seeds resampled along the ring, offset inward, capped-smoothed; the
+  `inside_ring` audit reports (never raises on) seeds a concavity swallowed.
+  `DEFAULT_SMOOTH_CAP_SPACINGS = 0.5`. 25 new tests (99 in the file).
+* `sphere_viewer.py`: the seed skeleton as the seventh basin overlay. State
+  keys `show_wedge_seeds` / `wedge_seed_spacing_deg` (slider 2–30°, default
+  10°) / `wedge_seed_status`; actors from the existing tube and glyph
+  factories in the `wedge_scene` colours; `_emit_wedge_seeds()` reads the
+  PINNED basin's loop polyline from `_connection_loop_report` (descent for a
+  maximum, ascent for a minimum), converts to unit radials about
+  `session.center`, and calls `generate_seeds_by_angle` with the sphere's own
+  mesh pitch as the spacing. Watched on the two new keys and on
+  `wedge_selection`; refreshed by `_refresh_basin_overlays`; hidden by the
+  analysis-overlay reset.
+
+Design note — the interior direction is the ring's CENTROID, not the
+enclosed CP. The live test on arwen atom 10 caught this: a boundary that
+carries a great-circle connector has arcs whose great circle passes through
+the CP it encloses, and `inward_unit_normals` correctly refuses — the
+interior direction is undefined on such an arc. The centroid of a small
+closed ring is strictly inside it, so it never is.
+
+Live verification (arwen atom 10, E-MIN_MS2 pinned): 39 seeds at 10°, 16 at
+25°, 99 at 4° — the count follows the ring's total turn as designed; the
+inner curve and glyphs render inside the boundary; "Show all" clears the pin
+and the seeds with it; the status line reports the count, spacing, offset,
+and the one seed the inside-test flagged on this concave boundary.

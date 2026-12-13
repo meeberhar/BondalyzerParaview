@@ -35,6 +35,7 @@ from gba_topology2.src.wedge_seeds import (
     SeedSet,
     enclosed_target_unit,
     generate_seeds,
+    generate_seeds_by_angle,
     inside_ring,
     inward_unit_normals,
     offset_ring_inward,
@@ -44,12 +45,14 @@ from gba_topology2.src.wedge_seeds import (
     seed_set_to_dict,
     seeds_from_overlay,
     smooth_ring,
+    smooth_ring_capped,
     unit_arc_lengths,
 )
 
 CENTER = (0.0, 0.0, 0.0)
 RADIUS = 0.5
 SPACING = 0.02
+POLE = (0.0, 0.0, 1.0)
 
 
 def small_circle(colatitude: float, n: int = 12) -> list[tuple[float, float, float]]:
@@ -149,6 +152,31 @@ def _total_turning(ring: list[tuple[float, float, float]] | tuple) -> float:
     fwd = fwd / np.linalg.norm(fwd, axis=1)[:, None]
     dots = np.clip(np.einsum("ij,ij->i", fwd, np.roll(fwd, -1, axis=0)), -1.0, 1.0)
     return float(np.arccos(dots).sum())
+
+
+def wiggly_circle(n: int = 12) -> list[tuple[float, float, float]]:
+    """A small circle whose colatitude alternates +/-3 deg: the test wiggles.
+
+    The operator's worry in one ring: a boundary with little wiggles must not
+    hand its wiggles to the seed ring, and the capped smoother is the answer.
+    """
+    return small_circle_wobbled(math.radians(40), math.radians(3.0), n)
+
+
+def small_circle_wobbled(
+    colatitude: float, wiggle: float, n: int
+) -> list[tuple[float, float, float]]:
+    """Small circle at ``colatitude``, alternating +/- ``wiggle`` per vertex."""
+    return [
+        (
+            math.sin(colatitude + (wiggle if i % 2 else -wiggle))
+            * math.cos(2.0 * math.pi * i / n),
+            math.sin(colatitude + (wiggle if i % 2 else -wiggle))
+            * math.sin(2.0 * math.pi * i / n),
+            math.cos(colatitude + (wiggle if i % 2 else -wiggle)),
+        )
+        for i in range(n)
+    ]
 
 
 # ------------------------------------------------------------------ tangents
@@ -838,3 +866,219 @@ class TestSeedDocument:
         )
         assert s.to_dict()["segment_index"] == 2
         assert s.to_dict()["arc_length"] == pytest.approx(0.25)
+
+
+class TestSmoothRingCapped:
+    """The operator's cap: smooth freely, travel at most the cap."""
+
+    def test_zero_iterations_returns_the_ring_unchanged(self) -> None:
+        ring = small_circle(math.radians(40))
+        out = smooth_ring_capped(
+            ring, max_displacement=0.05, radius=RADIUS, iterations=0
+        )
+        assert np.allclose(np.asarray(out), np.asarray(ring), atol=1e-12)
+
+    def test_travel_never_exceeds_the_cap(self) -> None:
+        ring = np.asarray(small_circle(math.radians(40), n=8))
+        cap = 0.02
+        out = np.asarray(
+            smooth_ring_capped(ring, max_displacement=cap, radius=RADIUS, iterations=30)
+        )
+        travel = (
+            np.arccos(np.clip(np.einsum("ij,ij->i", out, ring), -1.0, 1.0)) * RADIUS
+        )
+        assert float(travel.max()) <= cap + 1e-12
+
+    def test_points_the_smoothing_leaves_alone_stay_put(self) -> None:
+        """A perfect small circle: the cap keeps travel under the cap."""
+        ring = small_circle(math.radians(40), n=24)
+        cap = 0.05
+        out = np.asarray(
+            smooth_ring_capped(ring, max_displacement=cap, radius=RADIUS, iterations=3)
+        )
+        pts = np.asarray(ring)
+        travel = np.arccos(np.clip(np.einsum("ij,ij->i", out, pts), -1.0, 1.0)) * RADIUS
+        assert float(travel.max()) <= cap + 1e-12
+
+    def test_wiggles_are_reduced(self) -> None:
+        """A wiggly ring comes out smoother: the colatitude scatter shrinks."""
+        ring = np.asarray(wiggly_circle())
+        out = np.asarray(
+            smooth_ring_capped(
+                ring, max_displacement=0.05, radius=RADIUS, iterations=10
+            )
+        )
+        scatter_in = float(np.std(np.arccos(np.clip(ring[:, 2], -1.0, 1.0))))
+        scatter_out = float(np.std(np.arccos(np.clip(out[:, 2], -1.0, 1.0))))
+        assert scatter_out < scatter_in
+
+    def test_output_stays_on_the_sphere(self) -> None:
+        ring = wiggly_circle()
+        out = np.asarray(
+            smooth_ring_capped(
+                ring, max_displacement=0.05, radius=RADIUS, iterations=10
+            )
+        )
+        assert np.allclose(np.linalg.norm(out, axis=1), 1.0, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        ("cap", "radius"),
+        [(0.0, RADIUS), (-1.0, RADIUS), (0.05, 0.0), (0.05, -2.0)],
+    )
+    def test_bad_cap_or_radius_rejected(self, cap: float, radius: float) -> None:
+        ring = small_circle(math.radians(40))
+        with pytest.raises(ValueError):
+            smooth_ring_capped(ring, max_displacement=cap, radius=radius)
+
+
+class TestGenerateSeedsByAngle:
+    """Angular spacing: the count follows the ring, not the segmentation."""
+
+    def test_seed_count_follows_the_ring_angle(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        total_deg = math.degrees(float(unit_arc_lengths(ring).sum()))
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
+        )
+        assert ss.n_seeds == max(round(total_deg / 15.0), 3)
+
+    def test_halving_the_spacing_doubles_the_seeds(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        coarse = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=20.0
+        )
+        fine = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=10.0
+        )
+        assert fine.n_seeds == pytest.approx(coarse.n_seeds * 2, abs=1)
+
+    def test_seeds_are_uniformly_spaced_in_angle(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=10.0
+        )
+        inner = np.asarray(ss.inner_unit_points)
+        nxt = np.roll(inner, -1, axis=0)
+        gaps = np.arccos(np.clip(np.einsum("ij,ij->i", inner, nxt), -1.0, 1.0))
+        assert float(gaps.max() / gaps.min()) < 1.05
+
+    def test_every_seed_is_strictly_inside(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=12.0
+        )
+        inner = np.asarray(ss.inner_unit_points)
+        assert bool(inside_ring(ring, POLE, inner).all())
+        assert ss.warnings == ()
+
+    def test_minimum_polarity_seeds_the_cap_it_encloses(self) -> None:
+        """The interior is the SMALL cap about -z when the target is -z."""
+        ring = small_circle(math.radians(140), n=12)
+        south = (0.0, 0.0, -1.0)
+        ss = generate_seeds_by_angle(
+            ring,
+            south,
+            CENTER,
+            RADIUS,
+            SPACING,
+            spacing_deg=12.0,
+            enclosed_polarity="minimum",
+        )
+        inner = np.asarray(ss.inner_unit_points)
+        assert bool(inside_ring(ring, south, inner).all())
+        # The seeds sit in the south polar cap: z < cos(140 deg) for all.
+        assert bool(np.all(inner[:, 2] < math.cos(math.radians(140))))
+
+    def test_smoothing_travel_is_capped(self) -> None:
+        ring = wiggly_circle()
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=8.0
+        )
+        offset = np.asarray(
+            offset_ring_inward(
+                resample_ring(ring, ss.n_seeds), POLE, ss.offset_distance, RADIUS
+            )
+        )
+        inner = np.asarray(ss.inner_unit_points)
+        travel = (
+            np.arccos(np.clip(np.einsum("ij,ij->i", inner, offset), -1.0, 1.0)) * RADIUS
+        )
+        assert float(travel.max()) <= 0.5 * SPACING + 1e-12
+
+    def test_offset_is_one_mesh_spacing(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
+        )
+        assert ss.offset_distance == pytest.approx(SPACING)
+        assert all(s.offset_distance == pytest.approx(SPACING) for s in ss.seeds)
+
+    def test_seeds_land_on_the_sphere(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
+        )
+        pos = ss.positions()
+        norms = np.linalg.norm(pos - np.asarray(CENTER), axis=1)
+        assert np.allclose(norms, RADIUS, atol=1e-9)
+
+    def test_segment_fields_collapse_to_one_segment(self) -> None:
+        """Angular spacing has no segments; the schema fields stay honest."""
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
+        )
+        assert ss.n_segments == 1
+        assert ss.n_seeds_per_segment == ss.n_seeds
+        assert {s.segment_index for s in ss.seeds} == {0}
+        assert [s.index_in_segment for s in ss.seeds] == list(range(ss.n_seeds))
+
+    def test_arc_lengths_increase_along_the_ring(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
+        )
+        arcs = [s.arc_length for s in ss.seeds]
+        assert arcs == sorted(arcs)
+
+    def test_deterministic(self) -> None:
+        ring = wiggly_circle()
+        a = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=9.0
+        )
+        b = generate_seeds_by_angle(
+            ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=9.0
+        )
+        assert a.inner_unit_points == b.inner_unit_points
+
+    def test_document_round_trip(self) -> None:
+        ring = small_circle(math.radians(40), n=12)
+        ss = generate_seeds_by_angle(
+            ring,
+            POLE,
+            CENTER,
+            RADIUS,
+            SPACING,
+            spacing_deg=15.0,
+            enclosed_id="E-MAX_MC5",
+        )
+        back = seed_set_from_dict(seed_set_to_dict(ss))
+        assert back.enclosed_id == "E-MAX_MC5"
+        assert back.inner_unit_points == ss.inner_unit_points
+        assert back.n_seeds == ss.n_seeds
+
+    @pytest.mark.parametrize("spacing_deg", [0.0, -5.0, 121.0, 360.0])
+    def test_bad_spacing_deg_rejected(self, spacing_deg: float) -> None:
+        ring = small_circle(math.radians(40))
+        with pytest.raises(ValueError):
+            generate_seeds_by_angle(
+                ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=spacing_deg
+            )
+
+    def test_tiny_ring_rejects_the_offset(self) -> None:
+        """A ring shorter than the offset would carry seeds past the far side."""
+        ring = small_circle(math.radians(0.05), n=6)
+        with pytest.raises(ValueError, match="far side"):
+            generate_seeds_by_angle(
+                ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
+            )
