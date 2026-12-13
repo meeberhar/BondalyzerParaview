@@ -54,6 +54,7 @@ from gba_topology2.src.locator_workflow import (
     select_wedge_for_viewing,
     wedge_display_for_selection,
     wedge_panel_v_if,
+    wedge_pin_for_selection,
     wedge_status_message,
 )
 
@@ -741,3 +742,187 @@ def test_a_selection_without_a_polarity_is_not_a_selection() -> None:
     assert not WedgeSelection(cp_id="E-MAX_MC5").has_selection
     assert not WedgeSelection(polarity="maximum").has_selection
     assert WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum").has_selection
+
+
+# --- the wedge pin -----------------------------------------------------------
+#
+# The operator's rule for wedge mode: an isolated boundary is PERMANENT. The
+# highlighted critical point is the transient half of a pick (it retires on the
+# next click or when the cursor moves); the boundary is the permanent half and
+# the only way to release it is "Show all". Mechanically the pin IS the wedge
+# selection: the refined-boundary emit draws from it, not from the scene's
+# click selection, so clearing the scene selection cannot erase the boundary.
+
+
+def test_the_pin_is_the_selected_basin_for_its_own_polarity() -> None:
+    """A pinned maximum drives the maximum family's boundary emit."""
+    sel = WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum")
+    assert wedge_pin_for_selection(sel, "maximum") == "E-MAX_MC5"
+    assert wedge_pin_for_selection(sel, "minimum") is None
+
+
+def test_the_pin_is_the_selected_minimum_for_its_own_polarity() -> None:
+    """A pinned minimum drives the minimum family, not the maximum family."""
+    sel = WedgeSelection(cp_id="MIN_7", polarity="minimum")
+    assert wedge_pin_for_selection(sel, "minimum") == "MIN_7"
+    assert wedge_pin_for_selection(sel, "maximum") is None
+
+
+def test_nothing_is_pinned_before_a_pick() -> None:
+    """Armed, rejected, and empty selections pin no basin."""
+    assert wedge_pin_for_selection(WedgeSelection(), "maximum") is None
+    assert wedge_pin_for_selection(WedgeSelection(armed=True), "maximum") is None
+    assert wedge_pin_for_selection(WedgeSelection(rejected="X"), "maximum") is None
+
+
+def test_a_rejected_pick_keeps_the_pinned_basin() -> None:
+    """A mis-click while re-armed must not erase the boundary on screen.
+
+    After isolating a basin the operator re-arms to look for another; a click
+    that hits a saddle (or nothing) is a miss, and the pinned basin stays
+    selected. Only a successful pick replaces the pin.
+    """
+    pinned = WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum")
+    miss = select_wedge_for_viewing(None, armed=True, previous=pinned)
+    assert miss.cp_id == "E-MAX_MC5"
+    assert miss.polarity == "maximum"
+    assert not miss.armed
+    assert miss.rejected == "Nothing"
+    assert wedge_pin_for_selection(miss, "maximum") == "E-MAX_MC5"
+
+    saddle = select_wedge_for_viewing(
+        _eff_cp("E-SAD_MC1", "saddle"), armed=True, previous=pinned
+    )
+    assert saddle.cp_id == "E-MAX_MC5"
+    assert saddle.rejected == "E-SAD_MC1"
+
+
+def test_a_successful_pick_replaces_the_pin() -> None:
+    """Clicking a new extremum moves the pin to the new basin."""
+    pinned = WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum")
+    sel = select_wedge_for_viewing(_raw_cp(7, "minimum"), armed=True, previous=pinned)
+    assert sel.cp_id == "MIN_7"
+    assert sel.polarity == "minimum"
+    assert wedge_pin_for_selection(sel, "minimum") == "MIN_7"
+    assert wedge_pin_for_selection(sel, "maximum") is None
+
+
+def test_a_rejection_is_reported_even_while_a_basin_is_pinned() -> None:
+    """The status line must explain the miss, not restate the pinned basin."""
+    msg = wedge_status_message(
+        WedgeSelection(cp_id="E-MAX_MC5", polarity="maximum", rejected="Nothing")
+    )
+    assert msg == PICK_REJECTED_MESSAGE.format(what="Nothing")
+
+
+def test_the_selected_message_says_the_boundary_stays() -> None:
+    """The panel promises persistence, matching the pin's behaviour."""
+    assert "stays" in PICK_SELECTED_MESSAGE.lower()
+
+
+def test_the_boundary_emit_draws_from_the_pin() -> None:
+    """The refined-boundary emit consults the pin before the scene selection.
+
+    This is the whole mechanism: the scene's click selection is cleared by the
+    next click (that is the highlight retiring), and if the emit read only the
+    scene selection the boundary would vanish with it. Reading the pin first
+    makes the boundary permanent until "Show all" clears the pin.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    tree = ast.parse(source)
+    emit = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_emit_refined_connections"
+    )
+    body = ast.unparse(emit)
+    assert "wedge_pin_for_selection" in body
+    assert "state.wedge_selection" in body
+    # The pin feeds the selected-id slots of the boundary switches.
+    assert "pin_max" in body and "pin_min" in body
+
+
+def test_show_all_releases_the_pin() -> None:
+    """ "Show all" clears the wedge selection, which is the pin.
+
+    The operator's rule: the pinned boundary's ONLY release is "Show all".
+    The handler already cleared the selection for the highlight switches; this
+    test pins that it keeps doing so.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    tree = ast.parse(source)
+    handler = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "show_all_wedge_boundaries"
+    )
+    body = ast.unparse(handler)
+    assert "state.wedge_selection = WedgeSelection().to_dict()" in body
+
+
+def test_leaving_wedge_mode_releases_the_pin() -> None:
+    """The pin must not leak into basin mode.
+
+    The pin overrides the scene selection in the boundary emit; if it survived
+    a mode switch, basin mode's "selected" boundary switches would draw the
+    stale wedge's boundary no matter what the operator clicked there.
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    tree = ast.parse(source)
+    handler = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "on_locator_mode_change"
+    )
+    body = ast.unparse(handler)
+    assert "state.wedge_selection = WedgeSelection().to_dict()" in body
+
+
+def test_the_viewport_clears_the_highlight_on_mouse_move() -> None:
+    """Moving the cursor retires the highlight glyph, in wedge mode only.
+
+    The operator asked for the highlighted critical point to disappear "with
+    the next click or by moving the cursor". The click path already clears it;
+    this pins the mousemove wiring: the viewport div carries
+    ``v_on_mousemove`` to the handler that hides the glyph actors (and the
+    handler is a no-op outside wedge mode, so basin mode is untouched).
+    """
+    import ast
+    import inspect
+    import pathlib
+
+    import gba_topology2.src.sphere_viewer as sv
+
+    source = pathlib.Path(str(inspect.getfile(sv))).read_text()
+    assert "v_on_mousemove=ctrl.clear_wedge_highlight" in source
+
+    tree = ast.parse(source)
+    handler = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "clear_wedge_highlight"
+    )
+    body = ast.unparse(handler)
+    assert "is_wedge_mode(state.locator_mode)" in body
+    assert "highlight_actor.SetVisibility(False)" in body
+    assert "basin_center_actor.SetVisibility(False)" in body

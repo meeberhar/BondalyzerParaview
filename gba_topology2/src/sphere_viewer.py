@@ -205,6 +205,7 @@ from gba_topology2.src.locator_workflow import (
     select_wedge_for_viewing,
     wedge_display_for_selection,
     wedge_panel_v_if,
+    wedge_pin_for_selection,
     wedge_status_message,
 )
 from gba_topology2.src.locator_workflow import (
@@ -5584,6 +5585,15 @@ def run_sphere_viewer(
         """
         # Accumulated across both polarities: one gold actor, two groups.
         fb_pts, fb_cells = vtkPoints(), vtkCellArray()
+        # VIEW WEDGE: the wedge pin. A basin isolated in wedge mode is the
+        # wedge viewer's working image, not a transient highlight, so its
+        # refined boundary is drawn from the PINNED extremum and survives every
+        # later click; the scene selection is free to move underneath it. With
+        # no pin (basin mode, or after "Show all") the emit falls back to the
+        # viewer's own selection, exactly as before.
+        wedge_pin = WedgeSelection.from_dict(state.wedge_selection)
+        pin_max = wedge_pin_for_selection(wedge_pin, "maximum")
+        pin_min = wedge_pin_for_selection(wedge_pin, "minimum")
         for kind, poly, actor, all_key, sel_key, sel_id, l2_key in (
             (
                 "descent",
@@ -5591,7 +5601,7 @@ def run_sphere_viewer(
                 refine_max_actor,
                 "refine_max_boundary",
                 "show_refined_for_selected_maximum",
-                state.selected_maximum_id,
+                pin_max or state.selected_maximum_id,
                 "refine_max_boundary_l2",
             ),
             (
@@ -5600,7 +5610,7 @@ def run_sphere_viewer(
                 refine_min_actor,
                 "refine_min_boundary",
                 "show_refined_for_selected_minimum",
-                state.selected_minimum_id,
+                pin_min or state.selected_minimum_id,
                 "refine_min_boundary_l2",
             ),
         ):
@@ -5774,7 +5784,10 @@ def run_sphere_viewer(
         if not armed:
             return
         selection = select_wedge_for_viewing(
-            picked_row, mode=state.locator_mode, armed=armed
+            picked_row,
+            mode=state.locator_mode,
+            armed=armed,
+            previous=WedgeSelection.from_dict(state.wedge_selection),
         )
         state.wedge_selection = selection.to_dict()
         state.wedge_status = wedge_status_message(selection)
@@ -5797,6 +5810,30 @@ def run_sphere_viewer(
         )
         state.wedge_selection = selection.to_dict()
         state.wedge_status = wedge_status_message(selection)
+
+    @ctrl.add("clear_wedge_highlight")
+    def clear_wedge_highlight() -> None:
+        """Fade the click highlight as the cursor moves, in wedge mode only.
+
+        The operator's rule for wedge mode: the highlighted critical point is
+        the transient half of a pick -- it says "this is what your click hit"
+        -- and the boundary is the permanent half. Moving the cursor retires
+        the glyph. The boundary is untouched because it is drawn from the wedge
+        PIN (see :func:`wedge_pin_for_selection`), not from the scene
+        selection, so hiding the glyph cannot take it with it.
+
+        Basin mode is left exactly as it was: there the glyph marks the row
+        the tables are showing, and a mousemove that hid it would desync the
+        scene from the drawer.
+        """
+        if not is_wedge_mode(state.locator_mode):
+            return
+        if not (highlight_actor.GetVisibility() or basin_center_actor.GetVisibility()):
+            return
+        highlight_actor.SetVisibility(False)
+        basin_center_actor.SetVisibility(False)
+        render_window.Render()
+        request_view_update()
 
     def _snapshot_wedge_handoff() -> dict[str, bool]:
         """Capture the boundary switches as the basin locator left them.
@@ -5868,6 +5905,11 @@ def run_sphere_viewer(
         else:
             _restore_wedge_handoff()
             wedge_handoff = None
+            # The wedge pin is wedge-mode furniture: it rewrites the refined
+            # emit's target, so a selection that survived into basin mode
+            # would keep drawing the wedge's boundary over the locator's own
+            # "show for selected" behaviour. "Show all" clears it the same way.
+            state.wedge_selection = WedgeSelection().to_dict()
         state.wedge_status = wedge_status_message(
             WedgeSelection.from_dict(state.wedge_selection)
         )
@@ -7576,7 +7618,8 @@ def run_sphere_viewer(
                             )
                             html.Span("View Wedge")
                         v3.VCardSubtitle(
-                            "Pick a basin; only its refined boundary is shown for wedge tracing"
+                            "Pick a basin; its refined boundary stays on screen "
+                            "until Show all"
                         )
                     v3.VDivider()
                     with v3.VCardText(classes="pt-3 pb-2"):
@@ -10615,6 +10658,11 @@ def run_sphere_viewer(
                     ctrl.on_scene_click,
                     "[$event.offsetX, $event.offsetY, $event.currentTarget.clientWidth, $event.currentTarget.clientHeight]",
                 ),
+                # VIEW WEDGE: moving the cursor retires the click highlight
+                # (the glyph is transient, the boundary is pinned). The handler
+                # is a no-op outside wedge mode and when nothing is highlighted,
+                # so basin-mode mousemoves cost nothing.
+                v_on_mousemove=ctrl.clear_wedge_highlight,
             ):
                 view = VtkRemoteView(render_window, interactive_ratio=1.0)
                 ctrl.view_update = view.update

@@ -35,7 +35,10 @@ rewrites the boundary switches, so the viewer snapshots them at mode entry and
 restores the snapshot on "Show all" and on leaving wedge mode -- the basin
 locator's own switches are exactly as the operator left them. Inside wedge mode
 the display rule is the refined boundary and nothing else: no basin rings, no
-Step 3 connection loops.
+Step 3 connection loops. And the isolated boundary is PINNED, not a transient
+highlight: it survives every later click (the scene selection is free to move,
+the wedge boundary is not) and is released only by "Show all" -- see
+:func:`wedge_pin_for_selection`.
 
 Purity contract
 ---------------
@@ -78,6 +81,7 @@ __all__ = [
     "select_wedge_for_viewing",
     "wedge_display_for_selection",
     "wedge_panel_v_if",
+    "wedge_pin_for_selection",
     "wedge_status_message",
 ]
 
@@ -118,8 +122,8 @@ PICK_ARMED_MESSAGE = "Click a maximum (or minimum) in the 3D view to select its 
 #: The wedge panel's message after a successful pick. ``{label}`` and
 #: ``{polarity}`` are filled by :func:`wedge_status_message`.
 PICK_SELECTED_MESSAGE = (
-    "Wedge basin selected: {label} ({polarity}). Its refined boundary is "
-    "isolated; press Show all to bring back the full set."
+    "Wedge basin selected: {label} ({polarity}). Its refined boundary stays "
+    "on screen; press Show all to bring back the full set."
 )
 
 #: The wedge panel's message when the click landed on something with no basin.
@@ -354,6 +358,7 @@ def select_wedge_for_viewing(
     cp: Mapping[str, Any] | None,
     mode: Any = MODE_VIEW_WEDGE,
     armed: bool = True,
+    previous: WedgeSelection | None = None,
 ) -> WedgeSelection:
     """Decide what a click in the wedge panel's pick mode selects.
 
@@ -363,22 +368,35 @@ def select_wedge_for_viewing(
     selection that changes nothing, so an unarmed click in wedge mode cannot
     silently redraw the operator's basin.
 
+    A pick that selects nothing (background, saddle) carries the ``previous``
+    selection's basin forward: the isolated boundary is PINNED and is released
+    only by "Show all", so a mis-click while re-arming must not erase the
+    wedge the operator is working on.
+
     Args:
         cp: The CP row nearest the click, or ``None`` when the click hit no CP.
         mode: The current workflow mode.
         armed: Whether "Isolate wedge to be viewed" is armed.
+        previous: The selection before this click, whose basin survives a
+            rejected pick.
 
     Returns:
         The new :class:`WedgeSelection`. ``cp_id`` is ``None`` when the click
-        selected nothing; ``rejected`` names the thing that has no basin.
+        selected nothing and nothing was pinned before; ``rejected`` names the
+        thing that has no basin.
     """
+    pinned = (previous.cp_id, previous.polarity) if previous else (None, None)
     if not is_wedge_mode(mode) or not armed:
         return WedgeSelection(armed=bool(armed))
     if cp is None:
-        return WedgeSelection(armed=False, rejected="Nothing")
+        return WedgeSelection(
+            cp_id=pinned[0], polarity=pinned[1], armed=False, rejected="Nothing"
+        )
     polarity = polarity_of(cp)
     if polarity is None:
-        return WedgeSelection(armed=False, rejected=cp_label(cp))
+        return WedgeSelection(
+            cp_id=pinned[0], polarity=pinned[1], armed=False, rejected=cp_label(cp)
+        )
     return WedgeSelection(
         cp_id=cp_label(cp),
         polarity=polarity,
@@ -500,8 +518,38 @@ def wedge_display_for_selection(polarity: str | None) -> dict[str, bool]:
     return switches
 
 
+def wedge_pin_for_selection(selection: WedgeSelection, polarity: str) -> str | None:
+    """The extremum whose refined boundary wedge mode KEEPS on screen.
+
+    Isolation is not a transient highlight: the selected boundary IS the wedge
+    viewer's working image, and it must survive every later click -- clicking
+    the background (which clears the scene selection), inspecting a CP,
+    selecting a saddle. The wedge selection is the pin, and it is released
+    only by "Show all" (and by leaving wedge mode), so the refined-boundary
+    emit draws the PINNED extremum's boundary whenever a pin exists, and the
+    scene's own selection the rest of the time.
+
+    Args:
+        selection: The current wedge selection.
+        polarity: Which polarity's refined emit is asking (``"maximum"`` for
+            the descent group, ``"minimum"`` for the ascent group).
+
+    Returns:
+        The pinned extremum's id when a basin of that polarity is selected,
+        else ``None`` -- meaning "no pin, use the viewer's own selection".
+    """
+    if selection.has_selection and selection.polarity == polarity:
+        return selection.cp_id
+    return None
+
+
 def wedge_status_message(selection: WedgeSelection) -> str:
     """The sentence the wedge panel shows for a selection.
+
+    A rejection is reported FIRST: while a basin is pinned, a mis-click on a
+    saddle must say why the scene did not change, not silently restate the
+    pinned basin. A successful pick carries ``rejected == ""``, so it falls
+    through to the selection message.
 
     Args:
         selection: The current wedge selection.
@@ -509,12 +557,12 @@ def wedge_status_message(selection: WedgeSelection) -> str:
     Returns:
         One of the ``PICK_*`` messages, formatted.
     """
+    if selection.rejected:
+        return PICK_REJECTED_MESSAGE.format(what=selection.rejected)
     if selection.has_selection:
         return PICK_SELECTED_MESSAGE.format(
             label=selection.cp_id, polarity=selection.polarity
         )
-    if selection.rejected:
-        return PICK_REJECTED_MESSAGE.format(what=selection.rejected)
     if selection.armed:
         return PICK_ARMED_MESSAGE
     return PICK_IDLE_MESSAGE

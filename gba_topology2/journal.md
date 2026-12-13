@@ -9371,3 +9371,63 @@ RESTORE, RESTORE.
   because the cluster check wins everywhere.
 - Suite: **1870 passed, 7 skipped** (excluding
   `tests/test_sphere_viewer_basin_groups.py`, the in-flight repair).
+
+## 2026-12-13 — The isolated wedge boundary is pinned until "Show all"
+
+### Request
+
+The operator refined the wedge-mode rule: when a basin is isolated by clicking
+its extremum, the boundary must become **permanent** in the display. The
+highlighted critical point is transient — it retires with the next click or by
+moving the cursor — but the boundary stays. The only way to make it disappear
+is "Show all", which brings back the full handed-over set.
+
+### Design: the pin IS the wedge selection
+
+The refined-boundary emit (`_emit_refined_connections`) used to read the
+scene's click selection (`state.selected_maximum_id` /
+`selected_minimum_id`) for its "for selected" switch. The scene selection is
+cleared by every background click (that is the highlight retiring), so the
+boundary vanished with it. The fix introduces the **wedge pin**: the emit draws
+from `state.wedge_selection` — the wedge picker's own state — which nothing
+clears except "Show all" and leaving wedge mode.
+
+* `locator_workflow.wedge_pin_for_selection(selection, polarity)` returns the
+  pinned id only when the selection's polarity matches the emit's family
+  (descent→maximum, ascent→minimum), so a maximum pin never hijacks the
+  minimum emit and vice versa.
+* `select_wedge_for_viewing(..., previous=...)` carries the pinned id through
+  a REJECTED pick (a mis-click on a saddle or on nothing while re-armed), so a
+  miss cannot erase the boundary; a successful pick replaces the pin.
+* `wedge_status_message` reports a rejection FIRST: while a basin is pinned, a
+  mis-click must say why the scene did not change, not silently restate the
+  pinned basin.
+* `show_all_wedge_boundaries` already cleared `wedge_selection` — that clear
+  IS the pin release, and it is the only one in the click paths.
+* `on_locator_mode_change` clears the pin on wedge-mode exit so it cannot leak
+  into basin mode, where the pin would hijack the "selected" boundary switches.
+
+### Mouse-move highlight clearing
+
+The operator asked for the glyph to retire "with the next click **or by moving
+the cursor**". The click path already cleared it. Added
+`clear_wedge_highlight`, wired to the viewport div's `v_on_mousemove`: in wedge
+mode it hides `highlight_actor`/`basin_center_actor` and re-renders. It is a
+no-op outside wedge mode and when nothing is highlighted, so basin mode is
+untouched and idle mousemoves cost nothing. The boundary is untouched because
+it is drawn from the pin, not from the actors.
+
+### Validation
+
+* 11 new tests in `tests/test_locator_workflow.py` (pin polarity gating,
+  rejected-pick pin survival, successful-pick replacement, rejection message
+  precedence, "stays" wording, AST pins for the emit reading the pin, "Show
+  all" and mode-exit releasing the pin, and the `v_on_mousemove` wiring).
+* Suite: **1881 passed, 7 skipped** (excluding
+  `tests/test_sphere_viewer_basin_groups.py`, the in-flight repair).
+  `ruff check` / `mypy` clean on the changed files.
+* Live browser check (arwen atom 10, the operator's params snapshot): isolate
+  E-MAX_MC5 → boundary alone; background click → glyph clears, boundary
+  remains; mousemove after a pick → handler fires with the glyph visible
+  (`hl=1 bc=1` in the probe log) and the scene updates; "Show all" → pin
+  cleared, full handed-over set restored.
