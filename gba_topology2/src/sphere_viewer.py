@@ -135,7 +135,9 @@ from gba_topology2.src.catastrophe_classifier import (
 # name for the Step 3 connector table, and a later import would silently shadow
 # whichever came first.
 from gba_topology2.src.connection_loops import (
+    ConnectionLoops,
     ConnectionReport,
+    LoopCompletion,
     check_connections,
     connection_coverage,
     connection_edges,
@@ -623,6 +625,55 @@ def refine_switch_keys(kind: str) -> tuple[str, str]:
     """
     side = REFINE_SWITCH_SIDES[kind]
     return f"refine_{side}_boundary", f"refine_{side}_boundary_l2"
+
+
+def chain_refined_boundary(
+    node_ids: Sequence[str],
+    edge_ids: Sequence[str],
+    curves: Sequence[tuple[str, str, str, Sequence[Sequence[float]]]],
+) -> list[Sequence[float]]:
+    """Concatenate the refined curves of a ring into one closed polyline.
+
+    A Step 3 ring is chained from connections by id, and the Step 4 refinement
+    replaces each connection's great circle with the path the field carried.
+    The ring's ``edge_ids[i]`` runs ``node_ids[i] -> node_ids[(i+1) % n]`` and
+    each refined curve is stored SADDLE-FIRST, so a step that leaves a node
+    which is a curve's ENDPOINT traverses the curve backwards -- the same rule
+    :func:`connection_loops._walk_points` applies to the Step 3 arcs. This is
+    what lets a viewer draw (or seed from) the boundary the refinement produced
+    instead of the ring it replaced.
+
+    Args:
+        node_ids: The ring's nodes in traversal order, first node not repeated.
+        edge_ids: The ring's connections, ``edge_ids[i]`` from ``node_ids[i]``.
+        curves: ``(label, saddle_id, target_id, points)`` per refined
+            connection; ``points`` is the world-frame polyline, saddle first.
+            A label with no curve (a synthetic chord, a refused trace with no
+            points) is skipped, which leaves the ring open exactly where the
+            refinement is silent.
+
+    Returns:
+        The concatenated world-frame polyline, endpoints NOT repeated; empty
+        when no curve matched.
+    """
+    by_label = {label: (saddle, target, pts) for label, saddle, target, pts in curves}
+    out: list[Sequence[float]] = []
+    n = len(node_ids)
+    if n < 3:
+        return out
+    for i, label in enumerate(edge_ids):
+        found = by_label.get(label)
+        if found is None:
+            continue
+        saddle, target, pts = found
+        if len(pts) < 2:
+            continue
+        src, dst = node_ids[i % n], node_ids[(i + 1) % n]
+        step = list(pts)
+        if saddle == dst and target == src:
+            step.reverse()
+        out.extend(step if not out else step[1:])
+    return out
 
 
 def resolve_export_level(l1_on: bool, l2_on: bool) -> int:
@@ -5734,8 +5785,19 @@ def run_sphere_viewer(
         The ring comes from the same report the refined emit reads: a maximum's
         boundary is a DESCENT loop, a minimum's an ASCENT one, and the loop
         that encloses the pinned CP is the boundary. Its ``points`` are the
-        closed world-frame polyline (first point repeated), which is exactly
-        the "endpoints repeated" form ``generate_seeds_by_angle`` wants.
+        world-frame polyline with the closing arc implied (last point joins
+        the first), the convention ``generate_seeds_by_angle`` takes.
+
+        The seeds are generated from the boundary the operator SEES, not from
+        the Step 3 ring: where the refinement (level 1, and level 2 when that
+        switch is on) has replaced a ring segment with a traced or smoothed
+        curve, the seed ring follows the curve. Seeding from the raw ring is
+        what displaced one section of the skeleton by many mesh spacings on
+        arwen MAX_784 -- the field-traced boundary curves away from the ring
+        there, and the seeds kept the old line. The chain below rebuilds the
+        drawn boundary from the same per-connection curves
+        :meth:`_emit_refined_connections` draws, in the ring's walk order; a
+        boundary with no refined curves at all falls back to the ring.
 
         Everything is conditional on the pin: no pin, no seeds. A pin whose
         loop has no polyline (the report carries no arc points) leaves the
@@ -5753,7 +5815,9 @@ def run_sphere_viewer(
             kind = "descent" if pin.polarity == "maximum" else "ascent"
             report = _connection_loop_report(kind)
             loops = report.drawable if report is not None else None
-            ring = next(
+            # A completed ring is the pin's boundary too, and the refined emit
+            # draws it, so the seed chain must be able to walk it.
+            boundary: ConnectionLoops | LoopCompletion | None = next(
                 (
                     loop
                     for loop in (loops.loops if loops is not None else ())
@@ -5761,11 +5825,72 @@ def run_sphere_viewer(
                 ),
                 None,
             )
-            if ring is None:
+            if boundary is None and loops is not None:
+                boundary = next(
+                    (
+                        c
+                        for c in loops.completions
+                        if c.enclosed_id == pin.cp_id and len(c.points) > 3
+                    ),
+                    None,
+                )
+            if boundary is None:
                 note = f"No boundary polyline for {pin.cp_id}."
             else:
                 center = np.asarray(session.center, dtype=np.float64)
-                pts = np.asarray(ring.points, dtype=np.float64)
+
+                def _seed_boundary_points(
+                    seed_kind: str,
+                    nodes: Sequence[str],
+                    edges: Sequence[str],
+                    fallback: Any,
+                ) -> Sequence[Sequence[float]]:
+                    """The boundary polyline the operator SEES for this pin.
+
+                    The refined curves are built exactly as
+                    :meth:`_emit_refined_connections` builds them -- level 2
+                    when its switch is on (connector segments keeping their
+                    level-1 points), level 1 otherwise -- and chained through
+                    the ring's nodes. When the refinement has produced nothing
+                    (no vertex table, no field inputs) the Step 3 ring's own
+                    polyline is the boundary on screen, so it seeds the ring.
+                    """
+                    refined = _refined_connections(seed_kind)
+                    if not refined:
+                        return list(fallback.points)
+                    _, l2_key = refine_switch_keys(seed_kind)
+                    if bool(getattr(state, l2_key)):
+                        smoothed = _smoothed_connections(seed_kind, refined)
+                        curves_src: Sequence[Sequence[Sequence[float]]] = [
+                            to_global_array(
+                                s.path_unit * session.sphere_radius, session.center
+                            ).tolist()
+                            for s in smoothed
+                        ]
+                        curves_src = [
+                            c.points
+                            if boundary_segment_source(c) == SEGMENT_CONNECTOR
+                            else pt
+                            for c, pt in zip(refined, curves_src)
+                        ]
+                    else:
+                        curves_src = [c.points for c in refined]
+                    chained = chain_refined_boundary(
+                        nodes,
+                        edges,
+                        [
+                            (c.label, c.saddle_id, c.target_id, pts)
+                            for c, pts in zip(refined, curves_src)
+                        ],
+                    )
+                    return chained if len(chained) > 3 else list(fallback.points)
+
+                pts = np.asarray(
+                    _seed_boundary_points(
+                        kind, boundary.node_ids, boundary.edge_ids, boundary
+                    ),
+                    dtype=np.float64,
+                )
                 local = pts - center
                 radius = session.sphere_radius
                 unit_ring = local / np.linalg.norm(local, axis=1)[:, None]

@@ -9492,3 +9492,41 @@ Live verification (arwen atom 10, E-MIN_MS2 pinned): 39 seeds at 10°, 16 at
 inner curve and glyphs render inside the boundary; "Show all" clears the pin
 and the seeds with it; the status line reports the count, spacing, offset,
 and the one seed the inside-test flagged on this concave boundary.
+
+---
+
+## 2026-12-13 — Wedge Step 2 fix: seeds follow the boundary the operator SEES
+
+**Reported defect (arwen atom 10, basin MAX_784).** One section of the seed
+skeleton — between saddle MC8 and minimum MC2 — sat far outside the displayed
+basin boundary, much more than one mesh spacing.
+
+**Diagnosis.** `_emit_wedge_seeds` built the seed ring from the Step 3 loop
+polyline (`loop.points`), but the screen shows the Step 4 REFINED boundary:
+this snapshot runs with `refine_max_boundary_l2` on, and the field-traced,
+level-2-smoothed curve replaces the ring wherever the great circle was a
+poor separatrix. Temporary instrumentation on the live probe measured the
+gap: seed→drawn-boundary max 7.9 spacings (mean 2.7), and the ring itself
+deviated from the drawn curve by 6.9 spacings — the displaced section was
+exactly where the two disagree.
+
+**Fix.** `chain_refined_boundary()` (module level in `sphere_viewer.py`,
+unit-tested in `tests/test_sphere_viewer_seed_actors.py`) concatenates the
+per-connection refined curves into one closed polyline in the ring's walk
+order. Curves are stored saddle-first, so a step that leaves a node which
+is a curve's ENDPOINT traverses it backwards — the same rule
+`connection_loops._walk_points` applies to the Step 3 arcs, and the reason
+the chain takes `node_ids` and matches `(saddle, target)` per step.
+`_emit_wedge_seeds` now builds its `unit_points` from the same curves
+`_emit_refined_connections` draws: level 2 when its switch is on (connector
+segments keep their level-1 points), level 1 otherwise, and the Step 3 ring
+only when the refinement has produced nothing. A completed ring
+(`LoopCompletion`) is accepted as the pin's boundary too, matching what the
+refined emit draws.
+
+**Verification (live, arwen atom 10, MAX_784 pinned, l2 on).** The seed
+boundary now deviates from the Step 3 ring by up to 15.2° (16.5 spacings) —
+the fix is doing real work on the reported section — while seeds hug the
+boundary they were built from within 1.5 spacings (offset 1.0 + cap 0.5,
+exactly by design). 35 seeds at 10°, 14 at 25°; the slider path is
+unchanged. Gates: ruff/mypy clean, full suite 1911 passed / 7 skipped.

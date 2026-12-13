@@ -70,3 +70,62 @@ def test_each_call_returns_an_independent_pipeline() -> None:
     assert poly_a is not poly_b
     assert actor_a is not actor_b
     assert renderer.GetActors().GetNumberOfItems() == 2
+
+
+def test_chain_refined_boundary_walks_ring_order() -> None:
+    """Curves are saddle-first; a step leaving a curve's ENDPOINT reverses it.
+
+    The ring 0 -> 1 -> 2 -> 0 is chained from three curves. Two are stored in
+    walk direction (saddle == src) and one backwards (saddle == dst), which is
+    the convention ``_walk_points`` uses for the Step 3 arcs: the chain must
+    reverse that curve to stay continuous.
+    """
+    from gba_topology2.src.sphere_viewer import chain_refined_boundary
+
+    curves = [
+        ("S1[0]", "S1", "T1", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        ("S2[0]", "T1", "S2", [[0.0, 1.0, 0.0], [0.1, 0.9, 0.0]]),  # stored T1->S2
+        ("S3[0]", "S3", "S2", [[-1.0, 0.0, 0.0], [0.1, 0.9, 0.0]]),  # stored S3->S2
+    ]
+    # The ring is the node walk; edge i joins node i to node i+1 (cyclically).
+    nodes = ["S1", "T1", "S2", "S3"]
+    edges = ["S1[0]", "S2[0]", "S3[0]"]
+    # Steps: S1->T1 (curve stored S1-first: forward), T1->S2 (stored T1-first:
+    # forward), S2->S3 (stored S3-first: REVERSED to stay continuous). Each
+    # curve after the first shares its first point with the walk so far, and
+    # the chain drops that duplicate -- the same rule _walk_points applies.
+    out = chain_refined_boundary(nodes, edges, curves)
+    assert out == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.1, 0.9, 0.0], [-1.0, 0.0, 0.0]]
+
+
+def test_chain_refined_boundary_reverses_backwards_curve() -> None:
+    """A curve whose saddle is the step's DESTINATION is traversed backwards."""
+    from gba_topology2.src.sphere_viewer import chain_refined_boundary
+
+    curves = [("S1[0]", "S1", "T0", [[1.0, 0.0, 0.0], [0.5, 0.5, 0.0]])]
+    out = chain_refined_boundary(["T0", "S1", "X"], ["S1[0]"], curves)
+    assert out == [[0.5, 0.5, 0.0], [1.0, 0.0, 0.0]]
+
+
+def test_chain_refined_boundary_skips_missing_and_short() -> None:
+    """A synthetic chord (no curve) and a 1-point curve leave gaps, not crashes."""
+    from gba_topology2.src.sphere_viewer import chain_refined_boundary
+
+    curves = [
+        ("S1[0]", "S1", "T0", [[1.0, 0.0, 0.0], [0.9, 0.1, 0.0]]),
+        ("S2[0]", "S2", "T1", [[0.0, 1.0, 0.0]]),  # too short
+    ]
+    nodes = ["S1", "T0", "S2", "T1"]
+    edges = ["S1[0]", "chord:T0->S2", "S2[0]"]
+    out = chain_refined_boundary(nodes, edges, curves)
+    assert out == [[1.0, 0.0, 0.0], [0.9, 0.1, 0.0]]
+
+
+def test_chain_refined_boundary_empty_inputs() -> None:
+    """Degenerate rings (fewer than 3 nodes) chain to nothing."""
+    from gba_topology2.src.sphere_viewer import chain_refined_boundary
+
+    assert chain_refined_boundary([], [], []) == []
+    assert (
+        chain_refined_boundary(["A", "B"], ["e"], [("e", "A", "B", [[0, 0, 1]])]) == []
+    )
