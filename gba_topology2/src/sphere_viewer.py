@@ -19,7 +19,7 @@ import math
 import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
 import numpy as np
@@ -297,7 +297,7 @@ from gba_topology2.src.wedge_scene import (
     build_paths_scene,
 )
 from gba_topology2.src.wedge_seeds import SeedSet, generate_seeds_by_angle
-from gba_topology2.src.wedge_surface import SURFACE_COLOR, knit_surface
+from gba_topology2.src.wedge_surface import SURFACE_COLOR, knit_surface, trim_path
 
 __all__ = [
     "DEFAULT_UI_STATE",
@@ -6129,6 +6129,47 @@ def run_sphere_viewer(
         runtime_wedge_paths[key] = path_set
         return path_set
 
+    def _wedge_trim_length(path_set: PathSet) -> float:
+        """The trim the wedge sliders ask for, in Angstroms from the seed.
+
+        One rule, shared by the sheet knit and the tube bundle so the two can
+        never disagree about where the fringe is: ``wedge_surface_trim_a`` of
+        0 means "auto", the shortest outward path, which cuts nothing.
+        """
+        trim = float(state.wedge_surface_trim_a or 0.0)
+        if trim > 0.0:
+            return trim
+        if not path_set.paths:
+            return 0.0
+        return min(float(p.length) for p in path_set.paths)
+
+    def _trimmed_path_set(path_set: PathSet, trim: float) -> PathSet:
+        """A copy of ``path_set`` cut at ``trim``, for drawing the tubes.
+
+        The surface is knitted from trimmed paths, so the tubes must be too:
+        an untrimmed tube pokes past the sheet's edge and the petal reads as
+        a frayed bundle with a sheet inside it. The terminus moves to the cut
+        point (the terminus glyphs then mark the fringe, not the volume's
+        edge) while ``reason`` is kept -- the path's TRUE ending is still
+        what the colour and the summary line report.
+        """
+        if trim <= 0.0:
+            return path_set
+        trimmed = []
+        for path in path_set.paths:
+            if len(path.points) < 2:
+                trimmed.append(path)
+                continue
+            pts = trim_path(path.points, trim)
+            if pts.shape[0] == len(path.points):
+                trimmed.append(path)
+                continue
+            cut = (float(pts[-1, 0]), float(pts[-1, 1]), float(pts[-1, 2]))
+            trimmed.append(
+                replace(path, points=tuple(cut for cut in pts.tolist()), terminus=cut)
+            )
+        return replace(path_set, paths=tuple(trimmed))
+
     def _emit_wedge_paths() -> None:
         """Trace and draw the Step 3 gradient-path bundle of the pinned basin.
 
@@ -6183,9 +6224,13 @@ def run_sphere_viewer(
             return
 
         def _trace_one(name: str) -> Any:
-            return build_paths_scene(
-                _wedge_path_set(pin, field, name), nucleus=session.center
-            )
+            path_set = _wedge_path_set(pin, field, name)
+            # Only the outward bundle is trimmed: it is the bundle the sheet
+            # is knitted from, and the tubes must stop at the sheet's fringe.
+            # The inward spokes run to the nucleus and have no surface.
+            if name == "outward":
+                path_set = _trimmed_path_set(path_set, _wedge_trim_length(path_set))
+            return build_paths_scene(path_set, nucleus=session.center)
 
         names = ("outward", "inward") if direction == "both" else (direction,)
         scenes = [_trace_one(name) for name in names]
@@ -6246,10 +6291,7 @@ def run_sphere_viewer(
                 f"Need at least two outward paths, have {path_set.n_paths}."
             )
             return
-        lengths = [p.length for p in path_set.paths]
-        trim = float(state.wedge_surface_trim_a or 0.0)
-        if trim <= 0.0:
-            trim = min(lengths)
+        trim = _wedge_trim_length(path_set)
         try:
             surface = knit_surface(
                 path_set.paths,
@@ -6476,8 +6518,14 @@ def run_sphere_viewer(
         a resample of ~35 polylines -- sub-millisecond -- and never re-traces.
         The opacity change re-knits too: the emit is cheap and the gate logic
         (pin, mode, switch) lives in one place.
+
+        The path bundle re-emits with the sheet: the trim masks the OUTWARD
+        tubes at the same arc length the sheet is cut at, so the tubes stop
+        at the fringe instead of poking past it. The re-emit reads the same
+        trace cache, so it costs a scene rebuild, not an integration.
         """
         _emit_wedge_surface()
+        _emit_wedge_paths()
         render_window.Render()
         request_view_update()
 

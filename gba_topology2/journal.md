@@ -9656,3 +9656,34 @@ clean, full suite 1939 passed / 7 skipped.
 **Next.** Visual shaping: the operator reads the sheet and decides the
 default trim, the seed spacing that makes the wall smooth, and whether the
 fringe wants a rim.
+
+---
+
+## 2026-12-13 — Wedge Step 4b: the trim masks the tubes at the sheet's fringe
+
+**The ask.** With the surface trimmed, the outward tubes kept running to the
+volume's edge and poked past the sheet -- a frayed bundle with a sheet inside
+it. The trim slider should mask the paths too, so the tubes stop exactly at
+the surface's edge.
+
+**The shape of the fix.** One trim rule, `_wedge_trim_length(path_set)`
+(slider value, 0 = auto = the shortest outward path), now shared by the knit
+and the tube emit -- the two can never disagree about where the fringe is.
+`_trimmed_path_set` cuts each outward path with the surface module's
+`trim_path` and rebuilds the frozen dataclass with `dataclasses.replace`:
+the terminus MOVES to the cut point (the terminus glyphs then mark the
+fringe, which is what the operator sees) while `reason` is KEPT -- the
+colour and the summary line still report the path's true ending
+(out_of_bounds), not the mask. The inward bundle is never trimmed: the
+spokes run to the nucleus and have no surface.
+
+**Wiring.** The surface watcher re-emits the path bundle with the sheet; the
+re-emit reads the same trace cache, so a slider drag costs a scene rebuild,
+not an integration. Auto trim (0) cuts nothing, so the default view is
+unchanged.
+
+**Verification (live, arwen MAX_784, 35 seeds).** Trim 1.5 A: sheet
+"35x24 surface, trim 1.50 A", purple terminus glyphs sit at the fringe
+instead of the volume's edge; "Both" still shows 35 trimmed wall paths + 35
+full inward spokes (critical_point: 35). Suite 1939 passed / 7 skipped;
+ruff/mypy clean on the gated trees.
