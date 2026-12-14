@@ -82,7 +82,9 @@ def _state_change_keys() -> tuple[list[str], str]:
                 ]
                 subscriptions.append((keys, node.name))
     if not subscriptions:
-        raise AssertionError("no @state.change(...) subscription found in sphere_viewer.py")
+        raise AssertionError(
+            "no @state.change(...) subscription found in sphere_viewer.py"
+        )
     for keys, name in subscriptions:
         if _calls_recompute(name):
             return keys, name

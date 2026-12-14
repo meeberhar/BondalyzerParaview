@@ -7650,7 +7650,7 @@ molecule.
   sorts by atom number, not alphabetically (`C10` before `C4` reads as broken).
 * `tools/make_plt_fixture.py` -- two `FixtureSpec` entries, and
   `extracted_zone_names` for fixtures whose zones the converter ignores.
-* `tests/test_atom_inventory.py` (20), `tests/test_sphere_viewer_atom_lookup.py` (9).
+* `tests/test_atom_inventory.py` (20), `tests/test_sphere_viewer_atom_lookup.py` (8).
 
 ### Validation
 
