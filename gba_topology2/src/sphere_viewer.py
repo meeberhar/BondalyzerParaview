@@ -5993,17 +5993,25 @@ def run_sphere_viewer(
             wedge_seed_actor.SetVisibility(False)
             state.wedge_seed_status = note
             return
-        # Inner curve: one closed lifted polyline, drawn just off the sphere
-        # like every other arc, so it never z-fights with the surface.
-        inner = wedge_seed_inner.inner_positions()
+        # Inner curve: lifted polyline arc(s), drawn just off the sphere like
+        # every other arc, so it never z-fights with the surface. The pinch
+        # rule opens the curve where two boundary segments merged, so the set
+        # carries arcs, not one ring: each run is its own polyline, closed
+        # only when the runs form the whole (undropped) ring.
         pts_v, cells_v = vtkPoints(), vtkCellArray()
-        _append_lifted_arc(
-            pts_v,
-            cells_v,
-            np.vstack([inner, inner[:1]]).tolist(),
-            session.center,
-            lift=1.012,
-        )
+        for arc in wedge_seed_inner.inner_arc_positions():
+            if arc.shape[0] < 2:
+                continue
+            arc_pts = arc.tolist()
+            if wedge_seed_inner.inner_arcs_closed:
+                arc_pts = np.vstack([arc, arc[:1]]).tolist()
+            _append_lifted_arc(
+                pts_v,
+                cells_v,
+                arc_pts,
+                session.center,
+                lift=1.012,
+            )
         wedge_inner_poly.SetPoints(pts_v)
         wedge_inner_poly.SetLines(cells_v)
         wedge_inner_poly.Modified()
@@ -6018,8 +6026,10 @@ def run_sphere_viewer(
             f"{float(state.wedge_seed_spacing_deg):g} deg apart, "
             f"{wedge_seed_inner.offset_distance:.3f} A inside"
         )
-        if wedge_seed_inner.warnings:
-            status += f" | {len(wedge_seed_inner.warnings)} seed(s) outside boundary"
+        if wedge_seed_inner.n_seeds_dropped:
+            status += f" | {wedge_seed_inner.n_seeds_dropped} dropped at pinch"
+        if any("outside" in w for w in wedge_seed_inner.warnings):
+            status += " | seed(s) outside boundary"
         state.wedge_seed_status = status
 
     def _build_wedge_seed_set(pin: WedgeSelection) -> tuple[SeedSet | None, str]:

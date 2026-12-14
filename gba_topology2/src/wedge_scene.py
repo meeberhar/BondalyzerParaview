@@ -390,7 +390,13 @@ def build_seeds_scene(seed_set: SeedSet) -> SeedsScene:
     boundary = polyline_cells(
         vtkPolyData(), [seed_set.boundary_positions()], close=True
     )
-    inner = polyline_cells(vtkPolyData(), [seed_set.inner_positions()], close=True)
+    # The inner curve is drawn as arcs: the full closed ring when the pinch
+    # rule dropped nothing, open runs at each pinch otherwise.
+    inner = polyline_cells(
+        vtkPolyData(),
+        list(seed_set.inner_arc_positions()),
+        close=seed_set.inner_arcs_closed,
+    )
 
     seeds = vtkPolyData()
     positions = seed_set.positions()
@@ -401,21 +407,26 @@ def build_seeds_scene(seed_set: SeedSet) -> SeedsScene:
         _point_array(seeds, "segment_index", seg)
         _set_active_scalars(seeds, "segment_index")
 
-    # Offset vectors: boundary sample -> seed. SeedSet builds one seed per
-    # resampled boundary point, in order, so seed j is inner[j] and its parent
-    # is boundary[j] -- the arrays are index-aligned by construction, which is
-    # exact. Deriving the parent from the seed's arc_length instead would be
-    # lossy: arc_length is recorded at the ring's ORIGINAL node, so several
-    # consecutive seeds share one value and their vectors would all start at the
-    # same point, drawing a fan instead of a ring of steps.
+    # Offset vectors: boundary sample -> seed. A seed's parent is the resampled
+    # boundary point it was offset from, which its (segment, index-in-segment)
+    # pair names exactly: the generators lay seeds out in ring order, so
+    # parent = segment_index * n_seeds_per_segment + index_in_segment. The
+    # plain index-alignment seed j <-> boundary[j] broke when the pinch rule
+    # started dropping seeds -- a dropped seed shifts every later seed's
+    # parent by one. Deriving the parent from arc_length would be lossy: it is
+    # recorded at the ring's ORIGINAL node, so several consecutive seeds share
+    # one value and their vectors would all start at the same point.
     boundary_pts = np.asarray(seed_set.boundary_positions(), dtype=np.float64).reshape(
         -1, 3
     )
     pairs: list[NDArray[np.float64]] = []
-    for j, seed in enumerate(seed_set.seeds):
+    for seed in seed_set.seeds:
+        parent_idx = (
+            seed.segment_index * seed_set.n_seeds_per_segment + seed.index_in_segment
+        )
         parent = (
-            boundary_pts[j]
-            if j < boundary_pts.shape[0]
+            boundary_pts[parent_idx]
+            if 0 <= parent_idx < boundary_pts.shape[0]
             else np.asarray(seed.position, dtype=np.float64)
         )
         pairs.append(np.vstack([parent, np.asarray(seed.position, dtype=np.float64)]))

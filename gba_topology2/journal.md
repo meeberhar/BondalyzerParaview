@@ -9932,3 +9932,67 @@ Tests: 4 gate tests (`tests/test_connection_refine.py`) -- adopted gradient arc,
 adopted geodesic arc classified as fallback, missing aim without an arc traces,
 absent key traces. Full suite 1996 passed / 7 skipped; ruff and mypy clean on the
 gated trees.
+
+## The pinch rule: no seeds where two boundary segments merged (arwen MC5)
+
+**Problem.** On `arwen_atom9_20261214T072116Z_params.json`, basin E-MAX_MC5:
+the smoothed seed boundary lay OUTSIDE the actual basin boundary along much of
+its length, and the boundary constricted where it meets E-MIN_MC4. The
+constriction is structural: two sphere gradient paths merge at the shared
+minimum, so along that stretch there is no "inside" for a seed to fall into.
+Reproduced headless (viewer pipeline mirrored: connector adoption,
+`check_connections`, loops-then-completions): 34 of 63 seeds outside, with the
+boundary's gap to its own opposing wall measuring 0.3-1.2 mesh spacings along
+the outside stretch. The operator's rule: where two boundary segments are
+closer than two mesh spacings, seed nothing there.
+
+**The metric.** `boundary_pinch_gaps(unit_points, window)` returns, per ring
+point, the angular distance to the ring's FAR-AWAY edges: great-circle-arc
+point-to-polyline distance, with the edges whose midpoint lies within `window`
+of arc length along the ring excluded. The window is what makes the metric
+work on a densely sampled boundary -- with only the two incident edges
+excluded, a fine polyline's second-neighbour edge sits a hair from every point
+and the gap measures the sampling, not the geometry. A pinch is where the
+boundary comes BACK to itself, so the opposing wall is far along the curve and
+close in space: `DEFAULT_PINCH_WINDOW_SPACINGS = 8.0` is comfortably wider
+than any real pinch (MC5's measures 0-1.5 spacings) and far narrower than the
+smallest open basin (5+ spacings on the same boundary). The default
+(infinite) window keeps the coarse-ring convention for small test rings.
+
+**The rule.** `_pinch_keep_flags` measures gaps on the boundary's ORIGINAL
+(fine) ring, not the resampled one: resampling to seed spacing (10 deg) is
+coarser than a real pinch, and the resampled polyline cuts straight across the
+narrow inlet and hides it. A seed whose PARENT boundary point has a gap below
+`pinch_spacings * spacing / radius` is dropped; both generators take
+`pinch_spacings` (default `DEFAULT_PINCH_SPACINGS = 2.0`, 0.0 disables). A
+ring entirely inside the threshold keeps everything -- seeding nothing is
+never the intent, and the outside-seed warning speaks.
+
+**The inner curve opens.** Dropping seeds breaks the ring, so `SeedSet` gained
+`inner_arcs` (the maximal cyclic RUNS of kept points, unit radials, seam-aware
+via `_cyclic_runs`) and `n_seeds_dropped`; `inner_arcs_closed` tells a renderer
+to close the runs only when nothing was dropped. Schema v2: `seed_set_to_dict`
+writes the new fields, `seed_set_from_dict` reads v1 (no pinch fields -> full
+closed ring) and v2. The viewer's `_emit_wedge_seeds` and
+`wedge_scene.build_seeds_scene` draw the arcs (open polylines at a pinch), and
+the status line reports "N dropped at pinch". The scene's offset-vector parent
+lookup moved from index-alignment (seed j <-> boundary j, broken by drops) to
+the seed's own `(segment_index, index_in_segment)` pair, which names the
+parent slot exactly.
+
+**Result on MC5.** 22 of 63 seeds dropped over the merged-path stretch (gaps
+0-1.5 spacings); the open boundary (gaps 5-8 spacings) keeps all its seeds.
+12 kept seeds still read "outside" -- those are the arcs-bulge phenomenon
+(offset does not clear the geodesic bulge), gaps 2.5-8 spacings, NOT a pinch;
+the pre-existing warning reports them and `offset_spacings` is their dial.
+
+**Tests.** `tests/test_wedge_seeds.py`: `pinch_ring` (cap with a 4-deg slot --
+corridor 4 deg x sin(colat), under threshold along the walls, far apart ALONG
+the curve, walls slanted off-meridian so the pole is not on a wall's great
+circle); gap-function tests (plain circle wide, walls narrow, mouth-adjacent
+main circle pinched, tiny ring has no far edge, no-window measures sampling);
+drop tests (inlet seeds dropped, `pinch_spacings=0` restores all, plain circle
+drops nothing, arcs open at the pinch, arcs on the sphere, v2 round trip, v1
+back-compat, `generate_seeds` obeys too). `tests/test_wedge_scene.py`: pinched
+ring draws one open polyline per run, one offset line per seed. Full suite
+2009 passed / 7 skipped; ruff and mypy clean on the gated trees.

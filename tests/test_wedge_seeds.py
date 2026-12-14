@@ -33,6 +33,7 @@ from gba_topology2.src.wedge_seeds import (
     SEED_SCHEMA_VERSION,
     SeedPoint,
     SeedSet,
+    boundary_pinch_gaps,
     enclosed_target_unit,
     generate_seeds,
     generate_seeds_by_angle,
@@ -1082,3 +1083,191 @@ class TestGenerateSeedsByAngle:
             generate_seeds_by_angle(
                 ring, POLE, CENTER, RADIUS, SPACING, spacing_deg=15.0
             )
+
+
+# ------------------------------------------------------------------- pinching
+
+
+def pinch_ring(n_main: int = 90, n_wall: int = 12) -> list[tuple[float, float, float]]:
+    """A cap ring with a narrow inlet: the classic pinch.
+
+    The boundary is the cap of colatitude 1.0 rad about +z with a slot cut
+    into it: the ring runs the main circle from azimuth 15 deg to 345 deg,
+    dives in along azimuth 345 deg to colatitude 0.55, crosses a tiny bottom,
+    and comes back out along azimuth 349 deg. The slot's two walls are 4 deg
+    of azimuth apart, so the corridor is 4 deg * sin(colatitude) wide: under
+    two mesh spacings (0.08 rad at the module test's RADIUS/SPACING) for the
+    WHOLE slot, while the walls are far apart ALONG the curve -- which is what
+    makes it a pinch and not a corner.
+
+    Args:
+        n_main: Samples along the main circle.
+        n_wall: Samples along each inlet wall.
+
+    Returns:
+        Unit radials in traversal order, endpoints not repeated.
+    """
+
+    def pt(az_deg: float, col: float) -> tuple[float, float, float]:
+        az, c = math.radians(az_deg), col
+        return (math.sin(c) * math.cos(az), math.sin(c) * math.sin(az), math.cos(c))
+
+    # One traversal of the main circle, azimuth 349 -> 705 (= 345 + 360),
+    # then the slot: down wall 345, bottom, up wall 349. The ring closes from
+    # the top of wall 349 back to the main circle's start at the same azimuth.
+    ring: list[tuple[float, float, float]] = [
+        pt(349.0 + 356.0 * i / n_main, 1.0) for i in range(n_main)
+    ]
+    # The walls are SLANTED (azimuth drifts as colatitude drops): a wall on a
+    # meridian would put the pole -- the enclosed target -- on the wall's
+    # great circle, where "inward" is undefined.
+    ring += [
+        pt(
+            345.0 - 6.0 * (i + 1) / (n_wall + 1),
+            1.0 + (0.55 - 1.0) * (i + 1) / (n_wall + 1),
+        )
+        for i in range(n_wall)
+    ]
+    ring.append(pt(341.0, 0.55))
+    ring += [
+        pt(
+            349.0 - 6.0 * (i + 1) / (n_wall + 1),
+            0.55 + (1.0 - 0.55) * (i + 1) / (n_wall + 1),
+        )
+        for i in range(n_wall)
+    ]
+    return ring
+
+
+class TestBoundaryPinchGaps:
+    def test_a_plain_circle_has_a_wide_gap_everywhere(self) -> None:
+        """The windowed gap on a plain circle is the window's chord, not the
+        local sampling: the nearest edge OUTSIDE the window, at ~window *
+        sin(colatitude). With the pinch threshold (2 spacings = 0.08 rad) far
+        below it, an open circle never trips the rule."""
+        ring = small_circle(math.radians(40), n=48)
+        gaps = boundary_pinch_gaps(ring, window=0.32)
+        assert np.isfinite(gaps).all()
+        assert gaps.min() > 0.15
+
+    def test_the_inlet_walls_have_a_narrow_gap(self) -> None:
+        """The slot is 4 deg of azimuth wide, so the corridor is
+        4 deg * sin(colatitude): below the 2-spacing threshold (0.08 rad)
+        along the walls. The TIP reads wide because the window excludes the
+        walls' own near-tip edges -- the pinch the rule must catch is the
+        parallel stretch of walls, and it does."""
+        ring = pinch_ring()
+        gaps = boundary_pinch_gaps(ring, window=0.32)
+        wall_mid = 90 + 6  # mid of wall 1, colatitude ~0.76
+        assert gaps[wall_mid] < 0.08
+        # The main circle beside the slot mouth is pinched too: the mouth is
+        # 4 deg wide, so a point a few degrees from it sees the far wall.
+        assert gaps[len(ring) - 1] < 0.08
+        # And the open main circle, far from the mouth, is wide.
+        assert gaps[45] > 0.2
+
+    def test_a_tiny_ring_has_no_far_edge(self) -> None:
+        gaps = boundary_pinch_gaps(small_circle(1.0, n=3))
+        assert not np.isfinite(gaps).any()
+
+    def test_no_window_measures_the_local_sampling(self) -> None:
+        """With the default (infinite-window) convention only the incident
+        edges are excluded, so a fine ring's gap is its own sampling."""
+        ring = small_circle(math.radians(40), n=200)
+        gaps = boundary_pinch_gaps(ring)
+        seg = 2.0 * math.pi * math.sin(math.radians(40)) / 200.0
+        assert gaps.min() == pytest.approx(seg, rel=0.2)
+
+
+class TestPinchSeedDrop:
+    def _seeds(self, **kw: object) -> SeedSet:
+        return generate_seeds_by_angle(
+            pinch_ring(),
+            POLE,
+            CENTER,
+            RADIUS,
+            SPACING,
+            spacing_deg=6.0,
+            enclosed_id="E-MAX_PINCH",
+            **kw,  # type: ignore[arg-type]
+        )
+
+    def test_the_inlet_seeds_are_dropped(self) -> None:
+        ss = self._seeds()
+        assert ss.n_seeds_dropped > 0
+        assert any("pinch" in w for w in ss.warnings)
+        # No kept seed sits in the inlet: every seed is at colatitude > 0.4.
+        for s in ss.seeds:
+            assert math.acos(s.unit_position[2]) > 0.4
+
+    def test_disabling_the_rule_restores_every_seed(self) -> None:
+        ss = self._seeds(pinch_spacings=0.0)
+        assert ss.n_seeds_dropped == 0
+        assert ss.inner_arcs_closed
+        assert len(ss.inner_arcs) == 1
+        assert len(ss.inner_arcs[0]) == ss.n_seeds
+
+    def test_a_plain_circle_drops_nothing(self) -> None:
+        ss = generate_seeds_by_angle(
+            small_circle(math.radians(40), n=48),
+            POLE,
+            CENTER,
+            RADIUS,
+            SPACING,
+            spacing_deg=6.0,
+        )
+        assert ss.n_seeds_dropped == 0
+        assert ss.inner_arcs_closed
+        assert not any("pinch" in w for w in ss.warnings)
+
+    def test_the_inner_curve_opens_at_the_pinch(self) -> None:
+        ss = self._seeds()
+        assert not ss.inner_arcs_closed
+        # The slot walls AND the main circle beside the slot mouth are inside
+        # the threshold, so the ring opens into runs; the seeds of every run
+        # are contiguous seed slots of the ring.
+        assert len(ss.inner_arcs) >= 2
+        assert sum(len(a) for a in ss.inner_arcs) == ss.n_seeds
+        for arc in ss.inner_arcs:
+            assert len(arc) >= 2
+
+    def test_arc_positions_land_on_the_sphere(self) -> None:
+        ss = self._seeds()
+        for arc in ss.inner_arc_positions():
+            r = np.linalg.norm(arc - np.asarray(CENTER), axis=1)
+            assert np.allclose(r, RADIUS)
+
+    def test_document_round_trip_carries_the_pinch(self) -> None:
+        ss = self._seeds()
+        back = seed_set_from_dict(seed_set_to_dict(ss))
+        assert back.n_seeds_dropped == ss.n_seeds_dropped
+        assert back.inner_arcs_closed == ss.inner_arcs_closed
+        assert len(back.inner_arcs) == len(ss.inner_arcs)
+        for a, b in zip(back.inner_arcs, ss.inner_arcs):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b))
+
+    def test_a_v1_document_still_reads(self) -> None:
+        doc = seed_set_to_dict(self._seeds())
+        for key in ("n_seeds_dropped", "inner_arcs"):
+            doc.pop(key)
+        doc["seed_schema_version"] = 1
+        back = seed_set_from_dict(doc)
+        assert back.n_seeds_dropped == 0
+        assert back.inner_arcs_closed
+        assert back.inner_arcs == ()
+
+    def test_generate_seeds_drops_the_inlet_too(self) -> None:
+        """The per-segment generator obeys the same rule."""
+        ss = generate_seeds(
+            pinch_ring(),
+            POLE,
+            CENTER,
+            RADIUS,
+            SPACING,
+            n_segments=12,
+            n_seeds_per_segment=5,
+        )
+        assert ss.n_seeds_dropped > 0
+        assert ss.n_seeds + ss.n_seeds_dropped == 60
+        for s in ss.seeds:
+            assert math.acos(s.unit_position[2]) > 0.4

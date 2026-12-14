@@ -47,7 +47,11 @@ from gba_topology2.src.wedge_scene import (
     reason_index_of,
     summary_lines,
 )
-from gba_topology2.src.wedge_seeds import SeedSet, generate_seeds
+from gba_topology2.src.wedge_seeds import (
+    SeedSet,
+    generate_seeds,
+    generate_seeds_by_angle,
+)
 
 RADIUS = 2.0
 CENTER = (0.1, -0.2, 0.3)
@@ -78,6 +82,43 @@ def make_seeds(n_segments: int = 6, per_segment: int = 4) -> SeedSet:
         n_seeds_per_segment=per_segment,
         n_segments=n_segments,
     )
+
+
+def pinch_ring() -> list[tuple[float, float, float]]:
+    """A cap ring with a narrow slot: the pinch fixture (see the seeds tests).
+
+    Duplicated from ``tests/test_wedge_seeds.py`` rather than imported: the
+    test tree has no package, so cross-test imports break mypy's module map.
+    """
+    n_main, n_wall = 90, 12
+
+    def pt(az_deg: float, col: float) -> tuple[float, float, float]:
+        az, c = math.radians(az_deg), col
+        return (
+            math.sin(c) * math.cos(az),
+            math.sin(c) * math.sin(az),
+            math.cos(c),
+        )
+
+    ring: list[tuple[float, float, float]] = [
+        pt(349.0 + 356.0 * i / n_main, 1.0) for i in range(n_main)
+    ]
+    ring += [
+        pt(
+            345.0 - 6.0 * (i + 1) / (n_wall + 1),
+            1.0 + (0.55 - 1.0) * (i + 1) / (n_wall + 1),
+        )
+        for i in range(n_wall)
+    ]
+    ring.append(pt(341.0, 0.55))
+    ring += [
+        pt(
+            349.0 - 6.0 * (i + 1) / (n_wall + 1),
+            0.55 + (1.0 - 0.55) * (i + 1) / (n_wall + 1),
+        )
+        for i in range(n_wall)
+    ]
+    return ring
 
 
 def _new_poly() -> vtkPolyData:
@@ -236,6 +277,26 @@ class TestBuildSeedsScene:
         values = [int(v) for v in point_values(scene.seeds, "segment_index")]
         assert len(values) == 12
         assert sorted(set(values)) == [0, 1, 2, 3]
+
+    def test_a_pinched_ring_draws_open_inner_arcs(self) -> None:
+        """The inner curve is the seeded runs, not the full ring: a set with a
+        dropped pinch draws one open polyline per run, and the offset vectors
+        still number one per seed."""
+        ring = pinch_ring()
+        seeds = generate_seeds_by_angle(
+            ring,
+            (0.0, 0.0, 1.0),
+            CENTER,
+            RADIUS,
+            SPACING,
+            spacing_deg=6.0,
+            enclosed_id="E-MAX_PINCH",
+        )
+        assert seeds.n_seeds_dropped > 0
+        scene = build_seeds_scene(seeds)
+        assert scene.inner.GetNumberOfLines() == len(seeds.inner_arcs)
+        assert sum(cell_sizes(scene.inner)) == seeds.n_seeds
+        assert scene.offsets.GetNumberOfLines() == seeds.n_seeds
 
     def test_summary_names_counts_and_offset(self) -> None:
         seeds = make_seeds(n_segments=6, per_segment=4)

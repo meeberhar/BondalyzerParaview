@@ -54,11 +54,14 @@ VecLike = Sequence[float] | NDArray[np.float64]
 __all__ = [
     "DEFAULT_N_SEEDS_PER_SEGMENT",
     "DEFAULT_OFFSET_SPACINGS",
+    "DEFAULT_PINCH_SPACINGS",
+    "DEFAULT_PINCH_WINDOW_SPACINGS",
     "DEFAULT_SMOOTH_CAP_SPACINGS",
     "DEFAULT_SMOOTH_ITERATIONS",
     "SEED_SCHEMA_VERSION",
     "SeedPoint",
     "SeedSet",
+    "boundary_pinch_gaps",
     "enclosed_target_unit",
     "generate_seeds",
     "generate_seeds_by_angle",
@@ -107,9 +110,31 @@ DEFAULT_SMOOTH_CAP_SPACINGS = 0.5
 #: reader so both modules accept the same files.
 UNIT_NORM_TOL = 1e-6
 
+#: Pinch threshold, in mesh spacings. Where two boundary segments run closer
+#: together than this, the corridor between them is narrower than the seed
+#: ring's own offset can express: an inward step from one wall crosses into
+#: (or past) the other, the seed has no "inside" to fall into, and the
+#: gradient path it feeds is a leak, not a wedge wall. Measured on arwen
+#: atom 9, basin E-MAX_MC5: the boundary pinches to 0.3-1.2 spacings where
+#: two sphere gradient paths merge near E-MIN_MC4, and 34 of 63 seeds landed
+#: OUTSIDE the boundary along that stretch. The operator's rule: below two
+#: spacings, seed nothing there. 0.0 disables the drop (the pre-pinch
+#: behaviour).
+DEFAULT_PINCH_SPACINGS = 2.0
+
+#: Arc-length window, in mesh spacings, of the LOCAL boundary neighbourhood
+#: the pinch metric ignores. A pinch is where the boundary comes BACK to
+#: itself, so the opposing wall is far along the curve and close in space;
+#: without a window, a densely sampled ring's second-neighbour edge sits a
+#: hair from every point and the gap measures the sampling, not the geometry.
+#: Eight spacings is comfortably wider than any real pinch (the MC5 pinch
+#: measures 0-1.5 spacings) and far narrower than the smallest open basin
+#: (5+ spacings on the same boundary), so the two regimes never mix.
+DEFAULT_PINCH_WINDOW_SPACINGS = 8.0
+
 #: Schema of a seed document. Independent of the overlay's schema version: a
 #: seed set is a derived artifact with a different lifetime.
-SEED_SCHEMA_VERSION = 1
+SEED_SCHEMA_VERSION = 2
 
 #: Below this, two consecutive ring points are the same point and the arc
 #: between them carries no direction.
@@ -489,6 +514,77 @@ def smooth_ring_capped(
     return tuple(_pt(p) for p in out)
 
 
+def boundary_pinch_gaps(
+    unit_points: PointLike, window: float = math.inf
+) -> NDArray[np.float64]:
+    """Angular distance from each ring point to the ring's FAR-AWAY edges.
+
+    An edge is "far away" from point ``i`` when its midpoint is more than
+    ``window`` radians of arc length away from ``i`` along the ring (cyclic
+    distance). Excluding the local neighbourhood is what makes the metric
+    meaningful on a densely sampled ring: with only the two incident edges
+    excluded, the second-neighbour edge of a fine polyline sits a hair away
+    from every point and the gap measures the sampling, not the geometry.
+    With a window, the gap at a point is the distance to the part of the
+    boundary that has come back around -- the OPPOSING wall of a pinch,
+    which is far along the curve and close in space. The default (an
+    infinite window, i.e. only the two incident edges excluded) matches the
+    coarse-ring convention and keeps small test rings working.
+
+    Distance is to the edge's great-circle ARC, not its supporting circle: a
+    point beyond the arc's end is measured to the nearer endpoint, so the
+    number is a true point-to-polyline distance.
+
+    Args:
+        unit_points: The ring as unit radials, endpoints not repeated.
+        window: Arc-length half-width, radians, of the local neighbourhood
+            excluded from the measurement.
+
+    Returns:
+        ``(N,)`` array of angular gaps in radians. ``inf`` where no edge is
+        far enough away (a ring shorter than the window has none).
+    """
+    pts = _as_unit_array(unit_points, "boundary_pinch_gaps")
+    n = len(pts)
+    if n < 4:
+        return np.full(n, math.inf)
+    a = pts
+    b = np.roll(pts, -1, axis=0)
+    # (N samples, N edges) point-to-arc distances, computed in one broadcast.
+    ab = np.cross(a, b)
+    nab = np.linalg.norm(ab, axis=1)
+    degenerate = nab <= _DEGENERATE_ARC
+    ab = ab / np.where(degenerate[:, None], 1.0, nab[:, None])
+    dot_pa = np.clip(pts @ a.T, -1.0, 1.0)
+    dot_pb = np.clip(pts @ b.T, -1.0, 1.0)
+    dot_pab = np.clip(pts @ ab.T, -1.0, 1.0)
+    dot_ab = np.clip(a @ b.T, -1.0, 1.0)
+    d_a = np.arccos(dot_pa)
+    d_b = np.arccos(dot_pb)
+    d_arc = np.arccos(dot_ab)
+    # Perpendicular distance to the supporting great circle, valid only when
+    # the point lies inside the arc's lune (d_a + d_b == d_arc).
+    d_plane = np.arcsin(np.clip(np.abs(dot_pab), -1.0, 1.0))
+    in_lune = d_a + d_b <= d_arc + 1e-9
+    d = np.where(in_lune, d_plane, np.minimum(d_a, d_b))
+    d = np.where(degenerate[None, :], d_a, d)
+    # Mask the edges whose midpoint is within ``window`` of the sample along
+    # the ring (cyclic). The incident edges are always inside any positive
+    # window, so this subsumes the two-edge exclusion.
+    seg = unit_arc_lengths(pts)
+    cum = np.concatenate(([0.0], np.cumsum(seg)))
+    mid = 0.5 * (cum[:-1] + cum[1:])
+    total = cum[-1]
+    ds = np.abs(mid[None, :] - cum[:-1][:, None])
+    ds = np.minimum(ds, total - ds)
+    # An infinite window means "exclude the incident edges only": the incident
+    # edge midpoints sit half a segment away, the next edge's a segment and a
+    # half, so one segment length separates them.
+    limit = window if math.isfinite(window) else float(seg.max())
+    d = np.where(ds <= limit, math.inf, d)
+    return d.min(axis=1)
+
+
 @dataclass(frozen=True)
 class SeedPoint:
     """One 3D seed for the gradient integration.
@@ -544,10 +640,21 @@ class SeedSet:
         n_segments: Boundary segments the ring was divided into.
         boundary_unit_points: The ORIGINAL ring, resampled to uniform arc
             length, as unit radials. The reference curve.
-        inner_unit_points: The offset, smoothed ring the seeds sit on.
-        seeds: The seed points, in traversal order.
+        inner_unit_points: The offset, smoothed ring the seeds sit on. The
+            FULL ring, including the points at a pinch that seed nothing;
+            ``inner_arcs`` is the seeded subset.
+        seeds: The seed points, in traversal order. A pinch region contributes
+            no seeds (see :data:`DEFAULT_PINCH_SPACINGS`).
         target_unit: Unit radial of the enclosed extremum, the interior
             reference the offset was signed against.
+        n_seeds_dropped: Seeds the pinch rule removed. 0 when nothing was
+            dropped (the common case, and every pre-pinch document).
+        inner_arcs: ``inner_unit_points`` split into the maximal cyclic runs
+            of seeded points -- the inner curve to DRAW, open at every pinch.
+            Empty for a pre-pinch set; a full ring yields one run.
+        inner_arcs_closed: True when the runs form the complete ring (nothing
+            was dropped), so a renderer should close each arc; False when the
+            arcs are open at a pinch.
     """
 
     enclosed_id: str
@@ -564,6 +671,9 @@ class SeedSet:
     seeds: tuple[SeedPoint, ...] = ()
     target_unit: Point = (0.0, 0.0, 1.0)
     warnings: tuple[str, ...] = ()
+    n_seeds_dropped: int = 0
+    inner_arcs: tuple[tuple[Point, ...], ...] = ()
+    inner_arcs_closed: bool = True
 
     @property
     def n_seeds(self) -> int:
@@ -583,6 +693,19 @@ class SeedSet:
     def inner_positions(self) -> np.ndarray:
         """The inner ring as an ``(N, 3)`` world-coordinate array."""
         return _world(self.inner_unit_points, self.center, self.radius)
+
+    def inner_arc_positions(self) -> tuple[np.ndarray, ...]:
+        """The seeded inner curve as world-coordinate arcs, one array per run.
+
+        The arcs to DRAW: the full ring when nothing was dropped (draw it
+        closed when :attr:`inner_arcs_closed`), open at every pinch otherwise.
+        Falls back to the single full ring when the set predates the pinch
+        fields.
+        """
+        if not self.inner_arcs:
+            full = self.inner_positions()
+            return (full,) if full.shape[0] else ()
+        return tuple(_world(arc, self.center, self.radius) for arc in self.inner_arcs)
 
 
 def _world(
@@ -763,6 +886,119 @@ def enclosed_target_unit(cps: Sequence[Any], enclosed_id: str) -> Point:
     )
 
 
+def _pinch_keep_flags(
+    boundary_unit: NDArray[np.float64],
+    parents: Sequence[int],
+    radius: float,
+    spacing: float,
+    pinch_spacings: float,
+) -> tuple[list[bool], str | None]:
+    """Per-seed keep flags from the pinch rule.
+
+    A seed is dropped when its PARENT point on the boundary has a gap to the
+    boundary's opposing edge smaller than ``pinch_spacings`` mesh spacings
+    (arc length), i.e. when the angular gap is below
+    ``pinch_spacings * spacing / radius`` radians. The gaps are measured on
+    the boundary's ORIGINAL (fine) ring, not the resampled one: resampling to
+    seed spacing is coarser than a real pinch, and the resampled polyline
+    cuts straight across the narrow inlet and hides it. A non-positive
+    ``pinch_spacings`` disables the rule entirely.
+
+    Args:
+        boundary_unit: The original boundary ring as unit radials.
+        parents: Parent boundary index for each seed slot (the resampled
+            ring's node map), one per seed.
+        radius: Sphere radius in Angstrom.
+        spacing: Mesh spacing in Angstrom.
+        pinch_spacings: Drop threshold in mesh spacings.
+
+    Returns:
+        ``(keep, note)``: the per-seed keep flags (all True when the rule is
+        disabled or nothing is inside the threshold) and a human-readable
+        note naming the dropped count, or ``None`` when nothing was dropped.
+    """
+    n = len(parents)
+    keep = [True] * n
+    if pinch_spacings <= 0.0 or spacing <= 0.0 or radius <= 0.0 or n == 0:
+        return keep, None
+    threshold = pinch_spacings * spacing / radius
+    window = DEFAULT_PINCH_WINDOW_SPACINGS * spacing / radius
+    gaps = boundary_pinch_gaps(boundary_unit, window=window)
+    if not np.isfinite(gaps).any():
+        return keep, None
+    seed_gaps = gaps[np.asarray(parents, dtype=int)]
+    dropped = seed_gaps < threshold
+    if not dropped.any():
+        return keep, None
+    flags = [not bool(d) for d in dropped]
+    if not any(flags):
+        # The whole ring is inside the threshold: seeding nothing is never the
+        # intent, so keep everything and let the outside-seed warning speak.
+        return keep, None
+    return flags, (
+        f"{int(dropped.sum())} of {n} seeds are within {pinch_spacings:g} mesh "
+        "spacings of an opposing boundary segment (a pinch where two gradient "
+        "paths merged); no seeds are launched there and the inner curve is "
+        "opened at the pinch."
+    )
+
+
+def _inner_arcs(
+    inner: PointLike,
+    keep: Sequence[bool],
+) -> tuple[tuple[Point, ...], ...]:
+    """Split the inner ring into the maximal cyclic runs of kept points.
+
+    Args:
+        inner: The inner ring as unit radials.
+        keep: Per-point keep flags from :func:`_pinch_keep_flags`.
+
+    Returns:
+        Unit-radial arcs, matching ``inner_unit_points``' frame. One
+        full-length arc when nothing was dropped; empty when nothing is kept.
+    """
+    arr = np.asarray(inner, dtype=np.float64)
+    arcs: list[tuple[Point, ...]] = []
+    for run in _cyclic_runs(keep):
+        pts = arr[np.array(run, dtype=int)]
+        arcs.append(tuple((float(p[0]), float(p[1]), float(p[2])) for p in pts))
+    return tuple(arcs)
+
+
+def _cyclic_runs(keep: Sequence[bool]) -> list[list[int]]:
+    """Maximal cyclic runs of True in a closed boolean sequence.
+
+    The inner ring is a cycle, so a run that wraps the seam is ONE run, not
+    two: the seeded arcs of a ring with one pinch form a single open curve
+    whose ends are the two sides of that pinch. A run is reported in traversal
+    order starting at its lowest index; an all-True sequence yields one run of
+    every index.
+
+    Args:
+        keep: The per-point keep flags, ring order.
+
+    Returns:
+        Index lists, in traversal order, empty when nothing is kept.
+    """
+    n = len(keep)
+    if n == 0 or not any(keep):
+        return []
+    if all(keep):
+        return [list(range(n))]
+    # Start each run at a False->True transition; walking n steps from there
+    # visits the whole cycle exactly once, seam included.
+    starts = [i for i in range(n) if keep[i] and not keep[(i - 1) % n]]
+    runs: list[list[int]] = []
+    for s in starts:
+        run = [s]
+        j = (s + 1) % n
+        while j != s and keep[j]:
+            run.append(j)
+            j = (j + 1) % n
+        runs.append(run)
+    return runs
+
+
 def generate_seeds(
     unit_points: PointLike,
     target_unit: VecLike,
@@ -776,6 +1012,7 @@ def generate_seeds(
     offset_spacings: float = DEFAULT_OFFSET_SPACINGS,
     n_segments: int | None = None,
     smooth_iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+    pinch_spacings: float = DEFAULT_PINCH_SPACINGS,
 ) -> SeedSet:
     """Build the inner seed ring for one basin boundary.
 
@@ -891,8 +1128,14 @@ def generate_seeds(
     parent = [
         min(round(j * len(pts) / n_points), len(pts) - 1) for j in range(n_points)
     ]
+    # The pinch rule: a boundary point whose OPPOSING edge is closer than
+    # pinch_spacings mesh spacings has no interior to seed -- the inward step
+    # crosses the far wall. Drop those seeds and open the inner curve there.
+    keep, pinch_note = _pinch_keep_flags(pts, parent, radius, spacing, pinch_spacings)
     seeds: list[SeedPoint] = []
     for j, unit in enumerate(inner):
+        if not keep[j]:
+            continue
         seeds.append(
             SeedPoint(
                 unit_position=unit,
@@ -903,6 +1146,9 @@ def generate_seeds(
                 offset_distance=distance,
             )
         )
+
+    if pinch_note:
+        warnings = (*warnings, pinch_note)
 
     return SeedSet(
         enclosed_id=str(enclosed_id),
@@ -919,6 +1165,9 @@ def generate_seeds(
         seeds=tuple(seeds),
         target_unit=_pt(t_unit),
         warnings=warnings,
+        n_seeds_dropped=len(inner) - len(seeds),
+        inner_arcs=_inner_arcs(inner, keep),
+        inner_arcs_closed=not any(not k for k in keep),
     )
 
 
@@ -935,6 +1184,7 @@ def generate_seeds_by_angle(
     offset_spacings: float = DEFAULT_OFFSET_SPACINGS,
     smooth_cap_spacings: float = DEFAULT_SMOOTH_CAP_SPACINGS,
     smooth_iterations: int = DEFAULT_SMOOTH_ITERATIONS,
+    pinch_spacings: float = DEFAULT_PINCH_SPACINGS,
 ) -> SeedSet:
     """Build the inner seed ring with seeds spaced by ANGLE, not per segment.
 
@@ -964,6 +1214,9 @@ def generate_seeds_by_angle(
         offset_spacings: Inward step in mesh spacings.
         smooth_cap_spacings: Largest smoothing travel, in mesh spacings.
         smooth_iterations: Laplacian passes on the inner ring.
+        pinch_spacings: Drop threshold, mesh spacings. A boundary point whose
+            opposing edge is closer than this seeds nothing (see
+            :data:`DEFAULT_PINCH_SPACINGS`); 0.0 disables the rule.
 
     Returns:
         The :class:`SeedSet`. ``n_segments`` is 1 and
@@ -1010,13 +1263,24 @@ def generate_seeds_by_angle(
         inner, max_displacement=cap, radius=radius, iterations=smooth_iterations
     )
 
+    # The pinch rule runs BEFORE the inside check: a dropped seed is not
+    # reported as "outside", it seeds nothing at all.
+    parent = [
+        min(round(j * len(pts) / n_points), len(pts) - 1) for j in range(n_points)
+    ]
+    keep, pinch_note = _pinch_keep_flags(pts, parent, radius, spacing, pinch_spacings)
+    kept_idx = np.array([j for j, k in enumerate(keep) if k], dtype=int)
+
     warnings: tuple[str, ...] = ()
+    if pinch_note:
+        warnings = (pinch_note,)
     inside = inside_ring(pts, t_unit, np.asarray(inner, dtype=np.float64))
-    n_outside = int((~inside).sum())
+    n_outside = int((~inside[kept_idx]).sum())
     if n_outside:
         warnings = (
+            *warnings,
             (
-                f"{n_outside} of {len(inside)} seeds fall outside the boundary's "
+                f"{n_outside} of {len(kept_idx)} seeds fall outside the boundary's "
                 f"geodesic arcs: the inward offset {distance:.6f} A crosses the "
                 "boundary, either because it does not clear the arcs' bulge toward "
                 "the enclosed extremum or because it wraps around a concavity. "
@@ -1025,11 +1289,10 @@ def generate_seeds_by_angle(
         )
 
     cum = np.concatenate(([0.0], np.cumsum(arcs))) * radius
-    parent = [
-        min(round(j * len(pts) / n_points), len(pts) - 1) for j in range(n_points)
-    ]
     seeds: list[SeedPoint] = []
     for j, unit in enumerate(inner):
+        if not keep[j]:
+            continue
         seeds.append(
             SeedPoint(
                 unit_position=unit,
@@ -1056,6 +1319,9 @@ def generate_seeds_by_angle(
         seeds=tuple(seeds),
         target_unit=_pt(t_unit),
         warnings=warnings,
+        n_seeds_dropped=len(inner) - len(seeds),
+        inner_arcs=_inner_arcs(inner, keep),
+        inner_arcs_closed=not any(not k for k in keep),
     )
 
 
@@ -1158,6 +1424,8 @@ def seed_set_to_dict(seed_set: SeedSet) -> dict[str, Any]:
         "inner_unit_points": [list(p) for p in seed_set.inner_unit_points],
         "seeds": [s.to_dict() for s in seed_set.seeds],
         "warnings": list(seed_set.warnings),
+        "n_seeds_dropped": seed_set.n_seeds_dropped,
+        "inner_arcs": [[list(p) for p in arc] for arc in seed_set.inner_arcs],
     }
 
 
@@ -1179,9 +1447,10 @@ def seed_set_from_dict(doc: Any) -> SeedSet:
     if not isinstance(doc, dict):
         raise TypeError(f"Seed document must be an object, got {type(doc).__name__}")
     version = int(doc.get("seed_schema_version", 0))
-    if version != SEED_SCHEMA_VERSION:
+    if version not in (1, SEED_SCHEMA_VERSION):
         raise ValueError(
-            f"Unsupported seed_schema_version {version}; this build reads {SEED_SCHEMA_VERSION}"
+            f"Unsupported seed_schema_version {version}; this build reads "
+            f"1-{SEED_SCHEMA_VERSION}"
         )
     center = _point(doc["center"], "center")
     radius = float(doc["radius"])
@@ -1215,6 +1484,14 @@ def seed_set_from_dict(doc: Any) -> SeedSet:
         seeds=seeds,
         target_unit=_point(doc.get("target_unit", (0.0, 0.0, 1.0)), "target_unit"),
         warnings=tuple(str(w) for w in doc.get("warnings", ())),
+        n_seeds_dropped=int(doc.get("n_seeds_dropped", 0)),
+        inner_arcs=tuple(
+            tuple(_point(p, "inner arc point") for p in arc)
+            for arc in doc.get("inner_arcs", ())
+        ),
+        # Closed iff the pinch rule dropped nothing; a v1 document has no
+        # pinch fields, so its inner ring is the whole (unbroken) curve.
+        inner_arcs_closed=int(doc.get("n_seeds_dropped", 0)) == 0,
     )
 
 
