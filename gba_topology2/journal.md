@@ -9807,3 +9807,18 @@ overload mypy prefers raises TypeError, so the call carries a
 sizing, vdW bonds drawn, ball/stick census via object name); full suite
 1978 passed / 7 skipped; ruff + mypy clean on the changed files. Live:
 inset upper-left, round sticks, per-element ball sizes, C10 badge.
+
+---
+
+## 2026-12-14 — Molecule inset pivots on the analysed atom
+
+The inset camera's focal point was the molecule centroid, so lockstep
+rotation spun the molecule about its centre while the main view orbited
+the analysed atom. `build_inset_renderer` now frames the camera on the
+CURRENT ATOM's position (centroid only as fallback when there is no
+current atom), so the highlighted ball sits at the pivot and switching
+atoms shifts the inset's origin to the new centre. `sync_inset_orientation`
+is unchanged — it preserves the inset focal point, so the new pivot
+survives every camera sync. Two headless tests added (pivot on current
+atom; centroid fallback). Full suite 1980 passed / 7 skipped; live check:
+drag-rotate keeps the accent atom centred in the inset.

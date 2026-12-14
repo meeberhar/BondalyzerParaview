@@ -18,9 +18,11 @@ cylindrical tube built with ``vtkTubeFilter`` on the two-point segment.
   the atoms the analysis reached (and the bonds between them).
 
 The renderer draws the molecule in WORLD coordinates and frames its own
-camera on the molecule centroid; the viewer couples the inset camera's
-ORIENTATION to the main camera (see :func:`sync_inset_orientation`) so the
-inset rotates in lockstep with the main view while keeping its own framing.
+camera with its focal point on the ATOM BEING ANALYSED; the viewer couples
+the inset camera's ORIENTATION to the main camera (see
+:func:`sync_inset_orientation`) so the inset rotates in lockstep with the
+main view -- about the analysed atom -- while keeping its own framing.
+Changing the analysed atom shifts the pivot.
 """
 
 from __future__ import annotations
@@ -247,11 +249,17 @@ def build_inset_renderer(
         actor.SetPosition(*np.asarray(atom.position, dtype=np.float64).tolist())
         renderer.AddActor(actor)
 
-    center = molecule.center()
+    # The camera orbits the ATOM BEING ANALYSED, not the molecule centroid:
+    # rotating the main view spins the molecule about the highlighted ball,
+    # and switching atoms shifts the inset's pivot to the new centre.
+    if current_atom is not None and current_atom in by_number:
+        pivot = np.asarray(by_number[int(current_atom)].position, dtype=np.float64)
+    else:
+        pivot = molecule.center()
     radius = max(molecule.radius(), 1.0)
     camera = renderer.GetActiveCamera()
-    camera.SetFocalPoint(*center.tolist())
-    camera.SetPosition(*(center + np.array([0.0, 0.0, 3.0 * radius])).tolist())
+    camera.SetFocalPoint(*pivot.tolist())
+    camera.SetPosition(*(pivot + np.array([0.0, 0.0, 3.0 * radius])).tolist())
     camera.SetViewUp(0.0, 1.0, 0.0)
     renderer.ResetCameraClippingRange()
 
@@ -272,7 +280,7 @@ def build_inset_renderer(
 def sync_inset_orientation(main_camera: Any, inset_camera: Any) -> None:
     """Copy the main camera's ORIENTATION onto the inset camera.
 
-    The inset keeps its own focal point (the molecule centroid) and its own
+    The inset keeps its own focal point (the analysed atom) and its own
     zoom; only the direction of projection and the view-up are copied, so the
     inset rotates in lockstep with the main view. Called from a
     ``ModifiedEvent`` observer on the main camera.

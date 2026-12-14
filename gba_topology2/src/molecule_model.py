@@ -176,7 +176,7 @@ class Molecule:
         return {a.atom_number: a for a in self.atoms}
 
     def center(self) -> NDArray[np.float64]:
-        """Centroid of all atoms; the origin the inset frames on.
+        """Centroid of all atoms; the inset's fallback pivot (no current atom).
 
         Returns:
             ``(3,)`` array; the origin when the molecule is empty.

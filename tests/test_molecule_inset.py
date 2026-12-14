@@ -163,6 +163,21 @@ class TestBuildInsetRenderer:
         positions = [a.GetPosition() for a in _balls(renderer)]
         assert (3.0, 0.0, 0.0) in positions
 
+    def test_camera_pivots_on_the_current_atom(self) -> None:
+        renderer = build_inset_renderer(_two_atom_molecule(), 2)
+        assert renderer.GetActiveCamera().GetFocalPoint() == pytest.approx(
+            (1.5, 0.0, 0.0)
+        )
+        renderer = build_inset_renderer(_two_atom_molecule(), 1)
+        assert renderer.GetActiveCamera().GetFocalPoint() == pytest.approx(
+            (0.0, 0.0, 0.0)
+        )
+
+    def test_camera_falls_back_to_centroid_without_current_atom(self) -> None:
+        renderer = build_inset_renderer(_two_atom_molecule(), None)
+        focal = np.asarray(renderer.GetActiveCamera().GetFocalPoint())
+        assert focal == pytest.approx(np.array([0.75, 0.0, 0.0]))
+
     def test_empty_molecule_yields_empty_renderer(self) -> None:
         renderer = build_inset_renderer(Molecule(), None)
         assert renderer.GetActors().GetNumberOfItems() == 0
