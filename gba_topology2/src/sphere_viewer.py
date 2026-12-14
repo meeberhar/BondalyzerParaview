@@ -3073,8 +3073,10 @@ def run_sphere_viewer(
     # Colours come from wedge_scene so the standalone scene builder and the
     # viewer cannot drift apart.
     wedge_inner_poly, wedge_inner_actor = _make_seed_actor(renderer, INNER_COLOR)
+    # Glyph radius 0.015 A: double the inner tube's 0.008 so each seed reads
+    # as a point ON the curve, not a bead lost inside it.
     wedge_seed_poly, wedge_seed_actor, _wedge_seed_src = _make_glyph_actor(
-        renderer, SEED_COLOR, 0.0075
+        renderer, SEED_COLOR, 0.015
     )
 
     # 8c. Wedge Step 3: the gradient-path bundle of the pinned basin. One
