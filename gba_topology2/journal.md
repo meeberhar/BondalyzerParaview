@@ -9687,3 +9687,42 @@ unchanged.
 instead of the volume's edge; "Both" still shows 35 trimmed wall paths + 35
 full inward spokes (critical_point: 35). Suite 1939 passed / 7 skipped;
 ruff/mypy clean on the gated trees.
+
+---
+
+## 2026-12-13 — Molecule inset, Stage 1A: the molecule the .plt describes
+
+**The goal (staged).** The sphere viewer analyses ONE atom; the operator wants
+an upper-right INSET -- a ball-and-stick model of the whole molecule, rotating
+in lockstep with the main view -- as the reference for how a wedge is oriented
+in the molecule. Stage 1: inset + coupling + Full/Analysed toggle. Stage 2
+(later): clicking inset atoms to select them.
+
+**What the .plt carries (verified on arwen.plt).** `ZoneType="Atoms"` zones,
+one per element, whose X/Y/Z are the full-molecule coordinates with `Aux
+AtomType/AtomColor/AtomElementNumber`; `ZoneType="InferredBonds"` zones, one
+per bond, endpoints in the zone NAME (`"C9-H28"`, weak contacts suffixed
+`" (vdW)"`); and the `AtomSphereData` zones whose centroids pin the analysed
+atoms' nuclei. The rows of one element zone are that element's atoms in
+ASCENDING atom-number order -- proven by matching all 33 bond endpoints
+against the concatenated zone rows.
+
+**The module.** `molecule_model.py` (pure, no VTK): `MoleculeAtom` /
+`MoleculeBond` / `Molecule` dataclasses; `parse_bond_name` (the `(vdW)` rule);
+`assign_atom_numbers` (bond-run rule -> analysed-anchor + contiguity rule ->
+sequential fallback); `read_molecule(plt_path)` streams the data section and
+SEEKS past every zone it does not want -- arwen's 854 MB read takes 2.3 s,
+touching only the 3 Atoms zones, 33 bond names, and 6 sphere centroids. The
+357.0 data-section marker sits at the header's END minus 4 on these files;
+the legacy extractor's whole-file byte search is a false-positive hazard, so
+the reader searches a 128-byte window around the header parser's stop.
+
+**Tests.** 22 tests: the numbering rules enumerated on synthetic inputs
+(arwen's exact offsets -- H runs 12..32), the fixture read on the committed
+18 KB `arwen_atoms_only.plt` (33 atoms, B/C/H census 1/11/21, CPK colours,
+fallback numbering), and the empty-molecule geometry. Gates clean.
+
+**Next (Stage 1B).** `build_inset_renderer` (CPK balls, cylinder sticks,
+current-atom accent, corner viewport) + viewer wiring: molecule once per .plt,
+`show_molecule_inset` switch, Full/Analysed toggle, camera ModifiedEvent
+orientation coupling.
