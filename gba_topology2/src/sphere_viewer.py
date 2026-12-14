@@ -27,7 +27,7 @@ import numpy.typing as npt
 
 # VTK Imports
 from vtkmodules.util import numpy_support
-from vtkmodules.vtkCommonCore import vtkLookupTable, vtkPoints
+from vtkmodules.vtkCommonCore import vtkCommand, vtkLookupTable, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 from vtkmodules.vtkFiltersCore import (
     vtkAppendPolyData,
@@ -252,6 +252,11 @@ from gba_topology2.src.micro_cluster import (
     MicroCluster,
     compute_micro_clusters,
 )
+from gba_topology2.src.molecule_inset import (
+    build_inset_renderer,
+    sync_inset_orientation,
+)
+from gba_topology2.src.molecule_model import Molecule, read_molecule
 from gba_topology2.src.morse_detector import CriticalPoint, compute_discrete_morse_cps
 from gba_topology2.src.params_loader import RestorePlan, resolve_restore_plan
 from gba_topology2.src.params_schema import (
@@ -2686,6 +2691,55 @@ def run_sphere_viewer(
     interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
     interactor.Initialize()
 
+    # Molecule inset (upper-right): the ball-and-stick reference view.
+    # The molecule is a property of the FILE, not the atom, so it is read
+    # once per .plt and cached across atom switches; the inset RENDERER is
+    # rebuilt whenever the current atom, the mode, or the file changes.
+    # read_molecule seeks past every zone it does not want, so even the
+    # 854 MB arwen file costs ~2 s at first launch.
+    molecule_cache: dict[str, Molecule] = {}
+
+    def _molecule_for(plt_path: str) -> Molecule:
+        cached = molecule_cache.get(plt_path)
+        if cached is not None:
+            return cached
+        try:
+            cached = read_molecule(plt_path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"[sphere_viewer] molecule read failed for {plt_path}: {exc}")
+            cached = Molecule()
+        molecule_cache[plt_path] = cached
+        return cached
+
+    inset_renderer: vtkRenderer | None = None
+
+    def _rebuild_inset() -> None:
+        """Rebuild the inset renderer for the current file, atom, and mode."""
+        nonlocal inset_renderer
+        if inset_renderer is not None:
+            render_window.RemoveRenderer(inset_renderer)
+            inset_renderer = None
+        if not bool(state.show_molecule_inset):
+            return
+        molecule = _molecule_for(session.plt_path)
+        if molecule.n_atoms == 0:
+            return
+        inset_renderer = build_inset_renderer(
+            molecule,
+            session.atom_number,
+            str(state.molecule_inset_mode or "full"),
+        )
+        render_window.AddRenderer(inset_renderer)
+
+    def _sync_inset_camera(_caller: Any, _event: Any) -> None:
+        """Mirror the main camera's orientation onto the inset (lockstep)."""
+        if inset_renderer is not None:
+            sync_inset_orientation(
+                renderer.GetActiveCamera(), inset_renderer.GetActiveCamera()
+            )
+
+    renderer.GetActiveCamera().AddObserver(vtkCommand.ModifiedEvent, _sync_inset_camera)
+
     # Orientation axes
     axes_actor = vtkAxesActor()
     axes_actor.SetShaftTypeToCylinder()
@@ -3351,6 +3405,14 @@ def run_sphere_viewer(
     state.wedge_surface_trim_a = 0.0  # 0.0 = auto: the shortest path's length
     state.wedge_surface_rows = 24
     state.wedge_surface_status = ""
+    # Molecule inset: the upper-right ball-and-stick reference view of the
+    # WHOLE molecule (mode "full") or the analysed subset (mode "analyzed").
+    # It rotates in lockstep with the main view and singles out the atom
+    # being analysed, so the operator sees how a wedge is oriented in the
+    # molecule. Session-scoped workflow state, like the wedge keys: NOT in
+    # the params snapshot.
+    state.show_molecule_inset = True
+    state.molecule_inset_mode = "full"
     # The handoff image: the boundary switches as the basin locator left them,
     # captured on entering "View wedge". The wedge viewer treats that image as
     # its input and never writes back into it -- isolation rewrites the
@@ -7160,6 +7222,10 @@ def run_sphere_viewer(
         render_window.SetWindowName(
             f"gba_topology2 - Sphere Viewer: {session.atom_info['atom_name']}"
         )
+        # The inset singles out the atom being analysed, so a new session --
+        # atom switch or file switch -- rebuilds it. The molecule itself is
+        # cached per file; a file switch pays the read once.
+        _rebuild_inset()
 
     @state.change("selected_atom")
     def on_atom_change(**kwargs: Any) -> None:
@@ -8235,6 +8301,19 @@ def run_sphere_viewer(
 
     # Initial pipeline update
     update_field()
+    _rebuild_inset()
+    render_window.Render()
+
+    @state.change("show_molecule_inset", "molecule_inset_mode")
+    def on_molecule_inset_param_change(**kwargs: Any) -> None:
+        """Rebuild (or hide) the molecule inset when its switch or mode moves.
+
+        The renderer is a handful of small primitives, so a rebuild is a few
+        milliseconds; the molecule itself is cached per file and never re-read.
+        """
+        _rebuild_inset()
+        render_window.Render()
+        request_view_update()
 
     # UI Layout
     with SinglePageWithDrawerLayout(server, vuetify_config=VUE3_THEME_CONFIG) as layout:
@@ -11508,6 +11587,33 @@ def run_sphere_viewer(
                 color="primary",
                 tooltip="Frame the view on the atom and orbit about its nucleus",
             )
+            # Molecule inset: the upper-right ball-and-stick reference view.
+            # The switch hides the inset renderer; the toggle chooses the whole
+            # molecule or the analysed subset. The current atom is always the
+            # coloured one; everything else is dimmed grey.
+            with html.Div(classes="d-flex align-center ml-3"):
+                v3.VSwitch(
+                    label="Molecule inset",
+                    v_model=("show_molecule_inset", True),
+                    density="compact",
+                    hide_details=True,
+                    color="teal",
+                    tooltip=(
+                        "Upper-right ball-and-stick view of the molecule; it "
+                        "rotates with the main view and singles out the atom "
+                        "being analysed"
+                    ),
+                )
+                with v3.VBtnToggle(
+                    v_model=("molecule_inset_mode", "full"),
+                    density="compact",
+                    classes="ml-2",
+                    divided=True,
+                    color="teal",
+                    v_if="show_molecule_inset",
+                ):
+                    v3.VBtn("Full", value="full")
+                    v3.VBtn("Analysed", value="analyzed")
 
         # 3D Viewport with direct clicking
         with layout.content:

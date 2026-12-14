@@ -9726,3 +9726,48 @@ fallback numbering), and the empty-molecule geometry. Gates clean.
 current-atom accent, corner viewport) + viewer wiring: molecule once per .plt,
 `show_molecule_inset` switch, Full/Analysed toggle, camera ModifiedEvent
 orientation coupling.
+
+---
+
+## 2026-12-14 — Molecule inset Stage 1B/1C: ball-and-stick reference view wired into the sphere viewer
+
+**What landed.** `gba_topology2/src/molecule_inset.py` builds a corner
+renderer from a `Molecule`: CPK-coloured spheres (radius 0.30x the shortest
+covalent bond), grey cylinder sticks for covalent bonds only (vdW contacts
+skipped per the Stage 1 decision), every atom except the current one dimmed
+to `DIM_GRAY (0.45, 0.45, 0.48)`, and a `vtkTextActor` badge naming the
+current atom pinned to the viewport's lower-left. The renderer occupies
+`INSET_VIEWPORT = (0.74, 0.72, 1, 1)` at `Layer(1)` so it composites over
+the main scene. `sync_inset_orientation` copies the main camera's
+direction-of-projection and view-up into the inset camera while keeping the
+inset's own focal point and zoom, so the inset rotates in lockstep with the
+main view without drifting.
+
+**Viewer wiring** (`sphere_viewer.py`): a `molecule_cache` keyed by .plt path
+(`_molecule_for`) reads the molecule once per dataset; `_rebuild_inset`
+rebuilds the inset actors on atom switch, mode toggle, and `adopt_session`;
+`_sync_inset_camera` is installed as a `vtkCommand.ModifiedEvent` observer on
+the main camera. Session-scoped state keys `show_molecule_inset` (default
+on) and `molecule_inset_mode` (`"full"` / `"analyzed"`) drive a VSwitch and
+a Full/Analysed VBtnToggle in the toolbar. The initial build runs after
+`update_field()` so the inset is present on first paint.
+
+**Gotchas found.**
+- This VTK binding has no `vtkRenderer.AddActor2D`; the general
+  `AddViewProp` accepts the 2D badge.
+- `vtkActorCollection` is not iterable (runtime *and* mypy); enumerate with
+  `GetItemAsObject(i)` — the tests use a `_actors()` helper.
+- `v3.VBtnToggle` must use the context-manager form; `children=` renders a
+  duplicate unbound pair.
+
+**Verification.** 16 headless tests in `tests/test_molecule_inset.py`
+(viewport, actor census, accent/dim colours, vdW exclusion, analysed-mode
+subset, current-atom-always-visible, orientation sync, fixture census).
+Full suite 1977 passed / 7 skipped; ruff and mypy clean on the gated trees
+(the 14 residual mypy errors live in the user's in-flight
+`test_sphere_viewer_basin_groups.py`). Live check on the arwen probe: inset
+upper-right, rotation lockstep by mouse drag, Full/Analysed toggle, atom
+switch moves the accent, and the "C10" badge renders in the inset corner.
+
+**Next (Stage 2).** Clicking an atom in the inset to switch the analysed
+atom (picking in the inset renderer, hit-testing the ball actors).
