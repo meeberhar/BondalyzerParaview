@@ -12,8 +12,9 @@ representation: balls use per-element COVALENT RADII scaled by
 ``(vdW)`` contacts alike -- the .plt's ``InferredBonds`` zones) is a
 cylindrical tube built with ``vtkTubeFilter`` on the two-point segment.
 
-- The atom being analysed wears its full CPK colour; every other atom is
-  dimmed grey, so the eye finds the centre of the wedge instantly.
+- The atom being analysed is YELLOW, every atom that CAN be analysed is
+  WHITE, and the rest are dimmed grey, so the eye finds the centre of the
+  wedge and the analysable set instantly.
 - ``mode="full"`` draws the whole molecule; ``mode="analyzed"`` draws only
   the atoms the analysis reached (and the bonds between them).
 
@@ -56,8 +57,14 @@ __all__ = [
 #: Normalised viewport of the inset: the upper-left quarter, inset a little.
 INSET_VIEWPORT: tuple[float, float, float, float] = (0.0, 0.72, 0.26, 1.0)
 
-#: The grey every non-current atom wears, so the CPK current atom pops.
+#: The grey every non-analysed atom wears, so the white/yellow atoms pop.
 DIM_GRAY: tuple[float, float, float] = (0.45, 0.45, 0.48)
+
+#: White: every atom that CAN be analysed.
+ANALYZED_WHITE: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+#: Yellow: the atom currently being analysed.
+CURRENT_YELLOW: tuple[float, float, float] = (1.0, 0.85, 0.10)
 
 #: Stick colour: a mid grey that reads against both the dark background and
 #: the dimmed balls.
@@ -241,9 +248,13 @@ def build_inset_renderer(
         actor.SetMapper(vtkPolyDataMapper())
         actor.GetMapper().SetInputConnection(ball.GetOutputPort())
         if atom.atom_number == current_atom:
-            actor.GetProperty().SetColor(*hex_to_rgb(atom.color_hex))
+            # The atom being analysed: yellow, the viewer's highlight colour.
+            actor.GetProperty().SetColor(*CURRENT_YELLOW)
             actor.GetProperty().SetAmbient(0.9)
             actor.GetProperty().SetDiffuse(0.6)
+        elif atom.analyzed:
+            # Reachable for analysis: white, so the set pops against the dim.
+            actor.GetProperty().SetColor(*ANALYZED_WHITE)
         else:
             actor.GetProperty().SetColor(*DIM_GRAY)
         actor.SetPosition(*np.asarray(atom.position, dtype=np.float64).tolist())

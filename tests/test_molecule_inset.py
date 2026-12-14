@@ -15,6 +15,8 @@ from vtkmodules.vtkRenderingCore import vtkCamera
 
 from gba_topology2.src.data_paths import require_fixture
 from gba_topology2.src.molecule_inset import (
+    ANALYZED_WHITE,
+    CURRENT_YELLOW,
     DIM_GRAY,
     INSET_VIEWPORT,
     ball_radius_for,
@@ -99,33 +101,43 @@ class TestBuildInsetRenderer:
         assert len(_balls(renderer)) == 2
         assert len(_sticks(renderer)) == 1
 
-    def test_current_atom_wears_cpk_not_gray(self) -> None:
-        mol = Molecule(
-            atoms=(
-                MoleculeAtom(1, "C", 6, np.zeros(3), "#ff0000", analyzed=True),
-                _atom(2, "H", (1.5, 0.0, 0.0)),
-            ),
-            bonds=(MoleculeBond(1, 2, True),),
-        )
-        renderer = build_inset_renderer(mol, 1)
+    def test_current_atom_is_yellow(self) -> None:
+        renderer = build_inset_renderer(_two_atom_molecule(), 1)
         colors = [
             actor.GetProperty().GetColor()
             for actor in _balls(renderer)
             if actor.GetPosition() == (0.0, 0.0, 0.0)
         ]
         assert len(colors) == 1
-        assert colors[0][0] == pytest.approx(1.0)
-        assert colors[0][1] == pytest.approx(0.0)
+        assert colors[0] == pytest.approx(CURRENT_YELLOW)
 
-    def test_non_current_atoms_are_dim_gray(self) -> None:
+    def test_analyzed_atoms_are_white(self) -> None:
+        # Atom 2 is analyzed (see _atom) but not current: white.
         renderer = build_inset_renderer(_two_atom_molecule(), 1)
-        dimmed = [
+        whites = [
             actor
             for actor in _balls(renderer)
             if actor.GetPosition() == (1.5, 0.0, 0.0)
         ]
-        assert len(dimmed) == 1
-        assert dimmed[0].GetProperty().GetColor() == pytest.approx(DIM_GRAY)
+        assert len(whites) == 1
+        assert whites[0].GetProperty().GetColor() == pytest.approx(ANALYZED_WHITE)
+
+    def test_non_analyzed_atoms_are_dim_gray(self) -> None:
+        mol = Molecule(
+            atoms=(
+                _atom(1, "C", (0.0, 0.0, 0.0)),
+                _atom(3, "H", (3.0, 0.0, 0.0)),  # number 3: not analyzed
+            ),
+            bonds=(),
+        )
+        renderer = build_inset_renderer(mol, 1)
+        grays = [
+            actor
+            for actor in _balls(renderer)
+            if actor.GetPosition() == (3.0, 0.0, 0.0)
+        ]
+        assert len(grays) == 1
+        assert grays[0].GetProperty().GetColor() == pytest.approx(DIM_GRAY)
 
     def test_vdw_bonds_are_drawn(self) -> None:
         # The inset shows ALL inferred bonds, covalent and (vdW) alike,
@@ -182,11 +194,10 @@ class TestBuildInsetRenderer:
         renderer = build_inset_renderer(Molecule(), None)
         assert renderer.GetActors().GetNumberOfItems() == 0
 
-    def test_unknown_current_atom_dims_everything(self) -> None:
+    def test_unknown_current_atom_leaves_analyzed_atoms_white(self) -> None:
         renderer = build_inset_renderer(_two_atom_molecule(), 99)
         for actor in _balls(renderer):
-            if actor.GetPosition() in ((0.0, 0.0, 0.0), (1.5, 0.0, 0.0)):
-                assert actor.GetProperty().GetColor() == pytest.approx(DIM_GRAY)
+            assert actor.GetProperty().GetColor() == pytest.approx(ANALYZED_WHITE)
 
     def test_fixture_molecule_actors(self) -> None:
         mol = read_molecule(ATOMS_ONLY_PLT)

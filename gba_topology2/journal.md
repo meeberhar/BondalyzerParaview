@@ -9822,3 +9822,17 @@ is unchanged — it preserves the inset focal point, so the new pivot
 survives every camera sync. Two headless tests added (pivot on current
 atom; centroid fallback). Full suite 1980 passed / 7 skipped; live check:
 drag-rotate keeps the accent atom centred in the inset.
+
+---
+
+## 2026-12-14 — Molecule inset colour code: yellow = current, white = analysable
+
+Replaced the CPK-current/dim-everything scheme: the atom being analysed is
+now YELLOW (`CURRENT_YELLOW`), every atom that CAN be analysed is WHITE
+(`ANALYZED_WHITE`, from the `AtomSphereData` zones via
+`MoleculeAtom.analyzed`), and the rest stay `DIM_GRAY`. The inset now
+reads as a map of the analysable set around the current wedge centre.
+`hex_to_rgb` stays exported (CPK hex parsing is still model data). Tests
+rewritten for the three-way colour code (20 pass); full suite 1981
+passed / 7 skipped; live check on arwen C10: white analysable atoms,
+yellow pivot, grey remainder.
