@@ -216,6 +216,77 @@ class TestGate:
         assert out.points[0] == pytest.approx(tuple(SADDLE * RADIUS), abs=1e-9)
         assert out.points[-1] == pytest.approx(tuple(MIN_B * RADIUS), abs=1e-9)
 
+    def _run_row(self, row: dict[str, Any]) -> RefinedConnection:
+        return refine_connection(
+            row,
+            saddle_unit=SADDLE,
+            target_unit=MIN_B,
+            f=_sampler(TO_MIN),
+            step_rad=PITCH,
+            radius=RADIUS,
+            center=None,
+            span=2.0,
+            saddle_start_unit=SADDLE_SOUTH,
+            target_within_rad=MIN_DISC,
+            saddle_within_rad=SADDLE_DISC,
+        )
+
+    def test_connector_adopted_arc_is_adopted_as_traced(self) -> None:
+        # A connector-adopted vertex row carries cross_track_deg=None (the cone
+        # never named the target) and the connector's own traced polyline in
+        # arc_points. That arc IS the field's answer -- re-tracing from the port
+        # stalls on arwen atom 9 (SAD_1754[0]->E-MIN_MC4 comes back
+        # no_meet:stalled) and falls back to the great arc the operator
+        # reported. The connector's path must be adopted, not re-derived.
+        row = _branch(aim=0.0)
+        row["cross_track_deg"] = None
+        arc = (
+            tuple(SADDLE * RADIUS),
+            tuple(_latlon(-30.0, 25.0) * RADIUS),
+            tuple(MIN_B * RADIUS),
+        )
+        row["arc_points"] = arc
+        row["connector_method"] = "gradient"
+        out = self._run_row(row)
+        assert out.method == "traced"
+        assert out.status == "connector"
+        assert out.points == arc
+        assert out.is_traced
+        assert not out.is_geodesic_fallback
+        assert out.aim_deg == 0.0
+
+    def test_connector_adopted_geodesic_arc_is_a_fallback(self) -> None:
+        # A connector whose own method was "geodesic" carried a straight chord,
+        # so the adopted path is a great circle -- and it must be classified as
+        # a FALLBACK (the cone never aimed there), not a gate-pass.
+        row = _branch(aim=0.0)
+        row["cross_track_deg"] = None
+        row["arc_points"] = (tuple(SADDLE * RADIUS), tuple(MIN_B * RADIUS))
+        row["connector_method"] = "geodesic"
+        out = self._run_row(row)
+        assert out.method == "geodesic"
+        assert out.status == "connector"
+        assert out.is_geodesic_fallback
+
+    def test_missing_aim_without_arc_fails_the_gate_and_traces(self) -> None:
+        # No aim AND no connector arc: there is no evidence the great circle is
+        # right, so the row must trace like any off-target seed. None must NOT
+        # read as "aims perfectly" (the gate coerced None to 0.0 and drew a
+        # great circle for MC17->MC4 on arwen atom 9).
+        row = _branch(aim=0.0)
+        row["cross_track_deg"] = None
+        out = self._run_row(row)
+        assert out.status not in ("geodesic", "connector")
+        assert out.aim_deg == 0.0
+
+    def test_absent_aim_key_fails_the_gate_too(self) -> None:
+        # A row rehydrated from an old snapshot may omit the key entirely; same
+        # verdict as an explicit None.
+        row = _branch(aim=0.0)
+        del row["cross_track_deg"]
+        out = self._run_row(row)
+        assert out.status not in ("geodesic", "connector")
+
     def test_unknown_kind_is_unrefined_not_dropped(self) -> None:
         out = refine_connection(
             _branch(kind="sideways", aim=99.0),

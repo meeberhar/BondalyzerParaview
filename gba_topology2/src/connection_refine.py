@@ -239,7 +239,10 @@ class RefinedConnection:
             ``unrefined`` nothing worked. The great circle is kept, so a
             connection is never lost to refinement, and the reason is in ``status``.
         points: World-frame polyline of the refined connection, saddle first.
-        aim_deg: The ``cross_track_deg`` the gate was applied to.
+        aim_deg: The ``cross_track_deg`` the gate was applied to. 0.0 when the
+            row carried no measurement (a connector-adopted vertex), which
+            skips the gate and adopts the connector's traced arc -- see
+            :func:`refine_connection`.
         meeting_deg: The aim angle at the moment of meeting; None when the legs
             never met. It is the measurement behind ``met``, so a meeting at 2.9
             deg (just inside tolerance) is distinguishable from one at 0.1 deg.
@@ -552,6 +555,10 @@ def refine_connection(
 
     The three attempts, in the order the operator asked for them:
 
+    0. **Connector.** A row with no aim measurement (``cross_track_deg`` is
+       None) is a connector-adopted vertex: the field, not the cone, named its
+       target, and the row carries that connector's traced ``arc_points``. The
+       connector's path is adopted as the refined path.
     1. **Gate.** ``|cross_track_deg| <= aim_gate_deg`` keeps the great circle.
     2. **Saddle side.** Follow the field from the saddle's port -- down for a
        descent, up for an ascent -- and stop when it aims at the target.
@@ -569,9 +576,10 @@ def refine_connection(
     field is degenerate, and the completion runs in on the radial.
 
     Args:
-        branch: The vertex-target row (object or dict). Only ``saddle_id``,
-            ``target_id``, ``kind``, ``branch_index`` and ``cross_track_deg`` are
-            read.
+        branch: The vertex-target row (object or dict). ``saddle_id``,
+            ``target_id``, ``kind``, ``branch_index`` and ``cross_track_deg``
+            are always read; ``arc_points`` and ``connector_method`` are read
+            when the aim is missing (a connector-adopted row).
         saddle_unit: Saddle centre, centred unit radial.
         target_unit: Target centre, centred unit radial.
         f: Field sampler on centred unit radials.
@@ -614,7 +622,16 @@ def refine_connection(
     target_id = str(_get(branch, "target_id", "") or "")
     kind = str(_get(branch, "kind", ""))
     branch_index = int(_get(branch, "branch_index", 0) or 0)
-    aim = float(_get(branch, "cross_track_deg", 0.0) or 0.0)
+    # A MISSING aim is not a perfect aim. The cone measures cross_track_deg for
+    # every target it finds, so None means the cone never answered this branch --
+    # a connector-adopted row, whose target came from the field, not the cone.
+    # Coercing None to 0.0 reads as "the seed aims perfectly", passes the gate,
+    # and draws a great circle for exactly the connections the connector proved
+    # are NOT great circles (arwen atom 9: MC17->MC4 and MC15->MC4). A row with
+    # no measurement must trace.
+    aim_raw = _get(branch, "cross_track_deg", None)
+    aim = 0.0 if aim_raw is None else float(aim_raw)
+    aim_measured = aim_raw is not None
     gc = math.degrees(angular_distance(saddle_unit, target_unit))
 
     def result(**kw: Any) -> RefinedConnection:
@@ -638,9 +655,33 @@ def refine_connection(
 
     if kind not in ("ascent", "descent"):
         return result(method="unrefined", points=geodesic, status="bad_kind")
+    # A row with NO aim measurement (``cross_track_deg`` is None) is a
+    # connector-adopted vertex: the cone never named the target, the FIELD did,
+    # and the row already carries the connector's own traced polyline in
+    # ``arc_points``. That arc IS the refinement -- Step 3 walked it on the
+    # gradient, which is exactly what level 1 is trying to find here, and
+    # re-tracing from the port stalls on this dataset (measured on arwen atom 9:
+    # SAD_1754[0]->E-MIN_MC4 and SAD_8294[1]->E-MIN_MC4 both come back
+    # ``no_meet:stalled`` and fall back to the great circle the operator
+    # reported as "a great arc"). Adopt the connector's path. A connector whose
+    # own method was ``geodesic`` carried a straight chord, so it keeps
+    # ``method="geodesic"`` with a status that marks it a fallback, not a
+    # gate-pass.
+    if not aim_measured:
+        arc = _get(branch, "arc_points", ()) or ()
+        if len(arc) >= 2:
+            connector_method = str(_get(branch, "connector_method", "") or "")
+            return result(
+                method="traced" if connector_method == "gradient" else "geodesic",
+                points=tuple(tuple(float(c) for c in p) for p in arc),
+                status="connector",
+            )
     # The gate. A seed that already aims at its target needs no field at all, and
     # saying so is the finding: on the test dataset this is every ascent branch.
-    if abs(aim) <= aim_gate_deg:
+    # An unmeasured aim with no connector arc to adopt falls through it: there is
+    # no evidence the great circle is right, so the row traces like any
+    # off-target seed.
+    if aim_measured and abs(aim) <= aim_gate_deg:
         return geodesic_result("geodesic")
 
     # A descent drains to a minimum, so it follows -grad from the saddle; an
@@ -980,7 +1021,7 @@ def summarize_refined(
     if fallbacks:
         warnings.append(
             f"{len(fallbacks)} connection(s) could NOT be traced and are drawn as "
-            "great circles ONLY (the connector, marked gold): "
+            "great circles ONLY (hidden when great-circle fallbacks are off): "
             + ", ".join(
                 f"{r.saddle_id}[{r.branch_index}]->{r.target_id} ({r.status})"
                 for r in fallbacks[:8]

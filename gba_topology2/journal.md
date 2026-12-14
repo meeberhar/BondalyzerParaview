@@ -9882,3 +9882,53 @@ summary counts), 3 descent-rescue tests (`tests/test_max_connection.py`,
 incl. saddle-occlusion-not-rescued and no-field-unchanged). The status tuple
 grows to five (`connector` before `no_target`). Full suite 1992 passed /
 7 skipped; ruff and mypy clean on the gated trees.
+
+## Connector-adopted boundaries: the refine gate must not read "no aim" as "perfect aim"
+
+The connector adoption above fixed the vertex table and broke the drawing. The
+operator's report: "MC17's connectors are correct, linking MC17 to MC4, the path
+is nearly what it should be. But the refined boundary connecting the same two CPs
+is a great arc ... I don't understand why, after finding this path, it is not
+undergoing refinement at any level."
+
+The refine gate read the vertex row's aim like this:
+
+```python
+aim = float(_get(branch, "cross_track_deg", 0.0) or 0.0)
+if abs(aim) <= aim_gate_deg:
+    return geodesic_result("geodesic")
+```
+
+`cross_track_deg` is the cone's measurement of the target off the launch great
+circle, and a gradient connector record carries `None` there by design ("a traced
+valley is not measured against the ray"). An adopted row inherits it, so `None or
+0.0` became `0.0` -- "the seed aims perfectly" -- the 5 deg gate passed, and level
+1 returned the great circle without sampling the field once. The snapshot proved
+it: `connection_refine_stats.descent.n_geodesic_gate: 2`, exactly the two
+connector rows, `SAD_1754[0]->E-MIN_MC4` and `SAD_8294[1]->E-MIN_MC4`.
+
+Two changes in `refine_connection`:
+
+* **A missing aim is not a perfect aim.** `cross_track_deg is None` (or the key
+  being absent on an old snapshot) means the cone never answered the branch. It
+  cannot pass a gate that measures what the cone saw.
+* **An adopted row adopts the connector's arc.** The row already carries the
+  connector's traced polyline in `arc_points`, world frame, the same frame
+  `RefinedConnection.points` uses. That arc IS the refinement -- Step 3 walked it
+  on the gradient, which is what level 1 is trying to find. Re-tracing from the
+  port is not equivalent: measured on this dataset both rows come back
+  `no_meet:stalled` and fall back to the great circle, so the gate fix alone
+  leaves the operator's complaint standing. A connector whose own method was
+  `geodesic` carried a straight chord, so it keeps `method="geodesic"` with
+  `status="connector"`, which `is_geodesic_fallback` classifies as a fallback --
+  the cone never aimed there, so it is not a gate-pass.
+
+Headless verification on the reported snapshot: the descent table is
+`{("traced","connector"): 2, ("traced","arrived"): 8}` -- `n_geodesic_gate=0`,
+`n_geodesic_fallback=0`, and the two adopted paths are the connector's 100- and
+99-point gradient arcs (curvature ratios 1.535 and 1.533 over the straight chord).
+
+Tests: 4 gate tests (`tests/test_connection_refine.py`) -- adopted gradient arc,
+adopted geodesic arc classified as fallback, missing aim without an arc traces,
+absent key traces. Full suite 1996 passed / 7 skipped; ruff and mypy clean on the
+gated trees.
