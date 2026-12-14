@@ -1106,19 +1106,6 @@ def generate_seeds(
     # radius as they go round), so a seed can also cross a NEARBY concavity --
     # the perpendicular normal wraps around the tip of a petal. Raising
     # offset_spacings does not fix that case, hence the wording.
-    warnings: tuple[str, ...] = ()
-    inside = inside_ring(pts, t_unit, np.asarray(inner, dtype=np.float64))
-    n_outside = int((~inside).sum())
-    if n_outside:
-        message = (
-            f"{n_outside} of {len(inside)} seeds fall outside the boundary's "
-            f"geodesic arcs: the inward offset {distance:.6f} A crosses the "
-            "boundary, either because it does not clear the arcs' bulge toward "
-            "the enclosed extremum or because it wraps around a concavity. "
-            "Adjust offset_spacings."
-        )
-        warnings = (message,)
-
     # Arc length along the ORIGINAL ring at each seed's parent point, so the
     # table can say where on the boundary a seed came from. The parent index is
     # clamped, not wrapped: the last seeds sit on the closing arc, whose start
@@ -1132,6 +1119,25 @@ def generate_seeds(
     # pinch_spacings mesh spacings has no interior to seed -- the inward step
     # crosses the far wall. Drop those seeds and open the inner curve there.
     keep, pinch_note = _pinch_keep_flags(pts, parent, radius, spacing, pinch_spacings)
+    kept_idx = np.array([j for j, k in enumerate(keep) if k], dtype=int)
+
+    # The inside check runs on the KEPT seeds only: a dropped seed is not
+    # reported as "outside", it seeds nothing at all.
+    warnings: tuple[str, ...] = ()
+    if pinch_note:
+        warnings = (pinch_note,)
+    inside = inside_ring(pts, t_unit, np.asarray(inner, dtype=np.float64))
+    n_outside = int((~inside[kept_idx]).sum())
+    if n_outside:
+        message = (
+            f"{n_outside} of {len(kept_idx)} seeds fall outside the boundary's "
+            f"geodesic arcs: the inward offset {distance:.6f} A crosses the "
+            "boundary, either because it does not clear the arcs' bulge toward "
+            "the enclosed extremum or because it wraps around a concavity. "
+            "Adjust offset_spacings."
+        )
+        warnings = (*warnings, message)
+
     seeds: list[SeedPoint] = []
     for j, unit in enumerate(inner):
         if not keep[j]:

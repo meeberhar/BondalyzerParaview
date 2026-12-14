@@ -9996,3 +9996,20 @@ drops nothing, arcs open at the pinch, arcs on the sphere, v2 round trip, v1
 back-compat, `generate_seeds` obeys too). `tests/test_wedge_scene.py`: pinched
 ring draws one open polyline per run, one offset line per seed. Full suite
 2009 passed / 7 skipped; ruff and mypy clean on the gated trees.
+
+## 2026-12-14 — The inside warning counts kept seeds, not dropped ones
+
+Follow-up to the pinch rule. `generate_seeds` ran the "seeds fall outside the
+boundary's geodesic arcs" check over ALL inner points, including the ones the
+pinch rule had just dropped, while `generate_seeds_by_angle` (written later)
+scoped the count to the kept seeds. Same basin, two different warnings: on
+arwen MC5 the angle path reports "12 of 41" (correct) and the segment path
+would have reported "34 of 63" (22 of them seeds that launch nothing). The
+user read the inflated count as the pinch fix having been reverted by the
+glyph-size commit; the code was verified intact (`git diff 5401f13..HEAD`
+touches only the glyph radius), the message was the liar.
+
+`generate_seeds` now computes `keep`/`kept_idx` first, emits the pinch note,
+then counts outside-ness over `inside[kept_idx]` only, matching the angle
+path. A dropped seed is not "outside", it seeds nothing at all. Full suite
+2009 passed / 7 skipped; ruff and mypy clean on the touched module.
