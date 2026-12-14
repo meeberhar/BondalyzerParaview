@@ -1831,6 +1831,62 @@ def test_descent_a_maximum_on_the_meridian_occludes() -> None:
     assert conn.blocker_polarity == "maximum"
 
 
+def test_descent_occluded_by_a_maximum_falls_to_the_well_beyond() -> None:
+    """The arwen atom 9 fix: a descent ray flying INTO a maximum is uphill.
+
+    On the ascent, flying over a minimum toward a maximum is a topological
+    finding, so occluded branches are not rescued. The mirror is not a finding:
+    a downhill ray that enters a MAXIMUM's disc is climbing, so occlusion by a
+    maximum is rescue-eligible. The field's well sits beyond the maximum, the
+    fall drains into it, and the record is the gradient's.
+    """
+    seed = _seed("SAD_1", [_branch(0, 0.0, kind="descent")])
+    targets = [
+        _target("MIN_1", "minimum", 70.0, 0.0, value=-1.0),
+        _target("MAX_9", "maximum", 40.0, 0.0, value=2.0, disc_deg=5.0),
+    ]
+    geodesic = connect_seed_to_minima([seed], targets, R, PITCH)
+    assert geodesic[0].status == "occluded"
+    assert geodesic[0].blocker_polarity == "maximum"
+
+    pts, f = _mesh_and_well(_pt(70.0, 0.0))
+    conn = connect_seed_to_minima([seed], targets, R, PITCH, mesh_pts=pts, f_vals=f)[0]
+    assert conn.status == "connected"
+    assert conn.min_id == "MIN_1"
+    assert conn.method == "gradient"
+    assert conn.failure_gate == "occluded"
+
+
+def test_descent_occluded_by_a_saddle_is_still_not_rescued() -> None:
+    """Occlusion by a SADDLE stays a resolved separatrix verdict, field or not."""
+    seed = _seed("SAD_1", [_branch(0, 20.0, kind="descent")])
+    targets = [
+        _target("MIN_1", "minimum", 70.0, 20.0, value=-1.0),
+        _target("SAD_9", "saddle", 35.0, 20.0, value=0.0, disc_deg=8.0),
+    ]
+    pts, f = _mesh_and_well(_pt(70.0, 20.0))
+    conn = connect_seed_to_minima([seed], targets, R, PITCH, mesh_pts=pts, f_vals=f)[0]
+    assert conn.status == "occluded"
+    assert conn.blocker_id == "SAD_9"
+    assert conn.method == "geodesic"
+
+
+def test_descent_maximum_occlusion_without_a_field_stays_occluded() -> None:
+    """No field supplied: the pure-geodesic contract is untouched."""
+    seed = _seed("SAD_1", [_branch(0, 0.0, kind="descent")])
+    targets = [
+        _target("MIN_1", "minimum", 70.0, 0.0, value=-1.0),
+        _target("MAX_9", "maximum", 40.0, 0.0, value=2.0, disc_deg=5.0),
+    ]
+    pts, f = _mesh_and_well(_pt(70.0, 0.0))
+    conns = connect_seed_to_minima([seed], targets, R, PITCH, mesh_pts=pts, f_vals=None)
+    assert conns[0].status == "occluded"
+    assert conns[0].method == "geodesic"
+    conns = connect_seed_to_minima([seed], targets, R, PITCH, mesh_pts=None, f_vals=f)
+    assert conns[0].status == "occluded"
+    assert conns[0].method == "geodesic"
+
+
 def test_descent_pick_nearest_and_is_order_independent() -> None:
     """Two minima on the meridian: the nearest wins; pool order cannot matter."""
     seed = _seed("SAD_1", [_branch(0, 0.0, kind="descent")])

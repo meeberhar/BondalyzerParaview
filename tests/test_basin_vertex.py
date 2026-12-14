@@ -37,6 +37,8 @@ from gba_topology2.src.basin_vertex import (
 from gba_topology2.src.max_connection import (
     ARC_SAMPLES,
     ConnectionTarget,
+    MaxConnection,
+    MinConnection,
 )
 from gba_topology2.src.saddle_launch import LaunchBranch, SaddleLaunchSeed
 from gba_topology2.src.sphere_frame import angular_distance, to_global, unit
@@ -250,9 +252,20 @@ def test_indistinguishable_on_both_parameters_is_ambiguous() -> None:
     )
 
 
-def test_status_set_is_the_documented_four() -> None:
-    """The card and the export both switch on this tuple; it must not drift."""
-    assert VERTEX_STATUSES == ("unique", "tie_broken", "ambiguous", "no_target")
+def test_status_set_is_the_documented_five() -> None:
+    """The card and the export both switch on this tuple; it must not drift.
+
+    "connector" is the adoption verdict: the cone saw nothing and the Step 3
+    connector's field-resolved target stood in. It ranks above "no_target"
+    because it IS a target.
+    """
+    assert VERTEX_STATUSES == (
+        "unique",
+        "tie_broken",
+        "ambiguous",
+        "connector",
+        "no_target",
+    )
 
 
 # --- the direction gate -------------------------------------------------------
@@ -1039,3 +1052,181 @@ def test_arc_endpoints_are_the_saddle_and_the_target_unit_radials() -> None:
     assert math.degrees(angular_distance(start, end)) == pytest.approx(
         row.distance_deg or 0.0, abs=1e-6
     )
+
+
+# --- connector adoption (the arwen atom 9 fix) --------------------------------
+#
+# SAD_8294's descent branch 1 was gate "behind" for the straight ray, the Step
+# 3 gradient fall reached E-MIN_MC4, and the vertex table -- reading nothing
+# from Step 3 -- drew nothing. The adoption rule lets a "no_target" branch take
+# the connector's field-resolved target, recorded under its own status.
+
+
+def _descent_conn(
+    saddle_id: str = "SAD_1",
+    branch_index: int = 0,
+    min_id: str | None = "MIN_BEHIND",
+    status: str = "connected",
+    method: str = "gradient",
+) -> MinConnection:
+    """A Step 3 descent record; the arc is the traced valley."""
+    return MinConnection(
+        saddle_id=saddle_id,
+        branch_index=branch_index,
+        min_id=min_id,
+        status=status,
+        direction_mode="port_tangent",
+        cross_track_deg=None,
+        along_track_deg=120.0,
+        separation_deg=120.0,
+        arc_points=((0.0, 0.0, 1.0), (0.5, 0.5, 0.7), _pt(120.0, 90.0)),
+        saddle_value=0.5,
+        min_value=-2.0 if min_id else None,
+        verified=True,
+        method=method,
+    )
+
+
+def _ascent_conn(
+    saddle_id: str = "SAD_1",
+    branch_index: int = 0,
+    max_id: str | None = "MAX_BEHIND",
+    status: str = "connected",
+) -> MaxConnection:
+    """A Step 3 ascent record."""
+    return MaxConnection(
+        saddle_id=saddle_id,
+        branch_index=branch_index,
+        max_id=max_id,
+        status=status,
+        direction_mode="port_tangent",
+        cross_track_deg=0.0,
+        along_track_deg=100.0,
+        separation_deg=100.0,
+        mutual=False,
+        arc_points=((0.0, 0.0, 1.0), _pt(100.0, 0.0)),
+        saddle_value=0.5,
+        max_value=2.0 if max_id else None,
+        verified=True,
+    )
+
+
+def test_no_target_branch_adopts_its_connected_connector() -> None:
+    """The field's verdict outranks the cone's silence."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_min("MIN_BEHIND", 120.0, 270.0)],
+        sphere_radius=R,
+        connectors=[_descent_conn()],
+    )
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+
+    assert descent0.status == "connector"
+    assert descent0.decider == "connector"
+    assert descent0.target_id == "MIN_BEHIND"
+    assert descent0.connector_method == "gradient"
+    assert descent0.distance_deg == pytest.approx(120.0, abs=1e-6)
+    assert descent0.has_target
+
+
+def test_adoption_carries_the_connector_arc() -> None:
+    """The drawing shows the path the field walked, not a chord the cone rejected."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_min("MIN_BEHIND", 120.0, 270.0)],
+        sphere_radius=R,
+        connectors=[_descent_conn()],
+    )
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+
+    assert descent0.arc_points == ((0.0, 0.0, 1.0), (0.5, 0.5, 0.7), _pt(120.0, 90.0))
+
+
+def test_a_cone_resolved_branch_never_adopts() -> None:
+    """Adoption is for "no_target" only; the cone's own answer stands."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_min("MIN_NEAR", 25.0, 90.0), _min("MIN_S", 25.0, 270.0)],
+        sphere_radius=R,
+        connectors=[_descent_conn(min_id="MIN_FAR_AWAY")],
+    )
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+
+    assert descent0.status == "unique"
+    assert descent0.target_id == "MIN_NEAR"
+    assert descent0.connector_method == ""
+
+
+def test_occluded_connector_names_nothing_and_is_not_adopted() -> None:
+    """An occluded connector carries no target, so it cannot rescue a branch."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_min("MIN_BEHIND", 120.0, 270.0)],
+        sphere_radius=R,
+        connectors=[_descent_conn(status="occluded", min_id=None)],
+    )
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+
+    assert descent0.status == "no_target"
+    assert descent0.target_id is None
+
+
+def test_ascent_connector_feeds_only_ascent_branches() -> None:
+    """The join is (saddle_id, branch_index, kind); polarity cannot cross."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_max("MAX_BEHIND", 100.0, 180.0)],
+        sphere_radius=R,
+        connectors=[_ascent_conn()],
+    )
+    ascent0 = next(r for r in rows if r.kind == "ascent" and r.branch_index == 0)
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+
+    assert ascent0.status == "connector"
+    assert ascent0.target_id == "MAX_BEHIND"
+    assert descent0.status == "no_target"
+
+
+def test_adoption_leaves_distance_null_for_a_target_outside_the_pool() -> None:
+    """A connector to a CP the vertex pool does not carry gets no invented number."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [],
+        sphere_radius=R,
+        connectors=[_descent_conn()],
+    )
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+
+    assert descent0.status == "connector"
+    assert descent0.target_id == "MIN_BEHIND"
+    assert descent0.distance_deg is None
+
+
+def test_connector_rows_round_trip_through_the_state_dict() -> None:
+    """The method that justified the adoption survives the snapshot."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_min("MIN_BEHIND", 120.0, 270.0)],
+        sphere_radius=R,
+        connectors=[_descent_conn()],
+    )
+    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+    back = vertex_target_from_state_dict(vertex_target_to_state_dict(descent0))
+
+    assert back.status == "connector"
+    assert back.connector_method == "gradient"
+    assert back.arc_points == descent0.arc_points
+
+
+def test_summary_counts_connector_verdicts() -> None:
+    """The card must be able to show which vertices the field resolved."""
+    rows = designate_basin_vertices(
+        [_seed()],
+        [_min("MIN_BEHIND", 120.0, 270.0)],
+        sphere_radius=R,
+        connectors=[_descent_conn()],
+    )
+    stats = summarize_vertex_targets(rows)
+
+    assert stats["n_connector"] == 1
+    assert stats["n_by_connector"] == 1

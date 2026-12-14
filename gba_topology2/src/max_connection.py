@@ -1782,6 +1782,14 @@ def connect_seed_to_minima(
     lands in it. A saddle's stable manifold drains into the minima it bounds --
     that is the statement; proximity never was.
 
+    The one rule the descent does NOT inherit verbatim is "occluded branches
+    are NOT rescued". On the ascent, flying over a minimum toward a maximum is
+    a topological finding; on the descent, a ray that runs far and enters a
+    MAXIMUM's disc is flying uphill, so occlusion by a maximum is
+    rescue-eligible: the gradient fall runs, and only a fall that reaches
+    nothing leaves the occluded record standing. Occlusion by a saddle stays a
+    resolved separatrix verdict.
+
     Args:
         seeds: Saddle launch seeds, in the centred atom frame; the
             ``descent_branches`` of each are walked. Verified and provisional
@@ -1864,6 +1872,44 @@ def connect_seed_to_minima(
             # either keep it or let the FIELD overrule it (see below).
             hit = prepared[walk.hit_idx]
             connected = walk.occluder_idx < 0
+            # DESCENT-SIDE OCCLUSION EXCEPTION. On the ascent, "the ray flies
+            # over a minimum on the way to that maximum" is a topological
+            # finding, so occluded branches are not rescued. The mirror is not
+            # a finding: a DOWNHILL ray that runs far and slams into a MAXIMUM
+            # disc is a ray flying uphill, which is exactly the "the valley
+            # curves" failure the gradient fall exists to capture (measured on
+            # arwen atom 9: SAD_1754's two descent branches were occluded by
+            # E-MAX_MC1/E-MAX_MC7 at cross-tracks 0.31/-0.43 deg while the
+            # minimum they drain to, E-MIN_MC4, sat 121 deg away behind them).
+            # Occlusion by a SADDLE stays a separatrix verdict; occlusion by a
+            # maximum becomes rescue-eligible. A fall that reaches nothing
+            # leaves the occluded record standing, so the pure-geodesic
+            # contract (no field supplied) is untouched.
+            if (
+                not connected
+                and prepared[walk.occluder_idx].polarity == _KIND_MAXIMUM
+                and mesh_pts is not None
+                and f_vals is not None
+            ):
+                traced = _gradient_descent_connection(
+                    seed=seed,
+                    branch=branch,
+                    gate=GATE_OCCLUDED,
+                    direction_mode=direction_mode,
+                    prepared=prepared,
+                    mesh_pts=mesh_pts,
+                    f_vals=f_vals,
+                    sphere_radius=sphere_radius,
+                    delta_theta_mesh_rad=delta_theta_mesh_rad,
+                    center=center,
+                    find_k_nearest=find_k_nearest,
+                    centre_unit=centre_unit,
+                    excision_regions=excision_regions,
+                    capture_pitch=capture_pitch,
+                )
+                if traced.status == "connected":
+                    out.append(traced)
+                    continue
             ray_record = _ray_min_record(
                 seed,
                 branch,

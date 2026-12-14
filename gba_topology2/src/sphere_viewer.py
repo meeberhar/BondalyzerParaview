@@ -4597,6 +4597,14 @@ def run_sphere_viewer(
             targets=connection_pool,
             sphere_radius=session.sphere_radius,
             center=session.center,
+            # CONNECTOR ADOPTION: a branch the cone leaves "no target" adopts
+            # the Step 3 connector's target when the connector is connected
+            # (status "connector"). The connector tables here are the RAW Step
+            # 3 records, before gradify and the smoother, so the adoption reads
+            # the field's verdict, not a rendering choice. Measured on arwen
+            # atom 9: SAD_8294 descent 1 was gate "behind" for the ray, the
+            # gradient fall reached E-MIN_MC4, and the cone drew nothing.
+            connectors=[*runtime_max_connections, *runtime_min_connections],
         )
         state.basin_vertex_stats = summarize_vertex_targets(runtime_vertex_targets)
         state.basin_vertex_list = [
@@ -10182,6 +10190,13 @@ def run_sphere_viewer(
                                                     color="orange",
                                                     classes="ml-1",
                                                     v_if="v.status === 'tie_broken'",
+                                                )
+                                                v3.VChip(
+                                                    "field",
+                                                    size="x-small",
+                                                    color="cyan",
+                                                    classes="ml-1",
+                                                    v_if="v.status === 'connector'",
                                                 )
                                                 v3.VChip(
                                                     "prov",

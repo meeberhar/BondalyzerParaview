@@ -9836,3 +9836,49 @@ reads as a map of the analysable set around the current wedge centre.
 rewritten for the three-way colour code (20 pass); full suite 1981
 passed / 7 skipped; live check on arwen C10: white analysable atoms,
 yellow pivot, grey remainder.
+
+---
+
+## 2026-12-14 — Descent connections: the arwen atom 9 MC16/MC18 fix
+
+The operator reported saddles MC16/MC18 (raw `SAD_1754`, `SAD_8294`) showing
+three connections each in the sphere viewer, both missing the descent to
+`E-MIN_MC4`. The saved session (`arwen_atom9_20261214T042508Z_params.json`)
+showed Step 3 and Step 4 DISAGREEING for exactly those two branches: Step 3's
+gradient fall had reached MC4 (`SAD_8294` br1, gate `behind`, 85-point traced
+arc ending at MC4), while Step 4's cone around the straight seed ray answered
+`no_target` — and Step 4 deliberately "reads nothing from" Step 3, so the
+field-proven connection vanished from the adjacency the viewer draws.
+
+Two fixes, one per failure mode:
+
+* **Connector adoption (Step 4).** `designate_basin_vertices` takes an
+  optional `connectors` table; a branch the cone leaves `no_target` adopts
+  the Step 3 connector's target when that connector is `connected`, recorded
+  as `status="connector"`, `decider="connector"`, with the connector's method
+  in `connector_method` and its traced polyline as the drawn arc. The cone's
+  own verdicts (`unique`/`tie_broken`/`ambiguous`) are never overridden, and
+  an occluded/no-target connector names nothing, so it cannot rescue. The
+  viewer passes the RAW Step 3 tables (pre-gradify, pre-smoother) and shows a
+  cyan "field" chip on adopted rows.
+* **Descent occlusion by a maximum is rescue-eligible (Step 3).** The ascent
+  rule "occluded branches are NOT rescued" mirrors badly: a DOWNHILL ray that
+  runs 108° and enters a MAXIMUM's disc is flying uphill, which is the "the
+  valley curves" failure the gradient fall exists to capture (`SAD_1754`'s two
+  descent branches were occluded by `E-MAX_MC1`/`E-MAX_MC7` at cross-tracks
+  0.31/−0.43° while MC4 sat 121° behind them). `connect_seed_to_minima` now
+  runs the gradient fall on maximum-occlusion when a field is supplied; a
+  fall that reaches nothing leaves the occluded record standing. Occlusion by
+  a SADDLE stays a resolved separatrix verdict, and the no-field contract is
+  untouched.
+
+Headless verification on the real dataset (arwen atom 9, the reported
+snapshot): `SAD_1754` descent 0 and `SAD_8294` descent 1 are now
+`status=connector target=E-MIN_MC4 method=gradient`; both saddles read 4/4,
+and the table is 18 unique + 2 connector, no `no_target` rows.
+
+Tests: 8 adoption tests (`tests/test_basin_vertex.py`, incl. round trip and
+summary counts), 3 descent-rescue tests (`tests/test_max_connection.py`,
+incl. saddle-occlusion-not-rescued and no-field-unchanged). The status tuple
+grows to five (`connector` before `no_target`). Full suite 1992 passed /
+7 skipped; ruff and mypy clean on the gated trees.

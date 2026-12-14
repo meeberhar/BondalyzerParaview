@@ -53,6 +53,17 @@ The rule, in order
    by id -- but flagged ``status="ambiguous"``, because a target the rule had
    to break a tie on is a target the field did not resolve. The viewer draws
    those dim and the card counts them.
+5. CONNECTOR ADOPTION (optional, when ``connectors`` is supplied). A branch the
+   cone leaves ``"no_target"`` adopts the target of the Step 3 connector for the
+   SAME ``(saddle_id, branch_index, kind)`` when that connector is
+   ``"connected"``: ``status="connector"``, ``decider="connector"``. The
+   connector is the field's own verdict -- a gradient path that arrived -- and
+   the cone around the straight seed ray is the weaker evidence. Measured on
+   ``arwen_atom9_20261214T042508Z_params.json``: ``SAD_8294`` descent branch 1
+   was ``gate="behind"`` for the ray, the Step 3 gradient fall reached
+   ``E-MIN_MC4``, and the vertex table -- reading nothing from Step 3 -- drew
+   nothing. The adoption is recorded under its own status so the card can show
+   which vertices the cone designated and which the field did.
 
 Why the cone is an angle in the tangent plane, not a latitude
 -------------------------------------------------------------
@@ -147,7 +158,7 @@ caller's frame on the sphere -- ready for
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -158,6 +169,8 @@ from gba_topology2.src.max_connection import (
     ARC_SAMPLES,
     ConnectionRay,
     ConnectionTarget,
+    MaxConnection,
+    MinConnection,
     bearing_angle,
     connection_ray,
     directional_support_radius,
@@ -320,11 +333,15 @@ def direction_cone_deg_for_fold(fold_order: int) -> float:
 # 0.42 deg onto maxima at bearing 78.2 deg, all four landing ambiguous.
 VERTEX_HORIZON_DEG = 90.0
 
-# The four verdicts a branch can receive, in decreasing order of confidence.
+# The verdicts a branch can receive, in decreasing order of confidence.
+# "connector" sits above "no_target" because it is a target the FIELD resolved
+# (the Step 3 gradient path arrived); the cone's silence is the absence of the
+# cone's own evidence, not a finding against the connector.
 VERTEX_STATUSES: tuple[str, ...] = (
     "unique",
     "tie_broken",
     "ambiguous",
+    "connector",
     "no_target",
 )
 
@@ -335,6 +352,7 @@ _TARGET_POLARITY: dict[str, str] = {"ascent": "maximum", "descent": "minimum"}
 # Which determinant named the target.
 _DECIDER_DISTANCE = "distance"
 _DECIDER_SEPARATION = "separation"
+_DECIDER_CONNECTOR = "connector"
 
 
 @dataclass(frozen=True)
@@ -386,8 +404,8 @@ class VertexTarget:
         target_id: Designated extremum's id; None when ``status`` is
             ``"no_target"``.
         status: One of :data:`VERTEX_STATUSES`.
-        decider: ``"distance"`` / ``"separation"`` -- which parameter named the
-            target; empty string when there is no target.
+        decider: ``"distance"`` / ``"separation"`` / ``"connector"`` -- which
+            determinant named the target; empty string when there is no target.
         distance_deg: Saddle-to-target great-circle distance.
         separation_deg: The same angle under the name the basin tables use, so
             a vertex row and a Step 3 connector row read alike.
@@ -415,6 +433,9 @@ class VertexTarget:
             field, and for a seed whose port is degenerate.
         verified: True when the source seed's ring converged on the fold order
             the reduction reports.
+        connector_method: For a ``"connector"`` row, the Step 3 connector's
+            method (``"geodesic"`` / ``"gradient"``) -- the evidence behind the
+            adoption. Empty on every row the cone decided.
     """
 
     saddle_id: str
@@ -437,6 +458,7 @@ class VertexTarget:
     arc_points: tuple[tuple[float, float, float], ...] = ()
     port_azimuth_deg: float | None = None
     verified: bool = True
+    connector_method: str = ""
 
     @property
     def has_target(self) -> bool:
@@ -991,6 +1013,49 @@ def rank_branch_targets(
     return _emit(winner, "ambiguous", _DECIDER_SEPARATION)
 
 
+def _connector_lookup(
+    connectors: Sequence[MaxConnection | MinConnection],
+) -> dict[
+    tuple[str, int, str],
+    tuple[str, tuple[tuple[float, float, float], ...], float | None, str],
+]:
+    """Index the Step 3 connectors a ``no_target`` branch can adopt.
+
+    Keyed by ``(saddle_id, branch_index, kind)`` -- the same join the vertex
+    table already uses against Step 3. Only ``"connected"`` records with a
+    target id are indexed: an occluded or no-target connector names nothing, so
+    it cannot rescue a branch. The record type supplies the kind, because a
+    :class:`~gba_topology2.src.max_connection.MaxConnection` is an ascent and a
+    :class:`~gba_topology2.src.max_connection.MinConnection` a descent.
+
+    Args:
+        connectors: The ascent and descent connector tables, concatenated.
+
+    Returns:
+        ``(target_id, arc_points, target_value, method)`` per branch key. A
+        duplicate key keeps the FIRST record, so the caller's table order
+        (verified seeds before provisional) decides.
+    """
+    lookup: dict[
+        tuple[str, int, str],
+        tuple[str, tuple[tuple[float, float, float], ...], float | None, str],
+    ] = {}
+    for conn in connectors:
+        # isinstance on the loop variable (not a stored flag) is what lets the
+        # type checker see max_id on one arm and min_id on the other.
+        if isinstance(conn, MaxConnection):
+            kind, target_id, value = "ascent", conn.max_id, conn.max_value
+        else:
+            kind, target_id, value = "descent", conn.min_id, conn.min_value
+        if conn.status != "connected" or not target_id:
+            continue
+        lookup.setdefault(
+            (conn.saddle_id, int(conn.branch_index), kind),
+            (str(target_id), tuple(conn.arc_points), value, conn.method),
+        )
+    return lookup
+
+
 def designate_basin_vertices(
     seeds: Sequence[SaddleLaunchSeed],
     targets: Sequence[ConnectionTarget],
@@ -998,7 +1063,8 @@ def designate_basin_vertices(
     center: tuple[float, float, float] | None = None,
     pool_size: int = POOL_SIZE,
     tie_margin_deg: float = TIE_MARGIN_DEG,
-    cone_deg: float | None = None,
+    cone_deg: float = DIRECTION_CONE_DEG,
+    connectors: Sequence[MaxConnection | MinConnection] | None = None,
 ) -> list[VertexTarget]:
     """Designate the basin vertex of every launch branch of every saddle.
 
@@ -1019,34 +1085,99 @@ def designate_basin_vertices(
         center: World-frame nucleus when ``targets`` carry world positions.
         pool_size: How many nearest same-polarity extrema to pool per branch.
         tie_margin_deg: Distance gap that makes a nearest candidate a decision.
-        cone_deg: Forward-cone half-angle of "the general direction". ``None``
-            -- the default -- sizes it per saddle from that saddle's fold order
-            (see :func:`direction_cone_deg_for_fold`), which is what the viewer
-            and the replay use.
+        cone_deg: Forward-cone half-angle of "the general direction".
+        connectors: The Step 3 connector tables (ascent and descent
+            concatenated). When supplied, a branch the cone leaves
+            ``"no_target"`` adopts that branch's connected connector target as
+            ``status="connector"`` -- the field's verdict outranks the cone's
+            silence. None (the default) keeps the pure cone rule, which is what
+            the geodesic unit tests pin.
 
     Returns:
         One :class:`VertexTarget` per (seed, branch), in input order.
-        Deterministic: the target depends only on the candidate SET.
+        Deterministic: the target depends only on the candidate SET and, when
+        supplied, the connector table.
     """
     prepared = prepare_vertex_pool(targets, center)
+    adopted = _connector_lookup(connectors) if connectors is not None else {}
     out: list[VertexTarget] = []
     for seed in seeds:
         for branches in (seed.ascent_branches, seed.descent_branches):
             for i, branch in enumerate(branches):
-                out.append(
-                    rank_branch_targets(
-                        seed=seed,
-                        branch=branch,
-                        branch_index=i,
-                        prepared=prepared,
-                        pool_size=pool_size,
-                        tie_margin_deg=tie_margin_deg,
-                        cone_deg=cone_deg,
-                        sphere_radius=sphere_radius,
-                        center=center,
-                    )
+                target = rank_branch_targets(
+                    seed=seed,
+                    branch=branch,
+                    branch_index=i,
+                    prepared=prepared,
+                    pool_size=pool_size,
+                    tie_margin_deg=tie_margin_deg,
+                    cone_deg=cone_deg,
+                    sphere_radius=sphere_radius,
+                    center=center,
                 )
+                if target.status == "no_target":
+                    target = _adopt_connector(target, seed, prepared, center, adopted)
+                out.append(target)
     return out
+
+
+def _adopt_connector(
+    target: VertexTarget,
+    seed: SaddleLaunchSeed,
+    prepared: Sequence[_PreparedTarget],
+    center: tuple[float, float, float] | None,
+    adopted: Mapping[
+        tuple[str, int, str],
+        tuple[str, tuple[tuple[float, float, float], ...], float | None, str],
+    ],
+) -> VertexTarget:
+    """Answer a ``no_target`` branch with its Step 3 connector's target.
+
+    The connector's own traced polyline is carried over as the vertex arc, so
+    the drawing shows the path the field walked rather than a straight chord
+    the cone rejected. The distance is the great-circle saddle-to-target angle
+    when the target is in the pool; a connector to a CP the vertex pool does not
+    carry leaves it ``None`` rather than inventing a number.
+
+    Args:
+        target: The branch's ``"no_target"`` record.
+        seed: The source saddle, for the saddle-centre unit radial.
+        prepared: The centred pool, for the target's position and value.
+        center: World-frame nucleus.
+        adopted: The connector index from :func:`_connector_lookup`.
+
+    Returns:
+        The connector-backed record, or ``target`` unchanged when the branch has
+        no connected connector.
+    """
+    key = (target.saddle_id, target.branch_index, target.kind)
+    found = adopted.get(key)
+    if found is None:
+        return target
+    target_id, arc_points, target_value, method = found
+    entry = next((t for t in prepared if t.cp_id == target_id), None)
+    if entry is None:
+        distance_deg: float | None = None
+    else:
+        centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+        distance_deg = (
+            None
+            if centre_unit is None
+            else math.degrees(angular_distance(centre_unit, entry.position_unit))
+        )
+    return replace(
+        target,
+        target_id=target_id,
+        status="connector",
+        decider=_DECIDER_CONNECTOR,
+        distance_deg=distance_deg,
+        separation_deg=distance_deg,
+        target_value=target_value
+        if target_value is not None
+        else (None if entry is None else entry.value),
+        arc_points=arc_points,
+        connector_method=method,
+    )
 
 
 def summarize_vertex_targets(targets: Sequence[VertexTarget]) -> dict[str, Any]:
@@ -1089,9 +1220,11 @@ def summarize_vertex_targets(targets: Sequence[VertexTarget]) -> dict[str, Any]:
         "n_unique": sum(1 for t in targets if t.status == "unique"),
         "n_tie_broken": sum(1 for t in targets if t.status == "tie_broken"),
         "n_ambiguous": sum(1 for t in targets if t.status == "ambiguous"),
+        "n_connector": sum(1 for t in targets if t.status == "connector"),
         "n_no_target": sum(1 for t in targets if t.status == "no_target"),
         "n_by_distance": sum(1 for t in targets if t.decider == _DECIDER_DISTANCE),
         "n_by_separation": sum(1 for t in targets if t.decider == _DECIDER_SEPARATION),
+        "n_by_connector": sum(1 for t in targets if t.decider == _DECIDER_CONNECTOR),
         "mean_distance_deg": float(np.mean(distances)) if distances else 0.0,
         "max_distance_deg": float(max(distances)) if distances else 0.0,
         "mean_separation_deg": float(np.mean(separations)) if separations else 0.0,
@@ -1137,6 +1270,7 @@ def vertex_target_to_state_dict(target: VertexTarget) -> dict[str, Any]:
         "tie_margin_deg": target.tie_margin_deg,
         "n_candidates": target.n_candidates,
         "verified": target.verified,
+        "connector_method": target.connector_method,
         "port_azimuth_deg": target.port_azimuth_deg,
         "arc_points": [list(p) for p in target.arc_points],
         "pool": [
@@ -1210,6 +1344,7 @@ def vertex_target_from_state_dict(row: dict[str, Any]) -> VertexTarget:
         # it would tell the loop finder every branch leaves at the same place.
         port_azimuth_deg=_opt_float(row.get("port_azimuth_deg")),
         verified=bool(row.get("verified", True)),
+        connector_method=str(row.get("connector_method", "")),
     )
 
 
