@@ -2691,7 +2691,7 @@ def run_sphere_viewer(
     interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
     interactor.Initialize()
 
-    # Molecule inset (upper-right): the ball-and-stick reference view.
+    # Molecule inset (upper-left): the ball-and-stick reference view.
     # The molecule is a property of the FILE, not the atom, so it is read
     # once per .plt and cached across atom switches; the inset RENDERER is
     # rebuilt whenever the current atom, the mode, or the file changes.
@@ -3405,7 +3405,7 @@ def run_sphere_viewer(
     state.wedge_surface_trim_a = 0.0  # 0.0 = auto: the shortest path's length
     state.wedge_surface_rows = 24
     state.wedge_surface_status = ""
-    # Molecule inset: the upper-right ball-and-stick reference view of the
+    # Molecule inset: the upper-left ball-and-stick reference view of the
     # WHOLE molecule (mode "full") or the analysed subset (mode "analyzed").
     # It rotates in lockstep with the main view and singles out the atom
     # being analysed, so the operator sees how a wedge is oriented in the
@@ -11587,7 +11587,7 @@ def run_sphere_viewer(
                 color="primary",
                 tooltip="Frame the view on the atom and orbit about its nucleus",
             )
-            # Molecule inset: the upper-right ball-and-stick reference view.
+            # Molecule inset: the upper-left ball-and-stick reference view.
             # The switch hides the inset renderer; the toggle chooses the whole
             # molecule or the analysed subset. The current atom is always the
             # coloured one; everything else is dimmed grey.
@@ -11599,7 +11599,7 @@ def run_sphere_viewer(
                     hide_details=True,
                     color="teal",
                     tooltip=(
-                        "Upper-right ball-and-stick view of the molecule; it "
+                        "Upper-left ball-and-stick view of the molecule; it "
                         "rotates with the main view and singles out the atom "
                         "being analysed"
                     ),

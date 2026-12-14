@@ -17,6 +17,7 @@ from gba_topology2.src.data_paths import require_fixture
 from gba_topology2.src.molecule_inset import (
     DIM_GRAY,
     INSET_VIEWPORT,
+    ball_radius_for,
     build_inset_renderer,
     hex_to_rgb,
     sync_inset_orientation,
@@ -36,6 +37,14 @@ def _actors(renderer: Any) -> list[Any]:
 
     actors = renderer.GetActors()
     return [actors.GetItemAsObject(i) for i in range(actors.GetNumberOfItems())]
+
+
+def _balls(renderer: Any) -> list[Any]:
+    return [a for a in _actors(renderer) if a.GetObjectName() != "inset_stick"]
+
+
+def _sticks(renderer: Any) -> list[Any]:
+    return [a for a in _actors(renderer) if a.GetObjectName() == "inset_stick"]
 
 
 def _atom(number: int, symbol: str, pos: tuple[float, float, float]) -> MoleculeAtom:
@@ -73,14 +82,22 @@ class TestHexToRgb:
 
 
 class TestBuildInsetRenderer:
-    def test_viewport_is_the_upper_right_corner(self) -> None:
+    def test_viewport_is_the_upper_left_corner(self) -> None:
         renderer = build_inset_renderer(_two_atom_molecule(), 1)
         assert renderer.GetViewport() == INSET_VIEWPORT
-        assert INSET_VIEWPORT[0] >= 0.5 and INSET_VIEWPORT[1] >= 0.5
+        assert INSET_VIEWPORT[0] <= 0.5 and INSET_VIEWPORT[2] <= 0.5
+        assert INSET_VIEWPORT[1] >= 0.5
 
-    def test_two_atoms_one_bond_makes_three_actors(self) -> None:
+    def test_ball_radius_uses_covalent_radii(self) -> None:
+        # trame_viewer.py convention: r_cov * BALL_AND_STICK_SCALE (1.05).
+        assert ball_radius_for("C") == pytest.approx(0.76 * 1.05)
+        assert ball_radius_for("H") == pytest.approx(0.31 * 1.05)
+        assert ball_radius_for("Uup") == pytest.approx(0.75 * 1.05)  # default
+
+    def test_two_atoms_one_bond_makes_two_balls_one_stick(self) -> None:
         renderer = build_inset_renderer(_two_atom_molecule(), 1)
-        assert renderer.GetActors().GetNumberOfItems() == 3
+        assert len(_balls(renderer)) == 2
+        assert len(_sticks(renderer)) == 1
 
     def test_current_atom_wears_cpk_not_gray(self) -> None:
         mol = Molecule(
@@ -93,7 +110,7 @@ class TestBuildInsetRenderer:
         renderer = build_inset_renderer(mol, 1)
         colors = [
             actor.GetProperty().GetColor()
-            for actor in _actors(renderer)
+            for actor in _balls(renderer)
             if actor.GetPosition() == (0.0, 0.0, 0.0)
         ]
         assert len(colors) == 1
@@ -104,19 +121,21 @@ class TestBuildInsetRenderer:
         renderer = build_inset_renderer(_two_atom_molecule(), 1)
         dimmed = [
             actor
-            for actor in _actors(renderer)
+            for actor in _balls(renderer)
             if actor.GetPosition() == (1.5, 0.0, 0.0)
         ]
         assert len(dimmed) == 1
         assert dimmed[0].GetProperty().GetColor() == pytest.approx(DIM_GRAY)
 
-    def test_vdw_bonds_are_not_drawn(self) -> None:
+    def test_vdw_bonds_are_drawn(self) -> None:
+        # The inset shows ALL inferred bonds, covalent and (vdW) alike,
+        # matching trame_viewer.py's inferred-bond representation.
         mol = Molecule(
             atoms=(_atom(1, "C", (0.0, 0.0, 0.0)), _atom(2, "H", (1.5, 0.0, 0.0))),
             bonds=(MoleculeBond(1, 2, False),),  # vdW only
         )
         renderer = build_inset_renderer(mol, 1)
-        assert renderer.GetActors().GetNumberOfItems() == 2  # balls only
+        assert len(_sticks(renderer)) == 1
 
     def test_analyzed_mode_shows_only_analyzed_atoms(self) -> None:
         mol = Molecule(
@@ -130,7 +149,8 @@ class TestBuildInsetRenderer:
         renderer = build_inset_renderer(mol, 1, mode="analyzed")
         # Atoms 1, 2 (analyzed) + the bond between them; atom 3 and bond 2-3
         # are outside the analysed set.
-        assert renderer.GetActors().GetNumberOfItems() == 3
+        assert len(_balls(renderer)) == 2
+        assert len(_sticks(renderer)) == 1
 
     def test_current_atom_always_visible_in_analyzed_mode(self) -> None:
         mol = _two_atom_molecule()  # atoms 1,2 analyzed; add a third, not
@@ -140,7 +160,7 @@ class TestBuildInsetRenderer:
         )
         renderer = build_inset_renderer(mol, 3, mode="analyzed")
         # 3 is not analyzed, but it is the current atom: it must be drawn.
-        positions = [a.GetPosition() for a in _actors(renderer)]
+        positions = [a.GetPosition() for a in _balls(renderer)]
         assert (3.0, 0.0, 0.0) in positions
 
     def test_empty_molecule_yields_empty_renderer(self) -> None:
@@ -149,7 +169,7 @@ class TestBuildInsetRenderer:
 
     def test_unknown_current_atom_dims_everything(self) -> None:
         renderer = build_inset_renderer(_two_atom_molecule(), 99)
-        for actor in _actors(renderer):
+        for actor in _balls(renderer):
             if actor.GetPosition() in ((0.0, 0.0, 0.0), (1.5, 0.0, 0.0)):
                 assert actor.GetProperty().GetColor() == pytest.approx(DIM_GRAY)
 
@@ -157,7 +177,8 @@ class TestBuildInsetRenderer:
         mol = read_molecule(ATOMS_ONLY_PLT)
         renderer = build_inset_renderer(mol, 10, "full")
         # 33 balls, no bonds in the atoms-only fixture.
-        assert renderer.GetActors().GetNumberOfItems() == 33
+        assert len(_balls(renderer)) == 33
+        assert len(_sticks(renderer)) == 0
 
 
 class TestSyncInsetOrientation:

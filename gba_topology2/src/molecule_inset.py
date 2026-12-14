@@ -1,18 +1,21 @@
 """The molecule inset renderer: a ball-and-stick reference view.
 
-The sphere viewer's upper-right inset shows the WHOLE molecule (or the
+The sphere viewer's upper-left inset shows the WHOLE molecule (or the
 analysed subset) while the main view shows one atom's sphere. It answers
 "where is this wedge pointing, in the molecule?" -- a reference, not an
 analysis, so it is drawn from :mod:`molecule_model` data only: CPK-coloured
 balls, grey sticks, and one atom picked out.
 
-Visual language (fixed with the operator, Stage 1):
+Visual language follows ``BondalyzerParaView/trame_viewer.py``'s molecule
+representation: balls use per-element COVALENT RADII scaled by
+:data:`BALL_AND_STICK_SCALE`, and every INFERRED BOND (covalent and
+``(vdW)`` contacts alike -- the .plt's ``InferredBonds`` zones) is a
+cylindrical tube built with ``vtkTubeFilter`` on the two-point segment.
 
 - The atom being analysed wears its full CPK colour; every other atom is
   dimmed grey, so the eye finds the centre of the wedge instantly.
 - ``mode="full"`` draws the whole molecule; ``mode="analyzed"`` draws only
   the atoms the analysis reached (and the bonds between them).
-- Covalent bonds only -- the ``(vdW)`` contacts are skipped.
 
 The renderer draws the molecule in WORLD coordinates and frames its own
 camera on the molecule centroid; the viewer couples the inset camera's
@@ -25,7 +28,10 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from vtkmodules.vtkFiltersSources import vtkCylinderSource, vtkSphereSource
+from vtkmodules.vtkCommonCore import vtkPoints
+from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+from vtkmodules.vtkFiltersCore import vtkTubeFilter
+from vtkmodules.vtkFiltersSources import vtkSphereSource
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkPolyDataMapper,
@@ -37,14 +43,16 @@ from vtkmodules.vtkRenderingCore import (
 from gba_topology2.src.molecule_model import Molecule
 
 __all__ = [
+    "BALL_AND_STICK_SCALE",
+    "COVALENT_RADII",
     "INSET_VIEWPORT",
     "build_inset_renderer",
     "hex_to_rgb",
     "sync_inset_orientation",
 ]
 
-#: Normalised viewport of the inset: the upper-right quarter, inset a little.
-INSET_VIEWPORT: tuple[float, float, float, float] = (0.74, 0.72, 1.0, 1.0)
+#: Normalised viewport of the inset: the upper-left quarter, inset a little.
+INSET_VIEWPORT: tuple[float, float, float, float] = (0.0, 0.72, 0.26, 1.0)
 
 #: The grey every non-current atom wears, so the CPK current atom pops.
 DIM_GRAY: tuple[float, float, float] = (0.45, 0.45, 0.48)
@@ -53,14 +61,44 @@ DIM_GRAY: tuple[float, float, float] = (0.45, 0.45, 0.48)
 #: the dimmed balls.
 STICK_GRAY: tuple[float, float, float] = (0.62, 0.62, 0.66)
 
-#: Ball radius as a fraction of the shortest covalent bond length.
-_BALL_FRACTION = 0.30
+# Covalent radii in Angstroms (Cordero et al., Dalton Trans. 2008), matching
+# trame_viewer.py; the inset scales them by BALL_AND_STICK_SCALE for the ball
+# radius, exactly as the main viewer's ball-and-stick glyphs do.
+COVALENT_RADII: dict[str, float] = {
+    "H": 0.31,
+    "He": 0.28,
+    "Li": 1.28,
+    "Be": 0.96,
+    "B": 0.84,
+    "C": 0.76,
+    "N": 0.71,
+    "O": 0.66,
+    "F": 0.57,
+    "Ne": 0.58,
+    "Na": 1.66,
+    "Mg": 1.41,
+    "Al": 1.21,
+    "Si": 1.11,
+    "P": 1.07,
+    "S": 1.05,
+    "Cl": 1.02,
+    "Ar": 1.06,
+    "K": 2.03,
+    "Ca": 1.76,
+    "Fe": 1.32,
+    "Pd": 1.39,
+    "Pt": 1.36,
+    "Au": 1.36,
+}
 
-#: Stick radius as a fraction of the ball radius.
-_STICK_FRACTION = 0.32
+#: Ball-and-stick display scale on the covalent radii (trame_viewer.py).
+BALL_AND_STICK_SCALE = 1.05
 
-#: Fallback ball radius when the molecule has no bonds (a lone atom).
-_FALLBACK_BALL_RADIUS = 0.45
+#: Fallback covalent radius for elements the table lacks (trame_viewer.py).
+_DEFAULT_COVALENT_RADIUS = 0.75
+
+#: Tube radius for inferred bonds, in Angstroms (trame_viewer.py).
+_TUBE_RADIUS = 0.045
 
 
 def hex_to_rgb(color_hex: str) -> tuple[float, float, float]:
@@ -82,6 +120,22 @@ def hex_to_rgb(color_hex: str) -> tuple[float, float, float]:
         return (1.0, 1.0, 1.0)
 
 
+def ball_radius_for(symbol: str) -> float:
+    """Ball radius for an element: covalent radius x the display scale.
+
+    Mirrors trame_viewer.py's ball-and-stick glyph sizing
+    (``2.0 * r_cov * BALL_AND_STICK_SCALE`` on a unit-diameter sphere).
+
+    Args:
+        symbol: Element symbol, e.g. ``"C"``; unknown symbols use 0.75 A.
+
+    Returns:
+        The sphere radius in Angstroms.
+    """
+    r_cov = COVALENT_RADII.get(symbol.strip(), _DEFAULT_COVALENT_RADIUS)
+    return r_cov * BALL_AND_STICK_SCALE
+
+
 def _ball(radius: float) -> vtkSphereSource:
     """One sphere source; tessellation tuned for a small inset."""
     src = vtkSphereSource()
@@ -91,38 +145,33 @@ def _ball(radius: float) -> vtkSphereSource:
     return src
 
 
-def _stick(radius: float) -> vtkCylinderSource:
-    """A unit-height cylinder source; :func:`_place_stick` positions it."""
-    src = vtkCylinderSource()
-    src.SetRadius(radius)
-    src.SetHeight(1.0)
-    src.SetResolution(12)
-    return src
+def _bond_tube(a: np.ndarray, b: np.ndarray) -> vtkPolyData:
+    """A cylindrical tube spanning ``a`` to ``b`` (trame_viewer.py style).
 
-
-def _place_stick(actor: vtkActor, a: np.ndarray, b: np.ndarray) -> None:
-    """Position/orient/scale a unit cylinder actor to span ``a`` to ``b``."""
-    delta = b - a
-    length = float(np.linalg.norm(delta))
-    if length <= 0.0:
-        actor.SetVisibility(False)
-        return
-    axis = delta / length
-    # VTK cylinders are centred at the origin along +Z, height 1.
-    z = np.array([0.0, 0.0, 1.0])
-    rot_axis = np.cross(z, axis)
-    rot_sin = float(np.linalg.norm(rot_axis))
-    rot_cos = float(np.dot(z, axis))
-    actor.SetPosition(*((a + b) / 2.0).tolist())
-    actor.SetScale(1.0, 1.0, length)
-    if rot_sin > 1e-12:
-        actor.SetOrientation(
-            *(
-                (rot_axis / rot_sin) * (np.degrees(np.arctan2(rot_sin, rot_cos)))
-            ).tolist()
-        )
-    elif rot_cos < 0.0:
-        actor.SetOrientation(180.0, 0.0, 0.0)
+    Builds the two-point polyline and runs it through ``vtkTubeFilter`` --
+    the same construction the main viewer uses for inferred bonds -- so the
+    stick is a true round cylinder in world units, immune to the scaling
+    distortion a unit-cylinder actor suffers.
+    """
+    pts = vtkPoints()
+    pts.InsertNextPoint(*a.tolist())
+    pts.InsertNextPoint(*b.tolist())
+    lines = vtkCellArray()
+    # This VTK binding's runtime overload is (int, sequence-of-ids); the
+    # (int, vtkIdList) form mypy prefers raises TypeError at call time.
+    lines.InsertNextCell(np.int64(2), np.array([0, 1], dtype=np.int64))  # type: ignore[call-overload]
+    poly = vtkPolyData()
+    poly.SetPoints(pts)
+    poly.SetLines(lines)
+    tube = vtkTubeFilter()
+    tube.SetInputData(poly)
+    tube.SetRadius(_TUBE_RADIUS)
+    tube.SetNumberOfSides(16)
+    tube.CappingOn()
+    tube.Update()
+    out = vtkPolyData()
+    out.ShallowCopy(tube.GetOutput())
+    return out
 
 
 def build_inset_renderer(
@@ -164,29 +213,28 @@ def build_inset_renderer(
     if not atoms:
         return renderer
 
-    bonds = [b for b in molecule.bonds if b.covalent and b.i in shown and b.j in shown]
-    lengths = [
-        float(np.linalg.norm(by_number[b.i].position - by_number[b.j].position))
-        for b in bonds
-    ]
-    ball_radius = _BALL_FRACTION * min(lengths) if lengths else _FALLBACK_BALL_RADIUS
-    stick_radius = _STICK_FRACTION * ball_radius
+    # Every inferred bond (covalent and vdW contacts) whose endpoints show,
+    # matching trame_viewer.py's "Inferred Bonds" representation.
+    bonds = [b for b in molecule.bonds if b.i in shown and b.j in shown]
 
     for bond in bonds:
-        a = by_number[bond.i].position
-        b = by_number[bond.j].position
-        stick = _stick(stick_radius)
+        a = np.asarray(by_number[bond.i].position, dtype=np.float64)
+        b = np.asarray(by_number[bond.j].position, dtype=np.float64)
         actor = vtkActor()
-        actor.SetMapper(vtkPolyDataMapper())
-        actor.GetMapper().SetInputConnection(stick.GetOutputPort())
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(_bond_tube(a, b))
+        mapper.ScalarVisibilityOff()
+        actor.SetMapper(mapper)
         actor.GetProperty().SetColor(*STICK_GRAY)
-        _place_stick(
-            actor, np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-        )
+        actor.GetProperty().SetAmbient(0.35)
+        actor.GetProperty().SetDiffuse(0.75)
+        actor.GetProperty().SetSpecular(0.4)
+        actor.GetProperty().SetSpecularPower(30)
+        actor.SetObjectName("inset_stick")
         renderer.AddActor(actor)
 
     for atom in atoms:
-        ball = _ball(ball_radius)
+        ball = _ball(ball_radius_for(atom.symbol))
         actor = vtkActor()
         actor.SetMapper(vtkPolyDataMapper())
         actor.GetMapper().SetInputConnection(ball.GetOutputPort())

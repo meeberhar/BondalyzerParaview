@@ -9771,3 +9771,39 @@ switch moves the accent, and the "C10" badge renders in the inset corner.
 
 **Next (Stage 2).** Clicking an atom in the inset to switch the analysed
 atom (picking in the inset renderer, hit-testing the ball actors).
+
+---
+
+## 2026-12-14 — Molecule inset refinement: upper-left corner, trame_viewer bond representation
+
+**Operator feedback on Stage 1.** (1) Move the inset to the upper-LEFT
+corner. (2) The sticks rendered as flattened, distorted cylinders and many
+expected connections were missing — consult `trame_viewer.py` for the
+correct molecule representation, using ALL inferred bonds.
+
+**What changed** (`molecule_inset.py`):
+- `INSET_VIEWPORT` is now `(0.0, 0.72, 0.26, 1.0)` (upper-left).
+- Sticks are no longer unit-cylinder actors with `SetScale(1,1,len)` +
+  `SetOrientation` — that construction flattens under VTK's transform
+  order. They are now `vtkTubeFilter` tubes (radius 0.045 A, 16 sides,
+  capped) built on the two-point bond segment, exactly the construction
+  trame_viewer.py uses for inferred bonds, with its lighting
+  (ambient 0.35 / diffuse 0.75 / specular 0.4 / power 30).
+- Balls use per-element COVALENT_RADII x `BALL_AND_STICK_SCALE` (1.05),
+  the trame_viewer.py ball-and-stick sizing, replacing the single
+  "0.30 x shortest bond" radius. H balls are visibly smaller than C.
+- ALL inferred bonds are drawn — covalent AND `(vdW)` contacts — matching
+  trame_viewer.py's "Inferred Bonds" category. The Stage 1 "covalent
+  only" filter was why connections looked missing.
+
+**VTK binding gotchas (this build).** `vtkActor` has no `SetName`/`GetName`
+and `vtkProperty` no `SetPropertyName` — use `SetObjectName`/`GetObjectName`
+(the tests use it to tell sticks from balls). `vtkCellArray.InsertNextCell`
+accepts `(np.int64, np.ndarray[int64])` at runtime; the `(int, vtkIdList)`
+overload mypy prefers raises TypeError, so the call carries a
+`type: ignore[call-overload]`.
+
+**Verification.** 17 headless tests (viewport corner, covalent-radius
+sizing, vdW bonds drawn, ball/stick census via object name); full suite
+1978 passed / 7 skipped; ruff + mypy clean on the changed files. Live:
+inset upper-left, round sticks, per-element ball sizes, C10 badge.
