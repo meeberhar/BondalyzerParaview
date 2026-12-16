@@ -588,6 +588,14 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # removed 33% of the descent boundary's turning and stayed within 0.8 deg of
     # the traced path" is not recoverable from anything else in the file.
     "connection_smooth_stats",
+    # Basin integration: per-basin signed solid-angle quadrature of every condensed
+    # surface field.  Keyed by basin_id; each entry carries area_sr, area_a2,
+    # integrals (dict field->float), means, status and message.  An empty dict
+    # means no basin was integrated in this session (toggle off or no click).  The
+    # presence of this key in derived_metrics makes the values diff-able between a
+    # saved params file and a diagnose_params run so accuracy regressions are
+    # caught by the reproduce check.
+    "basin_integrals",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so

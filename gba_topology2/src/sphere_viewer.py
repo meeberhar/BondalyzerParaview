@@ -3620,6 +3620,10 @@ def run_sphere_viewer(
     state.basin_integration_area_a2 = None
     state.basin_integration_status = ""
     state.basin_integration_results = []
+    # Metric: per-basin integration result dicts, written into derived_metrics
+    # on save so the values are diff-able against diagnose_params.  Keyed by
+    # basin_id.  Empty dict = never integrated in this session.
+    state.basin_integrals = {}
     # JSON-safe exports of the basin topology, written when the cache computes
     # and cleared when the arc table rebuilds. SAVE PARAMETERS copies these
     # into derived_metrics (PARAM_METRIC_KEYS); None means "never computed", so
@@ -7129,6 +7133,7 @@ def run_sphere_viewer(
         _maximum_basins_cache = None
         _connection_graph = None
         _basin_integrals_cache.clear()
+        state.basin_integrals = {}
         state.minimum_basins = None
         state.maximum_basins = None
         state.selected_cp = None
@@ -7451,6 +7456,7 @@ def run_sphere_viewer(
         _minimum_basins_cache = None
         _maximum_basins_cache = None
         _basin_integrals_cache.clear()
+        state.basin_integrals = {}
         state.minimum_basins = None
         state.maximum_basins = None
         state.params_last_loaded_path = os.path.abspath(path)
@@ -7499,12 +7505,9 @@ def run_sphere_viewer(
                 camera_center=session.center,
                 timestamp=save_instant,
             )
-            # Basin integration results are keyed by basin_id; write them into the
-            # saved file so diagnose_params can diff them field-for-field.  An empty
-            # cache (no integration run yet) is not written to avoid polluting the
-            # diff with a spurious empty key.
-            if _basin_integrals_cache:
-                payload["basin_integrals"] = dict(_basin_integrals_cache)
+            # Note: basin_integrals is now in PARAM_METRIC_KEYS so it goes into
+            # derived_metrics automatically via state.basin_integrals (synced by
+            # _run_basin_integration).  No separate top-level injection needed.
             out_path = unique_params_path(
                 session.plt_path, session.atom_number, save_instant
             )
@@ -8455,10 +8458,12 @@ def run_sphere_viewer(
         ]
         state.basin_integration_results = rows
 
-        # Also persist the full result dict into the params-compatible cache so
-        # it appears in saved params JSON under ``basin_integrals``.
-        # _basin_integrals_cache is keyed by basin_id just like diagnose_params.
+        # Persist the full result dict into the params-compatible cache.  Also
+        # sync state.basin_integrals so the value is picked up by PARAM_METRIC_KEYS
+        # and lands in derived_metrics of the saved params JSON, where it can be
+        # diffed against diagnose_params output.
         _basin_integrals_cache[basin_id] = result.to_dict()
+        state.basin_integrals = dict(_basin_integrals_cache)
 
     # Initial pipeline update
     update_field()
