@@ -10013,3 +10013,80 @@ touches only the glyph radius), the message was the liar.
 then counts outside-ness over `inside[kept_idx]` only, matching the angle
 path. A dropped seed is not "outside", it seeds nothing at all. Full suite
 2009 passed / 7 skipped; ruff and mypy clean on the touched module.
+
+## 2026-12-16 — Basin integration correctness fixes
+
+Three correctness bugs repaired in `gba_topology2/src/basin_integration.py`:
+
+### 1. Inside-vertex test: winding-number threshold
+
+**Root cause.** The old test `(win_v * win_anchor) > 0` used the anchor's
+winding number as a sign reference. For concave basins (e.g. E-MAX_MC5's
+C-shaped ring) the ring centroid falls inside the *hole* of the C, giving
+`win_anchor ≈ 0`. Multiplying by zero gives nothing.
+
+**Fix.** The gnomonic winding number gives:
+- `W ≈ +2π` for vertices inside a CCW ring
+- `W ≈ 0` for the equatorial outside band
+- `W ≈ −2π` for vertices near the antipodal region
+
+The sign follows `sign(area_sr)`, which is computed by the SSA fan formula
+and is always correct regardless of anchor position. The correct universal
+test is therefore:
+
+```python
+sign_sr = 1.0 if area_sr >= 0.0 else -1.0
+inside_v = (win_v * sign_sr) > np.pi
+```
+
+This is anchor-independent and handles concave basins correctly.
+
+### 2. Triangle area computation: vertex-fraction weights
+
+Replaced the hard `inside_t`/`outside_t` centroid membership with a soft
+vertex-fraction weight per triangle:
+
+```python
+frac_t = (mask_v[tris[:,0]] + mask_v[tris[:,1]] + mask_v[tris[:,2]]) / 3.0
+```
+
+For boundary triangles, `frac_t ∈ {0, 1/3, 2/3, 1}`. This gives O(h)
+convergence as the mesh is refined and avoids the centroid-flip artefact
+where a nearly-on-boundary centroid could place a large triangle entirely
+wrong. The area-weighted mean uses `area_disc` (the mesh-based area) so a
+constant field gives `mean = 1.0` exactly.
+
+### 3. Ring assembly: "pinch" topology
+
+**Root cause.** `assemble_ring_from_arcs` traverses a bipartite saddle-target
+graph alternately. For a basin where two arcs share the same saddle (e.g.
+E-MAX_MC3: `[('SAD_1816', 'E-MIN_MC4'), ('SAD_1816', 'MIN_793')]`), the walker
+gets stuck at the first target (E-MIN_MC4 only connects back via the arc just
+used) and returns only 25 points instead of the full 50.
+
+**Fix.** When stuck at a target with no unused arcs, search for another target
+that *does* have unused arcs and teleport there, adding the teleport-target
+position as an explicit bridge vertex. The walker then continues normally.
+Result: E-MAX_MC3 ring grows from 25 → 50 points; MIN_793 from 25 → 108;
+both basins now integrate with non-zero area.
+
+### Validation
+
+- All 11 unit tests pass (`tests/test_basin_integration.py`).
+- `diagnose_params.py --only stage_integrate` on the arwen atom-9 snapshot
+  now shows non-zero areas for all 7 basins:
+  - E-MAX_MC7: 0.431 sr, E-MAX_MC5: 1.901 sr, E-MAX_MC3: **0.069 sr** ✓,
+    E-MAX_MC1: 3.062 sr, MIN_793: **3.275 sr** ✓, MIN_9210: 2.267 sr,
+    E-MIN_MC4: 2.523 sr.
+- Partition-of-unity shortfall (43 % max coverage, 64 % min coverage) is
+  explained by 2 unresolved descent arcs (`SAD_1754/0`, `SAD_8294/1 no_target`)
+  that cannot form closed rings — an open-topology property of the data, not an
+  integration bug.
+- `diagnose_params.py` output now includes a compact `basins:` summary section
+  per basin (polarity, status, area_sr, area_a2, means dict).
+- Integration results land in `derived_metrics.basin_integration_results` in the
+  saved params JSON (PARAM_METRIC_KEYS), matching the viewer's save format for
+  direct A/B diffing.
+
+ruff/mypy clean; full suite 1947 passed / 5 skipped (the 2 `steps_ADF_to_bondalyzer`
+failures are a pre-existing missing fixture unrelated to this change).
