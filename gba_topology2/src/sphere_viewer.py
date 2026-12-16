@@ -8459,12 +8459,17 @@ def run_sphere_viewer(
         state.basin_integration_area_a2 = result.area_a2
         state.basin_integration_status = result.status
 
-        # Format rows for display
+        # Build pretty-name lookup from the field_items list (same titles as
+        # the "Select Field" dropdown).
+        pretty_names: dict[str, str] = {
+            fi["value"]: fi["title"] for fi in session.field_items
+        }
         rows = [
             {
                 "field": fname,
-                "integral": f"{val:.6g}",
-                "mean": f"{result.means[fname]:.6g}",
+                "pretty": pretty_names.get(fname, get_display_title(fname)),
+                "integral": f"{val:.4g}",
+                "mean": f"{result.means[fname]:.4g}",
             }
             for fname, val in sorted(result.integrals.items())
         ]
@@ -11738,52 +11743,15 @@ def run_sphere_viewer(
                             hide_details=True,
                             classes="mb-2",
                         )
-                        # Results table (shown when results are available)
+                        # Hint shown while no results are ready
                         with html.Div(
-                            v_if="integrate_basins_enabled && basin_integration_rows && basin_integration_rows.length > 0",
-                        ):
-                            with html.Div(classes="d-flex justify-space-between mb-1"):
-                                html.Div(
-                                    "{{ basin_integration_id }} ({{ basin_integration_polarity }})",
-                                    classes="text-caption font-weight-bold font-mono",
-                                )
-                                html.Div(
-                                    "Area: {{ basin_integration_area_sr ? basin_integration_area_sr.toFixed(6) + ' sr / ' + basin_integration_area_a2.toFixed(6) + ' Å²' : '' }}",
-                                    classes="text-caption font-mono text-medium-emphasis",
-                                )
-                            html.Div(
-                                "Status: {{ basin_integration_status }}",
-                                v_if="basin_integration_status",
-                                classes="text-caption font-mono text-medium-emphasis mb-1",
-                            )
-                            # Table header
-                            with html.Div(
-                                classes="d-flex justify-space-between text-caption font-weight-bold text-medium-emphasis px-1",
-                            ):
-                                html.Span("Field")
-                                html.Span("Integral")
-                                html.Span("Mean")
-                            # Table rows
-                            with html.Div(
-                                v_for="row in basin_integration_rows",
-                                key="row.field",
-                                classes="d-flex justify-space-between text-caption font-mono px-1 py-0",
-                            ):
-                                html.Span(
-                                    "{{ row.field }}",
-                                    classes="text-truncate mr-1",
-                                    style="max-width:160px",
-                                )
-                                html.Span("{{ row.integral }}")
-                                html.Span("{{ row.mean }}")
-                        # No-result hints
-                        with html.Div(
-                            v_if="integrate_basins_enabled && (!basin_integration_rows || basin_integration_rows.length === 0)",
+                            v_if="!integrate_basins_enabled || !basin_integration_rows || basin_integration_rows.length === 0",
                             classes="text-caption text-medium-emphasis",
                         ):
                             html.Span(
                                 "Click a maximum or minimum basin with the corresponding "
-                                "Refined Maximum (or Minimum) Boundaries toggle enabled to integrate."
+                                "Refined Boundaries toggle enabled to integrate. "
+                                "Results appear as an overlay in the 3-D view."
                             )
 
         # Toolbar
@@ -11890,6 +11858,78 @@ def run_sphere_viewer(
                 view = VtkRemoteView(render_window, interactive_ratio=1.0)
                 ctrl.view_update = view.update
                 ctrl.view_reset_camera = view.reset_camera
+
+                # ── Basin-integration overlay ───────────────────────────────
+                # Floats near the bottom-centre of the 3-D canvas; white
+                # (80 % opaque) rectangle with black text so it stays legible
+                # on any field colour-map.  pointer-events:none so clicks
+                # fall through to the VTK interactor beneath it.
+                with html.Div(
+                    v_if="integrate_basins_enabled && basin_integration_rows && basin_integration_rows.length > 0",
+                    style=(
+                        "position: absolute;"
+                        "bottom: 18px;"
+                        "left: 50%;"
+                        "transform: translateX(-50%);"
+                        "background: rgba(255,255,255,0.80);"
+                        "border-radius: 6px;"
+                        "padding: 6px 12px 8px 12px;"
+                        "color: #000;"
+                        "font-size: 11px;"
+                        "min-width: 360px;"
+                        "max-width: 90%;"
+                        "box-shadow: 0 2px 10px rgba(0,0,0,0.30);"
+                        "pointer-events: none;"
+                        "z-index: 10;"
+                    ),
+                ):
+                    # Header: basin id / polarity / area
+                    with html.Div(
+                        style="margin-bottom: 4px; font-weight: 700; font-size: 11px; white-space: nowrap;"
+                    ):
+                        html.Span(
+                            "{{ basin_integration_id }}"
+                            " ({{ basin_integration_polarity }})"
+                            " \u2014 "
+                            "{{ basin_integration_area_sr ? basin_integration_area_sr.toFixed(4) + '\u202fsr / ' + basin_integration_area_a2.toFixed(4) + '\u202f\u00c5\u00b2' : '' }}"
+                        )
+                    # Field table
+                    with html.Table(
+                        style="width: 100%; border-collapse: collapse; font-family: monospace; font-size: 11px;"
+                    ):
+                        with html.Thead():
+                            with html.Tr(
+                                style="border-bottom: 1px solid rgba(0,0,0,0.25);"
+                            ):
+                                html.Th(
+                                    "Field",
+                                    style="text-align: left; padding: 1px 8px 2px 0; font-weight: 700;",
+                                )
+                                html.Th(
+                                    "Mean",
+                                    style="text-align: right; padding: 1px 0 2px 8px; font-weight: 700;",
+                                )
+                                html.Th(
+                                    "Integral",
+                                    style="text-align: right; padding: 1px 0 2px 12px; font-weight: 700;",
+                                )
+                        with html.Tbody():
+                            with html.Tr(
+                                v_for="row in basin_integration_rows",
+                                key="row.field",
+                            ):
+                                html.Td(
+                                    "{{ row.pretty }}",
+                                    style="text-align: left; padding: 1px 8px 1px 0; white-space: nowrap;",
+                                )
+                                html.Td(
+                                    "{{ row.mean }}",
+                                    style="text-align: right; padding: 1px 0 1px 8px;",
+                                )
+                                html.Td(
+                                    "{{ row.integral }}",
+                                    style="text-align: right; padding: 1px 0 1px 12px;",
+                                )
 
         # Load Parameters dialog. The file is picked in the browser and
         # uploaded to the server, so a snapshot can be restored without the
