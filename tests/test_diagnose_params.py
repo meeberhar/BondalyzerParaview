@@ -293,6 +293,9 @@ class TestRunStages:
             "refine",
             # Minimum basins are computed from the connections topology.
             "minimum_basins",
+            # Basin integration: runs after minimum_basins so both caches are
+            # populated; produces per-basin field integrals for all 7 basins.
+            "integrate_basins",
             # The probe runs last: it measures the traced ascent, which only exists
             # once the connect stage has produced it. In the viewer the same order
             # holds -- the probe lives in _emit_max_arcs, after the post-pass.

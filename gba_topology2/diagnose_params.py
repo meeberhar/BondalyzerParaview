@@ -83,11 +83,17 @@ from gba_topology2.src.basin_boundary import (
     build_connection_graph,
     find_maximum_basins,
     find_minimum_basins,
+    get_basin_arcs,
+    get_max_basin_arcs,
     serialize_connection_graph,
     serialize_maximum_basins,
     serialize_minimum_basins,
 )
 from gba_topology2.src.basin_center import BasinCenter, extract_basin_centers
+from gba_topology2.src.basin_integration import (
+    assemble_ring_from_arcs,
+    integrate_basin,
+)
 from gba_topology2.src.basin_vertex import (
     VertexTarget,
     designate_basin_vertices,
@@ -350,6 +356,14 @@ class RunContext:
     #: the same two tables, because that is what the viewer draws.
     maximum_basins: dict[str, Any] = field(default_factory=dict)
     connection_graph: dict[str, list[Any]] = field(default_factory=dict)
+    #: All condensed field arrays keyed by array name, populated in build_context
+    #: so the integration stage can iterate every field without re-reading the
+    #: PLT file.  The condensed field (ctx.f_vals) is included under its own name.
+    all_field_arrays: dict[str, npt.NDArray[np.float64]] = field(default_factory=dict)
+    #: Per-basin integration results keyed by basin_id.  Populated by
+    #: stage_integrate_basins.  The viewer exports these into the params JSON
+    #: under ``basin_integrals`` so they survive a save-reload cycle.
+    basin_integrals: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def require_morse(self) -> MorseDetectionResult:
         """Return the Morse result, requiring the morse stage to have run.
@@ -1457,6 +1471,106 @@ def stage_minimum_basins(ctx: RunContext) -> dict[str, Any]:
     return summary
 
 
+def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
+    """Integrate every condensed surface field over all computed basin boundaries.
+
+    Runs after :func:`stage_minimum_basins`, which populates
+    ``ctx.minimum_basins`` and ``ctx.maximum_basins`` with the actual
+    :class:`~gba_topology2.src.basin_boundary.MinimumBasin` and
+    :class:`~gba_topology2.src.basin_boundary.MaximumBasin` objects.  For each
+    basin whose boundary ring can be assembled from its separatrix arcs, this
+    stage calls :func:`~gba_topology2.src.basin_integration.integrate_basin`
+    with every field in ``ctx.all_field_arrays`` and stores the result in
+    ``ctx.basin_integrals``.
+
+    The integration is skipped (and the reason logged) for basins whose
+    boundary has fewer than 4 ring points (open boundary) or whose arc
+    objects have no ``arc_points``.
+
+    Returns:
+        Summary dict with ``n_integrated``, ``n_skipped``, per-polarity
+        counts, and a list of skipped-basin entries with their skip reasons.
+    """
+    if not ctx.all_field_arrays:
+        ctx.basin_integrals = {}
+        return {"n_integrated": 0, "n_skipped": 0, "reason": "no field arrays"}
+
+    if not ctx.minimum_basins and not ctx.maximum_basins:
+        ctx.basin_integrals = {}
+        return {"n_integrated": 0, "n_skipped": 0, "reason": "no basins computed"}
+
+    pts = ctx.pts
+    tris = ctx.triangles.astype(np.intp)
+    center = ctx.center
+    R = ctx.sphere_radius
+    fields = ctx.all_field_arrays
+    subdivision = 8  # 64 sub-triangles per fan element; matches probe work
+
+    integrals: dict[str, dict[str, Any]] = {}
+    n_ok = 0
+    n_skip = 0
+    skipped: list[dict[str, Any]] = []
+
+    def _run_one(
+        basin_id: str,
+        polarity: str,
+        arcs: list[Any],
+    ) -> None:
+        nonlocal n_ok, n_skip
+        ring = assemble_ring_from_arcs(arcs)
+        result = integrate_basin(
+            ring,
+            pts,
+            tris,
+            fields,
+            center,
+            R,
+            basin_id=basin_id,
+            polarity=polarity,
+            subdivision=subdivision,
+        )
+        integrals[basin_id] = result.to_dict()
+        if result.status == "ok":
+            n_ok += 1
+        else:
+            n_skip += 1
+            skipped.append(
+                {
+                    "basin_id": basin_id,
+                    "status": result.status,
+                    "message": result.message,
+                }
+            )
+
+    # Maximum basins --------------------------------------------------------
+    for basin_id, basin in (ctx.maximum_basins or {}).items():
+        # ctx.maximum_basins stores the actual MaximumBasin objects after
+        # stage_minimum_basins runs; check that it has boundary_arcs.
+        arcs: list[Any] = (
+            get_max_basin_arcs(basin) if hasattr(basin, "boundary_arcs") else []
+        )
+        _run_one(basin_id, "maximum", arcs)
+
+    # Minimum basins --------------------------------------------------------
+    for basin_id, basin in (ctx.minimum_basins or {}).items():
+        arcs = get_basin_arcs(basin) if hasattr(basin, "boundary_arcs") else []  # type: ignore[assignment]
+        _run_one(basin_id, "minimum", arcs)
+
+    ctx.basin_integrals = integrals
+
+    return {
+        "n_integrated": n_ok,
+        "n_skipped": n_skip,
+        "n_maximum_basins": sum(
+            1 for v in integrals.values() if v.get("polarity") == "maximum"
+        ),
+        "n_minimum_basins": sum(
+            1 for v in integrals.values() if v.get("polarity") == "minimum"
+        ),
+        "skipped": skipped,
+    }
+
+
 def stage_probe(ctx: RunContext) -> dict[str, Any]:
     """Step 3 "Step 3 CP Probing": measure the ridge beside each traced ascent.
 
@@ -1573,6 +1687,7 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("vertices", stage_vertices),
     ("refine", stage_refine),
     ("minimum_basins", stage_minimum_basins),
+    ("integrate_basins", stage_integrate_basins),
     ("probe", stage_probe),
 ]
 
@@ -1763,6 +1878,24 @@ def build_context(
         numpy_support.vtk_to_numpy(arr), dtype=np.float64
     )
 
+    # Load all condensed field arrays for the integration stage.  We iterate
+    # every scalar point-data array on the sphere poly (the same list the
+    # viewer's Select Fields dropdown shows).  Arrays that are not float-
+    # convertible are silently skipped so a topology-only run never fails.
+    all_field_arrays: dict[str, npt.NDArray[np.float64]] = {}
+    pd = sphere_poly.GetPointData()
+    for fi in field_items:
+        fname = fi["value"]
+        fa = pd.GetArray(fname)
+        if fa is None:
+            continue
+        try:
+            all_field_arrays[fname] = np.asarray(
+                numpy_support.vtk_to_numpy(fa), dtype=np.float64
+            )
+        except (TypeError, ValueError):
+            pass  # non-numeric array; skip
+
     return RunContext(
         params=params,
         plt_path=os.path.abspath(resolved_plt),
@@ -1778,6 +1911,7 @@ def build_context(
         locator=make_kdtree_nearest_finder(sphere_poly),
         probe_basin_id=_scope_id(selection, "selected_basin_center_id"),
         probe_saddle_id=_scope_id(selection, "selected_saddle_id"),
+        all_field_arrays=all_field_arrays,
     )
 
 
@@ -1873,6 +2007,13 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
         metrics["connection_refine_stats"] = ctx.refine_stats
     if ctx.smooth_stats:
         metrics["connection_smooth_stats"] = ctx.smooth_stats
+    # Basin integration: keyed by basin_id, each value is a BasinIntegralResult
+    # dict.  An empty dict is not a drift -- it means the stage was not reached
+    # (early --only stop) or found nothing.  diff_metrics walks the SAVED side,
+    # so a file that was saved before this feature exists reports no comparable
+    # metric rather than a false drift.
+    if ctx.basin_integrals:
+        metrics["basin_integrals"] = ctx.basin_integrals
     return metrics
 
 
@@ -2031,6 +2172,11 @@ def dump_results(ctx: RunContext, path: str) -> None:
     # basin v11: the dual, through the shared serializer for the same field-for-
     # field diffability the minimum side has with the viewer's own export.
     payload["maximum_basins"] = serialize_maximum_basins(ctx.maximum_basins)
+    # Basin integration: per-basin field integrals keyed by basin_id.  An empty
+    # dict means the stage was not reached (early --only stop) or found no
+    # basins.  The viewer writes this under the same key so a saved file and a
+    # diagnose_params results file diff field-for-field.
+    payload["basin_integrals"] = dict(ctx.basin_integrals)
     try:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)

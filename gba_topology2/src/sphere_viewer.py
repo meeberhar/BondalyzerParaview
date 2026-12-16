@@ -94,6 +94,8 @@ from gba_topology2.src.basin_boundary import (
     connection_from_state_dict,
     find_maximum_basins,
     find_minimum_basins,
+    get_basin_arcs,
+    get_max_basin_arcs,
     min_connection_from_state_dict,
     min_connection_to_state_dict,
     serialize_connection_graph,
@@ -103,6 +105,11 @@ from gba_topology2.src.basin_boundary import (
 from gba_topology2.src.basin_center import (
     BasinCenter,
     extract_basin_centers,
+)
+from gba_topology2.src.basin_integration import (
+    BasinIntegralResult,
+    assemble_ring_from_arcs,
+    integrate_basin,
 )
 from gba_topology2.src.basin_overlay import (
     LEVEL_GEODESIC,
@@ -339,6 +346,10 @@ __all__ = [
 _minimum_basins_cache: dict[str, MinimumBasin] | None = None
 _maximum_basins_cache: dict[str, MaximumBasin] | None = None
 _connection_graph: Any = None
+# Basin integration cache: per-basin result dicts (from BasinIntegralResult.to_dict()).
+# Populated on-demand by _run_basin_integration; cleared when caches rebuild.
+# Written into the saved params JSON under ``basin_integrals``.
+_basin_integrals_cache: dict[str, dict[str, Any]] = {}
 
 # Vuetify theme handed to createVuetify() through the layout's
 # ``vuetify_config=`` argument (which stores it as ``trame__vuetify3_config``).
@@ -3597,6 +3608,18 @@ def run_sphere_viewer(
     # string is what tells the operator to select one. Empty means nothing is
     # waiting.
     state.basin_selection_pending = {"minimum": "", "maximum": ""}
+    # Basin Integration card state: the toggle, the last-computed result rows,
+    # and the basin it describes. `basin_integration_results` is a list of
+    # {field, integral, mean} dicts for display in the table.  `basin_integration_id`
+    # and `_polarity` tell the card what it computed.  None / empty means the stage
+    # has not run yet (or refine_max_boundary is off).
+    state.integrate_basins_enabled = False
+    state.basin_integration_id = ""
+    state.basin_integration_polarity = ""
+    state.basin_integration_area_sr = None
+    state.basin_integration_area_a2 = None
+    state.basin_integration_status = ""
+    state.basin_integration_results = []
     # JSON-safe exports of the basin topology, written when the cache computes
     # and cleared when the arc table rebuilds. SAVE PARAMETERS copies these
     # into derived_metrics (PARAM_METRIC_KEYS); None means "never computed", so
@@ -6459,6 +6482,18 @@ def run_sphere_viewer(
         # basin Step 4: same for the refined boundary of the CP on screen, whose
         # connections ARE the ring's edges.
         _emit_refined_connections()
+        # Basin Integration: fire when the toggle is on AND refine_max_boundary is
+        # active (which is the condition that makes basin arcs available).
+        if state.integrate_basins_enabled and state.show_basin_for_selected_maximum:
+            if basin_item is not None and basin_item.get("polarity") == "maximum":
+                _run_basin_integration(basin_item["id"], "maximum")
+        elif (
+            state.integrate_basins_enabled
+            and state.show_basin_for_selected_minimum
+            and basin_item is not None
+            and basin_item.get("polarity") == "minimum"
+        ):
+            _run_basin_integration(basin_item["id"], "minimum")
         render_window.Render()
         request_view_update()
 
@@ -6652,7 +6687,26 @@ def run_sphere_viewer(
         state.wedge_selection = WedgeSelection().to_dict()
         state.wedge_status = PICK_SHOWN_ALL_MESSAGE
 
-    @state.change("locator_mode")
+    @state.change("integrate_basins_enabled")
+    def on_integrate_basins_toggle(
+        integrate_basins_enabled: bool = False, **kwargs: Any
+    ) -> None:
+        """Re-run (or clear) integration when the toggle flips.
+
+        When enabled with a basin already selected and its boundary visible,
+        run the integration immediately so the user gets results without
+        needing to re-click.  When disabled, clear the table.
+        """
+        if not integrate_basins_enabled:
+            state.basin_integration_results = []
+            state.basin_integration_status = ""
+            return
+        # Fire on the already-selected basin if its boundary is active.
+        if state.show_basin_for_selected_maximum and state.selected_maximum_id:
+            _run_basin_integration(state.selected_maximum_id, "maximum")
+        elif state.show_basin_for_selected_minimum and state.selected_minimum_id:
+            _run_basin_integration(state.selected_minimum_id, "minimum")
+
     def on_locator_mode_change(locator_mode: str | None = None, **kwargs: Any) -> None:
         """Normalise the mode, snapshot the handoff, keep the panel honest.
 
@@ -7074,6 +7128,7 @@ def run_sphere_viewer(
         _minimum_basins_cache = None
         _maximum_basins_cache = None
         _connection_graph = None
+        _basin_integrals_cache.clear()
         state.minimum_basins = None
         state.maximum_basins = None
         state.selected_cp = None
@@ -7395,6 +7450,7 @@ def run_sphere_viewer(
         global _minimum_basins_cache, _maximum_basins_cache
         _minimum_basins_cache = None
         _maximum_basins_cache = None
+        _basin_integrals_cache.clear()
         state.minimum_basins = None
         state.maximum_basins = None
         state.params_last_loaded_path = os.path.abspath(path)
@@ -7443,6 +7499,12 @@ def run_sphere_viewer(
                 camera_center=session.center,
                 timestamp=save_instant,
             )
+            # Basin integration results are keyed by basin_id; write them into the
+            # saved file so diagnose_params can diff them field-for-field.  An empty
+            # cache (no integration run yet) is not written to avoid polluting the
+            # diff with a spurious empty key.
+            if _basin_integrals_cache:
+                payload["basin_integrals"] = dict(_basin_integrals_cache)
             out_path = unique_params_path(
                 session.plt_path, session.atom_number, save_instant
             )
@@ -8318,6 +8380,85 @@ def run_sphere_viewer(
             print(f"[sphere_viewer] {warning}")
         render_window.Render()
         request_view_update()
+
+    def _run_basin_integration(basin_id: str, polarity: str) -> None:
+        """Compute field integrals over a single basin and push results to state.
+
+        Called when the user clicks a basin AND ``integrate_basins_enabled`` is
+        True AND ``show_basin_for_selected_maximum`` (or minimum) is on.  Uses
+        the same boundary arcs that the render path computed, so it always
+        matches the drawn basin boundary.
+
+        Args:
+            basin_id:  The ID of the basin (matches the key in the cache dict).
+            polarity:  ``'maximum'`` or ``'minimum'``.
+        """
+        # Collect all float arrays from the sphere mesh.  We build this on
+        # demand so a session opened before the feature existed still works.
+        pd = session.sphere_poly.GetPointData()
+        all_fields: dict[str, npt.NDArray[np.float64]] = {}
+        for fi in session.field_items:
+            fname = fi["value"]
+            fa = pd.GetArray(fname)
+            if fa is None:
+                continue
+            try:
+                all_fields[fname] = np.asarray(
+                    numpy_support.vtk_to_numpy(fa), dtype=np.float64
+                )
+            except (TypeError, ValueError):
+                pass
+
+        if not all_fields:
+            state.basin_integration_status = "No field arrays available"
+            state.basin_integration_results = []
+            return
+
+        # Retrieve the boundary arcs from the appropriate cache.
+        arcs: list[Any] = []
+        if polarity == "maximum" and _maximum_basins_cache:
+            basin_obj = _maximum_basins_cache.get(basin_id)
+            if basin_obj is not None:
+                arcs = get_max_basin_arcs(basin_obj)
+        elif polarity == "minimum" and _minimum_basins_cache:
+            basin_obj_min = _minimum_basins_cache.get(basin_id)
+            if basin_obj_min is not None:
+                arcs = get_basin_arcs(basin_obj_min)
+
+        ring = assemble_ring_from_arcs(arcs)
+        result: BasinIntegralResult = integrate_basin(
+            ring,
+            session.pts_np,
+            session.triangles_np.astype(np.intp),
+            all_fields,
+            session.center,
+            session.sphere_radius,
+            basin_id=basin_id,
+            polarity=polarity,
+            subdivision=8,
+        )
+
+        state.basin_integration_id = basin_id
+        state.basin_integration_polarity = polarity
+        state.basin_integration_area_sr = result.area_sr
+        state.basin_integration_area_a2 = result.area_a2
+        state.basin_integration_status = result.status
+
+        # Format rows for display
+        rows = [
+            {
+                "field": fname,
+                "integral": f"{val:.6g}",
+                "mean": f"{result.means[fname]:.6g}",
+            }
+            for fname, val in sorted(result.integrals.items())
+        ]
+        state.basin_integration_results = rows
+
+        # Also persist the full result dict into the params-compatible cache so
+        # it appears in saved params JSON under ``basin_integrals``.
+        # _basin_integrals_cache is keyed by basin_id just like diagnose_params.
+        _basin_integrals_cache[basin_id] = result.to_dict()
 
     # Initial pipeline update
     update_field()
@@ -11554,6 +11695,73 @@ def run_sphere_viewer(
                             ):
                                 html.Span("{{ mem.id_label }}")
                                 html.Span("{{ mem.value.toFixed(6) }}")
+
+                # Basin Integration Card
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=3,
+                    classes="mb-3",
+                    color="surface",
+                ):
+                    with v3.VCardText(classes="py-2"):
+                        html.Div(
+                            "Basin Integration",
+                            classes="text-subtitle-2 font-weight-bold mb-2",
+                        )
+                        # Toggle
+                        v3.VSwitch(
+                            label="Integrate Fields For Selected Basin",
+                            v_model="integrate_basins_enabled",
+                            density="compact",
+                            hide_details=True,
+                            classes="mb-2",
+                        )
+                        # Results table (shown when results are available)
+                        with html.Div(
+                            v_if="integrate_basins_enabled && basin_integration_results && basin_integration_results.length > 0",
+                        ):
+                            with html.Div(classes="d-flex justify-space-between mb-1"):
+                                html.Div(
+                                    "{{ basin_integration_id }} ({{ basin_integration_polarity }})",
+                                    classes="text-caption font-weight-bold font-mono",
+                                )
+                                html.Div(
+                                    "Area: {{ basin_integration_area_sr ? basin_integration_area_sr.toFixed(6) + ' sr / ' + basin_integration_area_a2.toFixed(6) + ' Å²' : '' }}",
+                                    classes="text-caption font-mono text-medium-emphasis",
+                                )
+                            html.Div(
+                                "Status: {{ basin_integration_status }}",
+                                v_if="basin_integration_status",
+                                classes="text-caption font-mono text-medium-emphasis mb-1",
+                            )
+                            # Table header
+                            with html.Div(
+                                classes="d-flex justify-space-between text-caption font-weight-bold text-medium-emphasis px-1",
+                            ):
+                                html.Span("Field")
+                                html.Span("Integral")
+                                html.Span("Mean")
+                            # Table rows
+                            with html.Div(
+                                v_for="row in basin_integration_results",
+                                key="row.field",
+                                classes="d-flex justify-space-between text-caption font-mono px-1 py-0",
+                            ):
+                                html.Span(
+                                    "{{ row.field }}",
+                                    classes="text-truncate mr-1",
+                                    style="max-width:160px",
+                                )
+                                html.Span("{{ row.integral }}")
+                                html.Span("{{ row.mean }}")
+                        # No-result hints
+                        with html.Div(
+                            v_if="integrate_basins_enabled && (!basin_integration_results || basin_integration_results.length === 0)",
+                            classes="text-caption text-medium-emphasis",
+                        ):
+                            html.Span(
+                                "Click a basin with Refine Maximum Boundaries enabled to integrate."
+                            )
 
         # Toolbar
         with layout.toolbar:

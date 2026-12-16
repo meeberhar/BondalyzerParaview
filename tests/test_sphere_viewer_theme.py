@@ -124,6 +124,7 @@ NON_COLOR_TEXT_CLASSES: frozenset[str] = frozenset(
         "capitalize",
         "nowrap",
         "decoration-none",
+        "truncate",  # CSS overflow-hidden + text-overflow:ellipsis; not a color token
     }
 )
 
