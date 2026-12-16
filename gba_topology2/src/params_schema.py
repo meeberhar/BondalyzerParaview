@@ -595,7 +595,7 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # presence of this key in derived_metrics makes the values diff-able between a
     # saved params file and a diagnose_params run so accuracy regressions are
     # caught by the reproduce check.
-    "basin_integrals",
+    "basin_integration_results",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so

@@ -3609,7 +3609,7 @@ def run_sphere_viewer(
     # waiting.
     state.basin_selection_pending = {"minimum": "", "maximum": ""}
     # Basin Integration card state: the toggle, the last-computed result rows,
-    # and the basin it describes. `basin_integration_results` is a list of
+    # and the basin it describes. `basin_integration_rows` is a list of
     # {field, integral, mean} dicts for display in the table.  `basin_integration_id`
     # and `_polarity` tell the card what it computed.  None / empty means the stage
     # has not run yet (or refine_max_boundary is off).
@@ -3619,11 +3619,11 @@ def run_sphere_viewer(
     state.basin_integration_area_sr = None
     state.basin_integration_area_a2 = None
     state.basin_integration_status = ""
-    state.basin_integration_results = []
+    state.basin_integration_rows = []
     # Metric: per-basin integration result dicts, written into derived_metrics
     # on save so the values are diff-able against diagnose_params.  Keyed by
     # basin_id.  Empty dict = never integrated in this session.
-    state.basin_integrals = {}
+    state.basin_integration_results = {}
     # JSON-safe exports of the basin topology, written when the cache computes
     # and cleared when the arc table rebuilds. SAVE PARAMETERS copies these
     # into derived_metrics (PARAM_METRIC_KEYS); None means "never computed", so
@@ -6702,7 +6702,7 @@ def run_sphere_viewer(
         needing to re-click.  When disabled, clear the table.
         """
         if not integrate_basins_enabled:
-            state.basin_integration_results = []
+            state.basin_integration_rows = []
             state.basin_integration_status = ""
             return
         # Fire on the already-selected basin if its boundary is active.
@@ -7133,7 +7133,7 @@ def run_sphere_viewer(
         _maximum_basins_cache = None
         _connection_graph = None
         _basin_integrals_cache.clear()
-        state.basin_integrals = {}
+        state.basin_integration_results = {}
         state.minimum_basins = None
         state.maximum_basins = None
         state.selected_cp = None
@@ -7456,7 +7456,7 @@ def run_sphere_viewer(
         _minimum_basins_cache = None
         _maximum_basins_cache = None
         _basin_integrals_cache.clear()
-        state.basin_integrals = {}
+        state.basin_integration_results = {}
         state.minimum_basins = None
         state.maximum_basins = None
         state.params_last_loaded_path = os.path.abspath(path)
@@ -7505,8 +7505,8 @@ def run_sphere_viewer(
                 camera_center=session.center,
                 timestamp=save_instant,
             )
-            # Note: basin_integrals is now in PARAM_METRIC_KEYS so it goes into
-            # derived_metrics automatically via state.basin_integrals (synced by
+            # Note: basin_integration_results is now in PARAM_METRIC_KEYS so it goes into
+            # derived_metrics automatically via state.basin_integration_results (synced by
             # _run_basin_integration).  No separate top-level injection needed.
             out_path = unique_params_path(
                 session.plt_path, session.atom_number, save_instant
@@ -8414,7 +8414,7 @@ def run_sphere_viewer(
 
         if not all_fields:
             state.basin_integration_status = "No field arrays available"
-            state.basin_integration_results = []
+            state.basin_integration_rows = []
             return
 
         # Retrieve the boundary arcs from the appropriate cache.
@@ -8456,14 +8456,14 @@ def run_sphere_viewer(
             }
             for fname, val in sorted(result.integrals.items())
         ]
-        state.basin_integration_results = rows
+        state.basin_integration_rows = rows
 
         # Persist the full result dict into the params-compatible cache.  Also
-        # sync state.basin_integrals so the value is picked up by PARAM_METRIC_KEYS
+        # sync state.basin_integration_results so the value is picked up by PARAM_METRIC_KEYS
         # and lands in derived_metrics of the saved params JSON, where it can be
         # diffed against diagnose_params output.
         _basin_integrals_cache[basin_id] = result.to_dict()
-        state.basin_integrals = dict(_basin_integrals_cache)
+        state.basin_integration_results = dict(_basin_integrals_cache)
 
     # Initial pipeline update
     update_field()
@@ -11723,7 +11723,7 @@ def run_sphere_viewer(
                         )
                         # Results table (shown when results are available)
                         with html.Div(
-                            v_if="integrate_basins_enabled && basin_integration_results && basin_integration_results.length > 0",
+                            v_if="integrate_basins_enabled && basin_integration_rows && basin_integration_rows.length > 0",
                         ):
                             with html.Div(classes="d-flex justify-space-between mb-1"):
                                 html.Div(
@@ -11748,7 +11748,7 @@ def run_sphere_viewer(
                                 html.Span("Mean")
                             # Table rows
                             with html.Div(
-                                v_for="row in basin_integration_results",
+                                v_for="row in basin_integration_rows",
                                 key="row.field",
                                 classes="d-flex justify-space-between text-caption font-mono px-1 py-0",
                             ):
@@ -11761,7 +11761,7 @@ def run_sphere_viewer(
                                 html.Span("{{ row.mean }}")
                         # No-result hints
                         with html.Div(
-                            v_if="integrate_basins_enabled && (!basin_integration_results || basin_integration_results.length === 0)",
+                            v_if="integrate_basins_enabled && (!basin_integration_rows || basin_integration_rows.length === 0)",
                             classes="text-caption text-medium-emphasis",
                         ):
                             html.Span(

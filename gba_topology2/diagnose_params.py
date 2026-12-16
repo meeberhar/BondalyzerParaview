@@ -362,8 +362,12 @@ class RunContext:
     all_field_arrays: dict[str, npt.NDArray[np.float64]] = field(default_factory=dict)
     #: Per-basin integration results keyed by basin_id.  Populated by
     #: stage_integrate_basins.  The viewer exports these into the params JSON
-    #: under ``basin_integrals`` so they survive a save-reload cycle.
-    basin_integrals: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: under ``basin_integration_results`` so they survive a save-reload cycle.
+    basin_integration_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Raw vtkPolyData for the atom sphere mesh populated by :func:`build_context`
+    #: so downstream stages can access the full VTK object without re-reading the
+    #: PLT file.  Not serialised; not included in PARAM_METRIC_KEYS.
+    sphere_poly: Any = None
 
     def require_morse(self) -> MorseDetectionResult:
         """Return the Morse result, requiring the morse stage to have run.
@@ -1481,7 +1485,7 @@ def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
     basin whose boundary ring can be assembled from its separatrix arcs, this
     stage calls :func:`~gba_topology2.src.basin_integration.integrate_basin`
     with every field in ``ctx.all_field_arrays`` and stores the result in
-    ``ctx.basin_integrals``.
+    ``ctx.basin_integration_results``.
 
     The integration is skipped (and the reason logged) for basins whose
     boundary has fewer than 4 ring points (open boundary) or whose arc
@@ -1492,11 +1496,11 @@ def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
         counts, and a list of skipped-basin entries with their skip reasons.
     """
     if not ctx.all_field_arrays:
-        ctx.basin_integrals = {}
+        ctx.basin_integration_results = {}
         return {"n_integrated": 0, "n_skipped": 0, "reason": "no field arrays"}
 
     if not ctx.minimum_basins and not ctx.maximum_basins:
-        ctx.basin_integrals = {}
+        ctx.basin_integration_results = {}
         return {"n_integrated": 0, "n_skipped": 0, "reason": "no basins computed"}
 
     pts = ctx.pts
@@ -1556,7 +1560,7 @@ def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
         arcs = get_basin_arcs(basin) if hasattr(basin, "boundary_arcs") else []  # type: ignore[assignment]
         _run_one(basin_id, "minimum", arcs)
 
-    ctx.basin_integrals = integrals
+    ctx.basin_integration_results = integrals
 
     return {
         "n_integrated": n_ok,
@@ -1687,7 +1691,7 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("vertices", stage_vertices),
     ("refine", stage_refine),
     ("minimum_basins", stage_minimum_basins),
-    ("integrate_basins", stage_integrate_basins),
+    ("stage_integrate", stage_integrate_basins),
     ("probe", stage_probe),
 ]
 
@@ -1912,6 +1916,7 @@ def build_context(
         probe_basin_id=_scope_id(selection, "selected_basin_center_id"),
         probe_saddle_id=_scope_id(selection, "selected_saddle_id"),
         all_field_arrays=all_field_arrays,
+        sphere_poly=sphere_poly,
     )
 
 
@@ -2012,8 +2017,8 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
     # (early --only stop) or found nothing.  diff_metrics walks the SAVED side,
     # so a file that was saved before this feature exists reports no comparable
     # metric rather than a false drift.
-    if ctx.basin_integrals:
-        metrics["basin_integrals"] = ctx.basin_integrals
+    if ctx.basin_integration_results:
+        metrics["basin_integration_results"] = ctx.basin_integration_results
     return metrics
 
 
@@ -2176,11 +2181,11 @@ def dump_results(ctx: RunContext, path: str) -> None:
     # dict means the stage was not reached (early --only stop) or found no
     # basins.  The viewer writes this under the same key so a saved file and a
     # diagnose_params results file diff field-for-field.
-    payload["basin_integrals"] = dict(ctx.basin_integrals)
+    payload["basin_integration_results"] = dict(ctx.basin_integration_results)
     # Mirror derived_metrics so this dump has the same schema as the viewer's
     # saved *_params.json: a/b testing (diff viewer-save vs diagnose-out) works
-    # on a single consistent key path (derived_metrics.basin_integrals) rather
-    # than hunting across two different locations.
+    # on a single consistent key path (derived_metrics.basin_integration_results)
+    # rather than hunting across two different locations.
     payload["derived_metrics"] = computed_metrics(ctx)
     try:
         with open(path, "w", encoding="utf-8") as fh:

@@ -161,7 +161,7 @@ def _make_state(**overrides: Any) -> _FakeState:
     # basin_integration: per-basin field integrals, populated by the integration
     # stage. An empty dict means no basin was integrated in this session; a state
     # that never ran integration exports {} so the key-set assertion passes.
-    values["basin_integrals"] = {}
+    values["basin_integration_results"] = {}
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None
