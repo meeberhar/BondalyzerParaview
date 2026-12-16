@@ -613,6 +613,7 @@ class TestToggleRouting:
             "_refresh_basin_overlays",
             "select_basin_center",
             "run_sphere_viewer",
+            "_run_basin_integration",
         }, sites
         # The funnel is the complete one; the direct site is the known exception.
         assert sites["_refresh_basin_overlays"] == draw_names

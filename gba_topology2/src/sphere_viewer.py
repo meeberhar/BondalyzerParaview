@@ -6486,18 +6486,23 @@ def run_sphere_viewer(
         # basin Step 4: same for the refined boundary of the CP on screen, whose
         # connections ARE the ring's edges.
         _emit_refined_connections()
-        # Basin Integration: fire when the toggle is on AND refine_max_boundary is
-        # active (which is the condition that makes basin arcs available).
-        if state.integrate_basins_enabled and state.show_basin_for_selected_maximum:
-            if basin_item is not None and basin_item.get("polarity") == "maximum":
+        # Basin Integration: fire when the toggle is on AND the refined boundary
+        # pipeline is active (refine_max_boundary or refine_min_boundary).  The
+        # trigger does NOT require the per-selection display toggles
+        # (show_basin_for_selected_maximum / minimum) to be on: integration should
+        # work whenever the magenta arcs are available, regardless of whether the
+        # blue polygon fill is shown.
+        if state.integrate_basins_enabled and basin_item is not None:
+            if (
+                basin_item.get("polarity") == "maximum"
+                and state.refine_max_boundary
+            ):
                 _run_basin_integration(basin_item["id"], "maximum")
-        elif (
-            state.integrate_basins_enabled
-            and state.show_basin_for_selected_minimum
-            and basin_item is not None
-            and basin_item.get("polarity") == "minimum"
-        ):
-            _run_basin_integration(basin_item["id"], "minimum")
+            elif (
+                basin_item.get("polarity") == "minimum"
+                and state.refine_min_boundary
+            ):
+                _run_basin_integration(basin_item["id"], "minimum")
         render_window.Render()
         request_view_update()
 
@@ -6705,10 +6710,10 @@ def run_sphere_viewer(
             state.basin_integration_rows = []
             state.basin_integration_status = ""
             return
-        # Fire on the already-selected basin if its boundary is active.
-        if state.show_basin_for_selected_maximum and state.selected_maximum_id:
+        # Fire on the already-selected basin if its refine boundary is active.
+        if state.refine_max_boundary and state.selected_maximum_id:
             _run_basin_integration(state.selected_maximum_id, "maximum")
-        elif state.show_basin_for_selected_minimum and state.selected_minimum_id:
+        elif state.refine_min_boundary and state.selected_minimum_id:
             _run_basin_integration(state.selected_minimum_id, "minimum")
 
     def on_locator_mode_change(locator_mode: str | None = None, **kwargs: Any) -> None:
@@ -8417,16 +8422,25 @@ def run_sphere_viewer(
             state.basin_integration_rows = []
             return
 
-        # Retrieve the boundary arcs from the appropriate cache.
+        # Retrieve the boundary arcs from the appropriate cache.  If the cache
+        # was never populated (the user has refine_max_boundary on but hasn't
+        # viewed the per-selection polygon), compute it now so integration always
+        # works whenever the refined boundary pipeline has the data it needs.
         arcs: list[Any] = []
-        if polarity == "maximum" and _maximum_basins_cache:
-            basin_obj = _maximum_basins_cache.get(basin_id)
-            if basin_obj is not None:
-                arcs = get_max_basin_arcs(basin_obj)
-        elif polarity == "minimum" and _minimum_basins_cache:
-            basin_obj_min = _minimum_basins_cache.get(basin_id)
-            if basin_obj_min is not None:
-                arcs = get_basin_arcs(basin_obj_min)
+        if polarity == "maximum":
+            if _maximum_basins_cache is None or basin_id not in (_maximum_basins_cache or {}):
+                compute_and_show_max_basin(basin_id)
+            if _maximum_basins_cache:
+                basin_obj = _maximum_basins_cache.get(basin_id)
+                if basin_obj is not None:
+                    arcs = get_max_basin_arcs(basin_obj)
+        elif polarity == "minimum":
+            if _minimum_basins_cache is None or basin_id not in (_minimum_basins_cache or {}):
+                compute_and_show_basin(basin_id)
+            if _minimum_basins_cache:
+                basin_obj_min = _minimum_basins_cache.get(basin_id)
+                if basin_obj_min is not None:
+                    arcs = get_basin_arcs(basin_obj_min)
 
         ring = assemble_ring_from_arcs(arcs)
         result: BasinIntegralResult = integrate_basin(
@@ -11705,19 +11719,22 @@ def run_sphere_viewer(
                 with v3.VCard(
                     v_if="locator_mode === 'find_basins'",
                     elevation=3,
-                    classes="mb-3",
+                    classes="mb-3 border-teal",
                     color="surface",
                 ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-1 font-weight-bold d-flex align-center"
+                        ):
+                            v3.VIcon("mdi-math-integral-box", classes="mr-2", color="teal")
+                            html.Span("Basin Integration")
                     with v3.VCardText(classes="py-2"):
-                        html.Div(
-                            "Basin Integration",
-                            classes="text-subtitle-2 font-weight-bold mb-2",
-                        )
                         # Toggle
                         v3.VSwitch(
                             label="Integrate Fields For Selected Basin",
                             v_model="integrate_basins_enabled",
                             density="compact",
+                            color="teal",
                             hide_details=True,
                             classes="mb-2",
                         )
@@ -11765,7 +11782,8 @@ def run_sphere_viewer(
                             classes="text-caption text-medium-emphasis",
                         ):
                             html.Span(
-                                "Click a basin with Refine Maximum Boundaries enabled to integrate."
+                                "Click a maximum or minimum basin with the corresponding "
+                                "Refined Maximum (or Minimum) Boundaries toggle enabled to integrate."
                             )
 
         # Toolbar
