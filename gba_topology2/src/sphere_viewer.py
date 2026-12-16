@@ -6493,15 +6493,9 @@ def run_sphere_viewer(
         # work whenever the magenta arcs are available, regardless of whether the
         # blue polygon fill is shown.
         if state.integrate_basins_enabled and basin_item is not None:
-            if (
-                basin_item.get("polarity") == "maximum"
-                and state.refine_max_boundary
-            ):
+            if basin_item.get("polarity") == "maximum" and state.refine_max_boundary:
                 _run_basin_integration(basin_item["id"], "maximum")
-            elif (
-                basin_item.get("polarity") == "minimum"
-                and state.refine_min_boundary
-            ):
+            elif basin_item.get("polarity") == "minimum" and state.refine_min_boundary:
                 _run_basin_integration(basin_item["id"], "minimum")
         render_window.Render()
         request_view_update()
@@ -8428,14 +8422,18 @@ def run_sphere_viewer(
         # works whenever the refined boundary pipeline has the data it needs.
         arcs: list[Any] = []
         if polarity == "maximum":
-            if _maximum_basins_cache is None or basin_id not in (_maximum_basins_cache or {}):
+            if _maximum_basins_cache is None or basin_id not in (
+                _maximum_basins_cache or {}
+            ):
                 compute_and_show_max_basin(basin_id)
             if _maximum_basins_cache:
                 basin_obj = _maximum_basins_cache.get(basin_id)
                 if basin_obj is not None:
                     arcs = get_max_basin_arcs(basin_obj)
         elif polarity == "minimum":
-            if _minimum_basins_cache is None or basin_id not in (_minimum_basins_cache or {}):
+            if _minimum_basins_cache is None or basin_id not in (
+                _minimum_basins_cache or {}
+            ):
                 compute_and_show_basin(basin_id)
             if _minimum_basins_cache:
                 basin_obj_min = _minimum_basins_cache.get(basin_id)
@@ -11726,7 +11724,9 @@ def run_sphere_viewer(
                         with v3.VCardTitle(
                             classes="text-subtitle-1 font-weight-bold d-flex align-center"
                         ):
-                            v3.VIcon("mdi-math-integral-box", classes="mr-2", color="teal")
+                            v3.VIcon(
+                                "mdi-math-integral-box", classes="mr-2", color="teal"
+                            )
                             html.Span("Basin Integration")
                     with v3.VCardText(classes="py-2"):
                         # Toggle

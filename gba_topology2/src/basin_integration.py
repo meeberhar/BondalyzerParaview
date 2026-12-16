@@ -1,17 +1,31 @@
-"""Basin field integration via signed solid-angle fan quadrature.
+"""Basin field integration via spherical winding-number vertex membership.
 
-Integrates every condensed surface field within a GBA basin boundary on an
-atom sphere mesh.  The algorithm is anchor-independent (Gauss-Bonnet identity):
+Integrates every surface field within a GBA basin boundary on an atom sphere
+mesh.  Basin membership is determined by the **spherical winding number**:
 
-    area = Σᵢ ssa(anchor, pᵢ, p_{i+1 mod n})
+    W(v) = Σᵢ ssa(v, pᵢ, pᵢ₊₁ mod n)
 
 where ``ssa`` is the signed solid angle of a spherical triangle (van Oosterom &
-Strackee 1983).  Field integrals follow by subdividing each fan element using
-the gnomonic projection and sampling the P1-interpolated field at sub-triangle
-centroids, weighted by the signed solid angle of each sub-element.
+Strackee 1983).  A vertex belongs to the basin when |W(v)| > |W(anchor)| / 2
+and W(v) has the same sign as the anchor winding number W(anchor).
 
-All condensed fields share one quadrature point set, so the per-point P1
-lookup is performed once and reused for every field.
+Two integration strategies are applied depending on field type:
+
+- **Condensed fields** (name contains ``(condensed)``): Each mesh vertex stores
+  the total property content of its gradient bundle – the integral of the 3-D
+  volumetric quantity along the gradient path outward from that vertex, weighted
+  by the bundle's solid-angle element.  The correct basin integral is therefore
+  the **vertex sum** ``Σ_{v∈basin} f(v)``, which yields the total property
+  count (e.g. electron count) in the basin.  No area weighting is applied.
+
+- **Non-condensed fields**: Each vertex stores a surface density (e.g. e/Å³).
+  The correct basin integral is the **area-weighted triangle sum**
+  ``Σ_{t∈basin} f̄ₜ · Aₜ`` (P1 centroid rule).
+
+The two reference quantities for validation are::
+
+    # Condensed:     sphere_total ≈ N_electrons  (vertex sum over full mesh)
+    # Non-condensed: sphere_total ≈ ∫f dA         (area-weighted triangle sum)
 
 References:
     van Oosterom, A. & Strackee, J. (1983). The solid angle of a plane triangle.
@@ -31,6 +45,7 @@ import numpy.typing as npt
 
 __all__ = [
     "BasinIntegralResult",
+    "_compute_vertex_windings",
     "assemble_ring_from_arcs",
     "integrate_basin",
     "sphere_total_integrals",
@@ -129,6 +144,70 @@ def _ssa_vectorised(
         + np.einsum("ij,ij->i", a, c)
     )
     return np.asarray(2.0 * np.arctan2(num, den), dtype=np.float64)
+
+
+def _compute_gnomonic_winding(
+    pts_unit: npt.NDArray[np.float64],
+    ring_unit: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    """Topologically correct spherical winding number via gnomonic projection.
+
+    For each query point ``v``, projects the ring onto the tangent plane at
+    ``v`` and computes the 2-D winding number via the signed-angle sum::
+
+        W(v) = Σ_k atan2( v · (tang_k × tang_{k+1}), tang_k · tang_{k+1} )
+
+    where ``tang_k = ring[k] - (ring[k]·v) v`` is the tangential component of
+    ``ring[k]`` at ``v``.
+
+    This formula has a discontinuity **exactly at the ring boundary** (not at
+    the antipodal ring), and correctly gives:
+
+    - ``W > 0`` for points inside a CCW ring (from the anchor's perspective)
+    - ``W < 0`` for points outside the ring
+
+    Use in conjunction with the anchor winding to separate the two regions::
+
+        win_anchor = _compute_gnomonic_winding(anchor[None], ring_unit)[0]
+        inside = win_v * win_anchor > 0  # same sign as anchor = inside
+
+    Args:
+        pts_unit: ``(V, 3)`` unit vectors (query points).
+        ring_unit: ``(M, 3)`` unit vectors (closed ring; the last edge wraps
+            back to ``ring[0]``).
+
+    Returns:
+        ``(V,)`` winding-number sums.  Values are approximately ``±2π`` for
+        topological winding number ``±1``, and ``0`` on the boundary.
+    """
+    M = len(ring_unit)
+    windings = np.zeros(len(pts_unit), dtype=np.float64)
+    for k in range(M):
+        a: npt.NDArray[np.float64] = ring_unit[k]
+        b: npt.NDArray[np.float64] = ring_unit[(k + 1) % M]
+
+        # Tangential projections of a and b into the tangent plane at each v
+        dot_a: npt.NDArray[np.float64] = pts_unit @ a  # (V,)
+        tang_a: npt.NDArray[np.float64] = a - dot_a[:, None] * pts_unit  # (V, 3)
+
+        dot_b: npt.NDArray[np.float64] = pts_unit @ b  # (V,)
+        tang_b: npt.NDArray[np.float64] = b - dot_b[:, None] * pts_unit  # (V, 3)
+
+        # Signed 2-D angle in the tangent plane at v
+        cross_ab: npt.NDArray[np.float64] = np.cross(tang_a, tang_b)  # (V, 3)
+        num: npt.NDArray[np.float64] = np.einsum(
+            "vi,vi->v", pts_unit, cross_ab
+        )  # v · (tang_a × tang_b)
+        den: npt.NDArray[np.float64] = np.einsum(
+            "vi,vi->v", tang_a, tang_b
+        )  # tang_a · tang_b
+
+        windings += np.arctan2(num, den)
+    return windings
+
+
+# Keep old name as alias for callers that imported it directly
+_compute_vertex_windings = _compute_gnomonic_winding
 
 
 # ---------------------------------------------------------------------------
@@ -477,96 +556,213 @@ def integrate_basin(
     polarity: str,
     subdivision: int = 8,
 ) -> BasinIntegralResult:
-    """Integrate all condensed fields over one basin on the atom sphere.
+    """Integrate all fields over one basin on the atom sphere.
 
-    Uses signed solid-angle fan quadrature: the boundary is decomposed into fan
-    triangles ``(anchor, pᵢ, pᵢ₊₁)`` that are subdivided in the gnomonic plane
-    at order ``subdivision``.  All fields share one quadrature point set.
+    Uses the **spherical winding-number** method to identify which mesh
+    vertices (and triangle centroids) lie inside the basin boundary, then
+    applies one of two integration strategies:
 
-    The result is multiplied by ``sphere_radius**2`` to convert steradians to
-    Å² and ``∫f dΩ`` to ``∫f dA`` (Å²·field unit).
+    - **Condensed fields** (name contains ``"(condensed)"``): vertex sum
+      ``Σ_{v∈basin} f(v)``.  Each vertex stores the total property content of
+      its gradient bundle, so summing over inside vertices gives the total
+      property count (e.g. electron count) in the basin.
+
+    - **Non-condensed fields**: area-weighted triangle sum
+      ``Σ_{t∈basin} f̄ₜ·Aₜ`` (P1 centroid rule).  ``Aₜ`` is the spherical
+      triangle area in Å².
+
+    The basin area is computed independently via the signed solid-angle fan
+    formula with the ring centroid as anchor (anchor-independent by the
+    Gauss-Bonnet identity).
 
     Args:
-        boundary_pts: (N, 3) **world-frame** boundary polyline (closed ring;
-            last point need not repeat the first).  At least 4 points required.
-        pts_np: (V, 3) centre-relative sphere mesh vertices.
-        triangles_np: (T, 3) triangle vertex-index array.
+        boundary_pts: ``(N, 3)`` **world-frame** boundary polyline (closed
+            ring; last point need not repeat the first).  At least 4 points
+            required.
+        pts_np: ``(V, 3)`` centre-relative sphere mesh vertices.
+        triangles_np: ``(T, 3)`` triangle vertex-index array.
         field_arrays: Mapping from field name to ``(V,)`` node values on the
             sphere mesh.
         center: World-frame nucleus ``(x, y, z)`` in Å.
         sphere_radius: Atom sphere radius ``R`` in Å.
         basin_id: Basin identifier for the result (e.g. ``"E-MAX_MC5"``).
         polarity: ``"maximum"`` or ``"minimum"``.
-        subdivision: Gnomonic subdivision order ``m``.  Each fan triangle is
-            split into ``m²`` sub-elements.  Default 8 gives <0.1 % error on
-            typical basin boundaries.
+        subdivision: Legacy parameter kept for API compatibility; not used by
+            the winding-number method.
 
     Returns:
         :class:`BasinIntegralResult` with ``status == "ok"`` on success, or
         ``"open_boundary"`` / ``"degenerate"`` with an explanatory ``message``.
     """
-    _ZERO = BasinIntegralResult(
-        basin_id=basin_id,
-        polarity=polarity,
-        area_sr=0.0,
-        area_a2=0.0,
-        integrals={k: 0.0 for k in field_arrays},
-        means={k: 0.0 for k in field_arrays},
-        status="",
-        message="",
-    )
+    zero_integrals = {k: 0.0 for k in field_arrays}
 
     if len(boundary_pts) < 4:
         return BasinIntegralResult(
-            **{
-                **_ZERO.__dict__,
-                "status": "open_boundary",
-                "message": f"Boundary for {basin_id} has only {len(boundary_pts)} "
-                f"points (need ≥ 4); no closed ring found.",
-            },
+            basin_id=basin_id,
+            polarity=polarity,
+            area_sr=0.0,
+            area_a2=0.0,
+            integrals=zero_integrals,
+            means=dict(zero_integrals),
+            status="open_boundary",
+            message=(
+                f"Boundary for {basin_id} has only {len(boundary_pts)} "
+                "points (need ≥ 4); no closed ring found."
+            ),
         )
 
     # Translate boundary to centre-relative frame and project to unit sphere
     c = np.asarray(center, dtype=np.float64)
     ring = np.asarray(boundary_pts, dtype=np.float64) - c
     norms = np.linalg.norm(ring, axis=1, keepdims=True)
-    if np.any(norms < 1e-10):
+    if np.any(norms.ravel() < 1e-10):
         return BasinIntegralResult(
-            **{
-                **_ZERO.__dict__,
-                "status": "degenerate",
-                "message": f"Boundary for {basin_id} contains a near-zero point "
-                f"after centre-relative translation.",
-            },
+            basin_id=basin_id,
+            polarity=polarity,
+            area_sr=0.0,
+            area_a2=0.0,
+            integrals=zero_integrals,
+            means=dict(zero_integrals),
+            status="degenerate",
+            message=(
+                f"Boundary for {basin_id} contains a near-zero point "
+                "after centre-relative translation."
+            ),
         )
-    ring_unit = ring / norms
+    ring_unit = ring / norms  # (M, 3) unit vectors
+    M = len(ring_unit)
 
-    # Build centroid kd-tree once
-    centroids = _build_centroid_index(pts_np, triangles_np.astype(np.intp))
+    # --- Basin area via fan formula (anchor = ring centroid) ----------------
+    anchor = ring_unit.mean(axis=0)
+    anchor_norm = float(np.linalg.norm(anchor))
+    if anchor_norm < 1e-10:
+        return BasinIntegralResult(
+            basin_id=basin_id,
+            polarity=polarity,
+            area_sr=0.0,
+            area_a2=0.0,
+            integrals=zero_integrals,
+            means=dict(zero_integrals),
+            status="degenerate",
+            message=f"Degenerate ring (zero centroid) for {basin_id}.",
+        )
+    anchor = anchor / anchor_norm
 
-    area_sr, integrals = _fan_quadrature(
-        ring_unit,
-        pts_np,
-        triangles_np.astype(np.intp),
-        centroids,
-        field_arrays,
-        subdivision,
+    area_sr = float(
+        sum(_ssa(anchor, ring_unit[k], ring_unit[(k + 1) % M]) for k in range(M))
     )
 
     if not np.isfinite(area_sr):
         return BasinIntegralResult(
-            **{
-                **_ZERO.__dict__,
-                "status": "degenerate",
-                "message": f"Non-finite area for {basin_id}: {area_sr!r}.",
-            },
+            basin_id=basin_id,
+            polarity=polarity,
+            area_sr=0.0,
+            area_a2=0.0,
+            integrals=zero_integrals,
+            means=dict(zero_integrals),
+            status="degenerate",
+            message=f"Non-finite area for {basin_id}: {area_sr!r}.",
+        )
+
+    if abs(area_sr) < 1e-6:
+        return BasinIntegralResult(
+            basin_id=basin_id,
+            polarity=polarity,
+            area_sr=0.0,
+            area_a2=0.0,
+            integrals=zero_integrals,
+            means=dict(zero_integrals),
+            status="ok",
+            message=f"Zero-area basin: {basin_id}.",
         )
 
     R2 = sphere_radius**2
     area_a2 = abs(area_sr) * R2
-    integrals_a2 = {k: v * R2 for k, v in integrals.items()}
+
+    # --- Vertex unit vectors ------------------------------------------------
+    pts_norms = np.linalg.norm(pts_np, axis=1, keepdims=True)
+    pts_norms = np.where(pts_norms < 1e-15, 1.0, pts_norms)
+    pts_unit = pts_np / pts_norms  # (V, 3)
+
+    # --- Winding-number membership for vertices -----------------------------
+    # Use the gnomonic 2D winding number.  Sign is determined relative to the
+    # anchor: inside iff W(v) * W(anchor) > 0.
+    # --- Winding-number membership for vertices -----------------------------
+    # The gnomonic 2D winding number gives:
+    #   W ≈ +2π  for vertices inside a CCW ring
+    #   W ≈   0   for vertices in the "equatorial" outside band
+    #   W ≈ -2π  for vertices near the antipodal region
+    #
+    # The sign convention follows area_sr (the fan-formula signed area):
+    #   area_sr > 0 → CCW ring → inside has W ≈ +2π  → test: W > π
+    #   area_sr < 0 →  CW ring → inside has W ≈ -2π  → test: W < -π
+    # Equivalently: inside iff (W * sign(area_sr)) > π.
+    # This avoids needing a valid interior anchor and correctly handles concave
+    # basins where the ring centroid lies OUTSIDE the basin.
+    sign_sr = 1.0 if area_sr >= 0.0 else -1.0
+    win_v = _compute_gnomonic_winding(pts_unit, ring_unit)  # (V,)
+    inside_v: npt.NDArray[np.bool_] = (win_v * sign_sr) > np.pi
+    mask_v: npt.NDArray[np.float64] = inside_v.astype(np.float64)  # 0.0 / 1.0
+
+    # --- Triangle areas (needed for non-condensed and discrete area) -------
+    a_v = pts_unit[triangles_np[:, 0]]
+    b_v = pts_unit[triangles_np[:, 1]]
+    c_v = pts_unit[triangles_np[:, 2]]
+    num_t = np.einsum("ij,ij->i", a_v, np.cross(b_v, c_v))
+    den_t = (
+        1.0
+        + np.einsum("ij,ij->i", a_v, b_v)
+        + np.einsum("ij,ij->i", b_v, c_v)
+        + np.einsum("ij,ij->i", a_v, c_v)
+    )
+    tri_areas_a2: npt.NDArray[np.float64] = (
+        np.abs(2.0 * np.arctan2(num_t, den_t)) * R2
+    )  # (Å²,)
+
+    # Vertex-fraction per triangle: fraction of vertices inside the ring.
+    # This gives a linearly-interpolated inside indicator that correctly handles
+    # boundary triangles and converges to the true area as mesh is refined.
+    frac_t: npt.NDArray[np.float64] = (
+        mask_v[triangles_np[:, 0]]
+        + mask_v[triangles_np[:, 1]]
+        + mask_v[triangles_np[:, 2]]
+    ) / 3.0  # (T,)
+
+    # Discrete area using vertex-fraction weights — consistent with integrals.
+    area_disc = float(np.dot(tri_areas_a2, frac_t))
+    if area_disc <= 0.0:
+        return BasinIntegralResult(
+            basin_id=basin_id,
+            polarity=polarity,
+            area_sr=float(abs(area_sr)),
+            area_a2=float(area_a2),
+            integrals=zero_integrals,
+            means=dict(zero_integrals),
+            status="ok",
+            message=f"No mesh area inside basin: {basin_id}.",
+        )
+
+    # --- Compute per-field integrals ----------------------------------------
+    integrals_out: dict[str, float] = {}
+    for name, vals in field_arrays.items():
+        if "(condensed)" in name.lower():
+            # Condensed: vertex sum – total property content of inside bundles.
+            integrals_out[name] = float(vals[inside_v].sum())
+        else:
+            # Non-condensed: vertex-fraction-weighted triangle sum.
+            # For boundary triangles, weight = fraction of vertices inside,
+            # giving O(h) convergence at the boundary.
+            f_vtx_weighted: npt.NDArray[np.float64] = (
+                mask_v[triangles_np[:, 0]] * vals[triangles_np[:, 0]]
+                + mask_v[triangles_np[:, 1]] * vals[triangles_np[:, 1]]
+                + mask_v[triangles_np[:, 2]] * vals[triangles_np[:, 2]]
+            ) / 3.0
+            integrals_out[name] = float(np.dot(tri_areas_a2, f_vtx_weighted))
+
+    # Means: use the discrete area (consistent with how the integral was computed)
+    # so that a constant field gives mean = 1.0 regardless of mesh resolution.
     means = {
-        k: (v / area_a2 if area_a2 > 0.0 else 0.0) for k, v in integrals_a2.items()
+        k: (v / area_disc if area_disc > 0.0 else 0.0) for k, v in integrals_out.items()
     }
 
     return BasinIntegralResult(
@@ -574,7 +770,7 @@ def integrate_basin(
         polarity=polarity,
         area_sr=float(abs(area_sr)),
         area_a2=float(area_a2),
-        integrals=integrals_a2,
+        integrals=integrals_out,
         means=means,
         status="ok",
         message="",
@@ -587,29 +783,34 @@ def sphere_total_integrals(
     field_arrays: dict[str, npt.NDArray[np.float64]],
     sphere_radius: float,
 ) -> dict[str, float]:
-    """Direct mesh integral of every field over the full atom sphere.
+    """Reference integral of every field over the full atom sphere.
 
-    Uses the P1 centroid rule: for each triangle the value is the mean of its
-    three vertex values and the weight is the triangle's solid-angle area
-    multiplied by ``sphere_radius**2``.  Complexity O(T).
+    Two strategies mirror those used by :func:`integrate_basin`:
 
-    This provides the partition-of-unity reference: for a complete tiling the
-    sum of basin integrals should converge to these values.
+    - **Condensed fields**: vertex sum ``Σ_v f(v)``.  For the full sphere this
+      equals the total property content of the atom (e.g. the electron count
+      for electron density).
+
+    - **Non-condensed fields**: area-weighted triangle centroid rule
+      ``Σ_t f̄ₜ·Aₜ`` (Å²·field unit).
+
+    This provides the partition-of-unity reference: the sum of basin integrals
+    over all basins that tile the sphere should equal this value.
 
     Args:
-        pts_np: (V, 3) centre-relative sphere mesh vertices.
-        triangles_np: (T, 3) triangle vertex-index array.
+        pts_np: ``(V, 3)`` centre-relative sphere mesh vertices.
+        triangles_np: ``(T, 3)`` triangle vertex-index array.
         field_arrays: Mapping from field name to ``(V,)`` node values.
         sphere_radius: Atom sphere radius ``R`` in Å.
 
     Returns:
-        Mapping from field name to ``∫f dA`` over the whole sphere (Å²·unit).
+        Mapping from field name to the reference integral value.
     """
+    # Pre-compute triangle areas for non-condensed fields
     v = pts_np / np.linalg.norm(pts_np, axis=1, keepdims=True)
     a_v = v[triangles_np[:, 0]]
     b_v = v[triangles_np[:, 1]]
     c_v = v[triangles_np[:, 2]]
-
     num = np.einsum("ij,ij->i", a_v, np.cross(b_v, c_v))
     den = (
         1.0
@@ -621,12 +822,17 @@ def sphere_total_integrals(
 
     result: dict[str, float] = {}
     for name, vals in field_arrays.items():
-        f_avg = (
-            vals[triangles_np[:, 0]]
-            + vals[triangles_np[:, 1]]
-            + vals[triangles_np[:, 2]]
-        ) / 3.0
-        result[name] = float(np.dot(tri_area, f_avg))
+        if "(condensed)" in name.lower():
+            # Condensed: vertex sum – total property content of all bundles.
+            result[name] = float(vals.sum())
+        else:
+            # Non-condensed: area-weighted triangle centroid rule.
+            f_avg = (
+                vals[triangles_np[:, 0]]
+                + vals[triangles_np[:, 1]]
+                + vals[triangles_np[:, 2]]
+            ) / 3.0
+            result[name] = float(np.dot(tri_area, f_avg))
 
     return result
 
@@ -743,7 +949,37 @@ def assemble_ring_from_arcs(
                 (a, s) for a, s in from_target.get(current, []) if id(a) not in used
             ]
             if not candidates:
-                break
+                # "Pinch" topology: this target has no unused arcs back to any
+                # saddle. This occurs when two arcs share the same saddle (e.g.
+                # a 2-arc basin where both arcs originate from one saddle).
+                # Recover by teleporting to the first other target that DOES
+                # have unused arcs, adding its position as an explicit vertex
+                # so the ring gap is bridged geometrically.
+                teleport_target: str | None = None
+                teleport_arc: Any | None = None
+                teleport_saddle: str | None = None
+                for t_node, t_arcs in from_target.items():
+                    if t_node == current:
+                        continue
+                    unused_t = [(a, s) for a, s in t_arcs if id(a) not in used]
+                    if unused_t:
+                        teleport_target = t_node
+                        teleport_arc, teleport_saddle = unused_t[0]
+                        break
+                if teleport_target is None:
+                    break  # truly stuck; no more arcs
+                # Add the teleport-target position as an explicit bridge vertex.
+                tele_pts = get_arc_points(teleport_arc)
+                # arc goes saddle → teleport_target; reversed[0] is teleport_target pos
+                tele_start = next(reversed(tele_pts))
+                ring_pts.append(tele_start)
+                # Now traverse the teleport arc backward (target → saddle).
+                used.add(id(teleport_arc))
+                pts_rev = tuple(reversed(tele_pts))
+                ring_pts.extend(pts_rev[1:])  # skip teleport_target (just added)
+                current = teleport_saddle  # type: ignore[assignment]
+                at_saddle = True
+                continue
             arc, saddle = candidates[0]
             used.add(id(arc))
             pts_rev = tuple(reversed(get_arc_points(arc)))

@@ -1562,6 +1562,21 @@ def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
 
     ctx.basin_integration_results = integrals
 
+    # Build a compact per-basin summary for the stage printout.  The full
+    # integrals are in ctx.basin_integration_results (→ reproduce check).
+    basin_summary: dict[str, dict[str, Any]] = {}
+    for bid, r in integrals.items():
+        entry: dict[str, Any] = {
+            "polarity": r.get("polarity", ""),
+            "status": r.get("status", ""),
+            "area_sr": round(r.get("area_sr", 0.0), 6),
+            "area_a2": round(r.get("area_a2", 0.0), 6),
+        }
+        means = r.get("means", {})
+        if means:
+            entry["means"] = {k: round(v, 8) for k, v in sorted(means.items())}
+        basin_summary[bid] = entry
+
     return {
         "n_integrated": n_ok,
         "n_skipped": n_skip,
@@ -1572,6 +1587,7 @@ def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
             1 for v in integrals.values() if v.get("polarity") == "minimum"
         ),
         "skipped": skipped,
+        "basins": basin_summary,
     }
 
 
