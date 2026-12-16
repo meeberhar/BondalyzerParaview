@@ -2177,6 +2177,11 @@ def dump_results(ctx: RunContext, path: str) -> None:
     # basins.  The viewer writes this under the same key so a saved file and a
     # diagnose_params results file diff field-for-field.
     payload["basin_integrals"] = dict(ctx.basin_integrals)
+    # Mirror derived_metrics so this dump has the same schema as the viewer's
+    # saved *_params.json: a/b testing (diff viewer-save vs diagnose-out) works
+    # on a single consistent key path (derived_metrics.basin_integrals) rather
+    # than hunting across two different locations.
+    payload["derived_metrics"] = computed_metrics(ctx)
     try:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
