@@ -16,6 +16,7 @@ import pytest
 
 from gba_topology2.src.basin_integration import (
     integrate_basin,
+    is_condensed_field,
     sphere_total_integrals,
 )
 
@@ -174,6 +175,138 @@ class TestSphereTotalIntegrals:
         single2 = sphere_total_integrals(pts_s, tris.astype(np.intp), {"f2": f2}, R)
         assert abs(combined["f1"] - single1["f1"]) < 1e-12
         assert abs(combined["f2"] - single2["f2"]) < 1e-12
+
+
+class TestIsCondensedField:
+    """Tests for the shared condensed-field predicate."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "Electron Density (condensed)",
+            "V (condensed)",
+            "Ï\x81 mean curvature (condensed)",
+            "v",
+            "V",
+            "α",
+            "Î±",
+            "alpha",
+            "alpha ",
+            "Trajectory Parameter",
+        ],
+    )
+    def test_condensed_names(self, name: str) -> None:
+        """Condensed suffixes and the legacy per-bundle aliases are condensed."""
+        assert is_condensed_field(name) is True
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "Electron Density",
+            "mean curvature",
+            "X",
+            "Normals",
+            "solid_angle_unrelated",
+            "",
+        ],
+    )
+    def test_surface_density_names(self, name: str) -> None:
+        """Names without the suffix and outside the alias list are densities."""
+        assert is_condensed_field(name) is False
+
+
+class TestSolidAngleField:
+    """The α solid-angle fraction field is integrated as a vertex sum.
+
+    The .plt stores ``α`` (sometimes mojibake'd to ``î±``) as the per-vertex
+    solid-angle fraction of each gradient bundle: ``Σ_v α(v) = 1`` over the
+    whole sphere.  It has no ``(condensed)`` suffix, so it must be recognised
+    by :func:`is_condensed_field`; otherwise it is treated as a surface density
+    and area-weighted with Å², which yields ~0.002 instead of 1.0.
+    """
+
+    @pytest.fixture
+    def mesh(self) -> tuple[np.ndarray, np.ndarray]:
+        return _icosphere(subdivisions=4)
+
+    @staticmethod
+    def _alpha_fractions(pts: np.ndarray, tris: np.ndarray) -> np.ndarray:
+        """Per-vertex solid-angle fraction (A_v / 4π) built from the mesh."""
+        a, b, c = pts[tris[:, 0]], pts[tris[:, 1]], pts[tris[:, 2]]
+        tri_a = 2.0 * np.arctan2(
+            np.einsum("ij,ij->i", a, np.cross(b, c)),
+            1.0
+            + np.einsum("ij,ij->i", a, b)
+            + np.einsum("ij,ij->i", b, c)
+            + np.einsum("ij,ij->i", a, c),
+        )
+        vert_a = np.zeros(len(pts), dtype=np.float64)
+        for k in range(3):
+            np.add.at(vert_a, tris[:, k], tri_a / 3.0)
+        return vert_a / (4.0 * math.pi)
+
+    def test_sphere_total_is_one(self, mesh: tuple[np.ndarray, np.ndarray]) -> None:
+        """Full-sphere integral of α is the solid-angle fraction 1.0."""
+        pts, tris = mesh
+        tris_np = tris.astype(np.intp)
+        R = 2.0
+        alpha = self._alpha_fractions(pts, tris_np)
+        assert abs(alpha.sum() - 1.0) < 1e-12
+        for name in ("α", "Î±"):
+            total = sphere_total_integrals(pts * R, tris_np, {name: alpha}, R)
+            assert abs(total[name] - 1.0) < 1e-9, f"{name}: {total[name]!r}"
+
+    def test_cap_integral_is_cap_area_fraction(
+        self, mesh: tuple[np.ndarray, np.ndarray]
+    ) -> None:
+        """Basin integral of α = vertex-sum of the cap (≈ cap area / 4π)."""
+        pts, tris = mesh
+        tris_np = tris.astype(np.intp)
+        R = 2.0
+        half = 40.0
+        alpha = self._alpha_fractions(pts, tris_np)
+        ring = _cap_ring(half, n=96) * R
+        result = integrate_basin(
+            ring,
+            pts * R,
+            tris_np,
+            {"α": alpha},
+            (0.0, 0.0, 0.0),
+            R,
+            "CAP",
+            "maximum",
+            subdivision=8,
+        )
+        assert result.status == "ok", result.message
+        expected = _cap_area_sr(half) / (4.0 * math.pi)
+        assert abs(result.integrals["α"] - expected) / expected < 0.05, (
+            f"α integral={result.integrals['α']:.6f}, expected={expected:.6f}"
+        )
+
+    def test_condensed_and_density_paths_differ(
+        self, mesh: tuple[np.ndarray, np.ndarray]
+    ) -> None:
+        """α takes the vertex-sum path while a same-valued density does not."""
+        pts, tris = mesh
+        tris_np = tris.astype(np.intp)
+        R = 2.0
+        alpha = self._alpha_fractions(pts, tris_np)
+        result = integrate_basin(
+            _cap_ring(40.0, n=96) * R,
+            pts * R,
+            tris_np,
+            {"α": alpha, "density": alpha},
+            (0.0, 0.0, 0.0),
+            R,
+            "CAP",
+            "maximum",
+            subdivision=8,
+        )
+        assert result.status == "ok"
+        # The density path multiplies by triangle area in Å², so the values
+        # are tiny (order 1e-4), not a solid-angle fraction.
+        assert result.integrals["α"] > 0.05
+        assert result.integrals["density"] < 0.01
 
 
 # ---------------------------------------------------------------------------

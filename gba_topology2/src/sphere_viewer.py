@@ -111,6 +111,7 @@ from gba_topology2.src.basin_integration import (
     BasinIntegralResult,
     assemble_ring_from_arcs,
     integrate_basin,
+    is_condensed_field,
     sphere_total_integrals,
 )
 from gba_topology2.src.basin_integration_export import (
@@ -1333,15 +1334,9 @@ def extract_atom_sphere_mesh(
         aname = pd.GetArrayName(i)
         if not aname:
             continue
-        lower_a = aname.lower().strip()
-        is_condensed = "(condensed)" in lower_a or lower_a in (
-            "v",
-            "v (condensed)",
-            "î±",
-            "α",
-            "alpha",
-            "trajectory parameter",
-        )
+        # Single source of truth for "condensed vs surface density": the
+        # same predicate the integrator uses to pick the vertex-sum rule.
+        is_condensed = is_condensed_field(aname)
         is_ignored = aname in (
             "X",
             "Y",

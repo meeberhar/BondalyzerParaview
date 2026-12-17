@@ -11,12 +11,16 @@ and W(v) has the same sign as the anchor winding number W(anchor).
 
 Two integration strategies are applied depending on field type:
 
-- **Condensed fields** (name contains ``(condensed)``): Each mesh vertex stores
-  the total property content of its gradient bundle – the integral of the 3-D
-  volumetric quantity along the gradient path outward from that vertex, weighted
-  by the bundle's solid-angle element.  The correct basin integral is therefore
-  the **vertex sum** ``Σ_{v∈basin} f(v)``, which yields the total property
-  count (e.g. electron count) in the basin.  No area weighting is applied.
+- **Condensed fields** (:func:`is_condensed_field`: name contains
+  ``(condensed)`` or is one of the legacy per-bundle names such as ``α`` /
+  ``V``): Each mesh vertex stores the total property content of its gradient
+  bundle – the integral of the 3-D volumetric quantity along the gradient path
+  outward from that vertex, weighted by the bundle's solid-angle element.  The
+  correct basin integral is therefore the **vertex sum**
+  ``Σ_{v∈basin} f(v)``, which yields the total property count (e.g. electron
+  count) in the basin.  No area weighting is applied.  The α field is the
+  per-vertex solid-angle fraction (``Σ_v α(v) = 1`` over the full sphere), so
+  its basin integral is the basin's fractional solid angle.
 
 - **Non-condensed fields**: Each vertex stores a surface density (e.g. e/Å³).
   The correct basin integral is the **area-weighted triangle sum**
@@ -48,8 +52,46 @@ __all__ = [
     "_compute_vertex_windings",
     "assemble_ring_from_arcs",
     "integrate_basin",
+    "is_condensed_field",
     "sphere_total_integrals",
 ]
+
+#: Legacy per-bundle field names that are advertised as condensed by the viewer
+#: although they do not carry the ``(condensed)`` suffix.  ``î±`` is the
+#: mojibake form of ``α`` produced by the legacy .plt encoding; ``α`` is the
+#: per-vertex solid-angle fraction (sums to 1 over the sphere).  Kept in sync
+#: with the field-discovery whitelist in :mod:`gba_topology2.src.sphere_viewer`.
+_CONDENSED_FIELD_NAMES = frozenset(
+    {
+        "v",
+        "v (condensed)",
+        "î±",
+        "α",
+        "alpha",
+        "trajectory parameter",
+    }
+)
+
+
+def is_condensed_field(name: str) -> bool:
+    """Return ``True`` when *name* is a condensed (per-vertex bundle) field.
+
+    Condensed fields store at each mesh vertex the total property content of
+    its gradient bundle and are integrated with a plain vertex sum.  A field
+    is condensed when its name carries the ``(condensed)`` suffix or is one of
+    the legacy per-bundle aliases the viewer advertises as condensed field
+    choices (``V``, ``α`` / ``alpha`` the solid-angle fraction, ``Trajectory
+    Parameter``).
+
+    Args:
+        name: Field (VTK array) name.
+
+    Returns:
+        ``True`` for a condensed field, ``False`` for a surface density.
+    """
+    lower = name.lower().strip()
+    return "(condensed)" in lower or lower in _CONDENSED_FIELD_NAMES
+
 
 # ---------------------------------------------------------------------------
 # Public data types
@@ -745,7 +787,7 @@ def integrate_basin(
     # --- Compute per-field integrals ----------------------------------------
     integrals_out: dict[str, float] = {}
     for name, vals in field_arrays.items():
-        if "(condensed)" in name.lower():
+        if is_condensed_field(name):
             # Condensed: vertex sum – total property content of inside bundles.
             integrals_out[name] = float(vals[inside_v].sum())
         else:
@@ -822,7 +864,7 @@ def sphere_total_integrals(
 
     result: dict[str, float] = {}
     for name, vals in field_arrays.items():
-        if "(condensed)" in name.lower():
+        if is_condensed_field(name):
             # Condensed: vertex sum – total property content of all bundles.
             result[name] = float(vals.sum())
         else:

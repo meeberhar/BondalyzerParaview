@@ -10191,3 +10191,40 @@ append/counter/unicode + AST source guards for the viewer handler and card);
 `tests/test_sphere_viewer_params_export.py` and `tests/test_diagnose_params.py`
 extended for the new metric/stage.  Full suite 1967 passed / 5 skipped; ruff and
 mypy clean.
+
+## 2026-12-17 — Basin integration: α (solid angle) is a condensed field
+
+**Symptom.** The integrated `α` field was wrong for every basin: an atomic basin
+(the whole sphere) gave 0.0021 instead of 1.0, while every other field was
+correct.
+
+**Cause.** `α` is the per-vertex solid-angle **fraction** of each gradient bundle
+(`Σ_v α(v) = 1.0` over the 10 079 vertices of the arwen C9 sphere), so it is a
+per-bundle quantity and must be integrated as a **vertex sum** exactly like the
+`(condensed)` fields.  But `integrate_basin` and `sphere_total_integrals`
+selected the vertex-sum rule with the substring test `"(condensed)" in name`,
+and the array is named plain `α` (mojibake `î±` in the legacy .plt encoding).
+It therefore fell into the surface-density branch: the weighted triangle sum
+`Σ_t f̄ₜ·Aₜ` with `Aₜ` in Å² — for a field whose values already sum to 1 the
+result is order `A_t·Σα/(3V)` ≈ 2·10⁻⁴, not 1.
+
+**Fix.** The viewer's field-discovery whitelist (which *did* know `α` / `î±` /
+`V` / `alpha` / `trajectory parameter` were condensed, so the field appeared in
+the `Select Field` dropdown) is now extracted into a single shared predicate
+`is_condensed_field(name)` in `gba_topology2/src/basin_integration.py`, used by:
+
+- `integrate_basin` (per-basin integral),
+- `sphere_total_integrals` (atomic-basin reference row),
+- `sphere_viewer.extract_atom_sphere_mesh` field discovery (dropdown).
+
+**Validation.** `diagnose_params.py` on the arwen atom 9 snapshot:
+`sphere_total_integrals["α"] = 0.9999999999` (atomic basin = 1.0 ✓);
+maximum basins MC1/MC3/MC5/MC7 give 0.2481/0.2426/0.1944/0.3147 (sum 0.9998 ≈
+the full sphere); MC7's 0.3147 matches its area fraction 3.9684/4π = 0.3158.
+The other fields' integrals are unchanged.
+
+tests: `TestIsCondensedField` (aliases vs densities) and `TestSolidAngleField`
+(full sphere = 1.0, cap integral ≈ cap-area fraction, α vertex-summed while an
+identically valued density field is area-weighted) in
+`tests/test_basin_integration.py`.  Full suite 1992 passed / 5 skipped; ruff and
+mypy clean.
