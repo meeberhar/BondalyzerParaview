@@ -10047,7 +10047,7 @@ Replaced the hard `inside_t`/`outside_t` centroid membership with a soft
 vertex-fraction weight per triangle:
 
 ```python
-frac_t = (mask_v[tris[:,0]] + mask_v[tris[:,1]] + mask_v[tris[:,2]]) / 3.0
+frac_t = (mask_v[tris[:, 0]] + mask_v[tris[:, 1]] + mask_v[tris[:, 2]]) / 3.0
 ```
 
 For boundary triangles, `frac_t ∈ {0, 1/3, 2/3, 1}`. This gives O(h)
@@ -10136,3 +10136,58 @@ result is boundary-independent).
 
 tests: `tests/test_basin_boundary.py` gains `TestEffectiveBoundaryTables`
 (5 tests). Full suite 1952 passed / 5 skipped; ruff + mypy clean.
+
+## 2026-12-17 — Basin integration CSV export
+
+The Basin Integration card gains an **Export Integration Data** button under
+the *Integrate Fields For Selected Basin* toggle.  It writes
+`<plt stem>_Basin_Integrations.csv` beside the loaded `.plt` holding the
+**full-sphere (`Atomic Basin`) totals first, then every maximum basin and every
+minimum basin** — the complete partition of unity for the atom sphere.
+
+**Columns.** Column headers (written once in the header row):
+
+| Column | Contents |
+|---|---|
+| `Atom Name` | e.g. `C9` |
+| `Basin Name` | `Atomic Basin`, `E-MAX_MC3`, `MIN_793`, … |
+| `Focus X Pos.` / `Focus Y Pos.` / `Focus Z Pos.` | world-frame focus of the (reduced) critical point; the sphere centre for `Atomic Basin` |
+| `Electron Density (ρ)`, `V`, … | the pretty `Select Field` dropdown titles, one per field, values at full precision (`repr(float(v))`, shortest round-trip) |
+
+**One implementation, two callers.** `gba_topology2/src/basin_integration_export.py`
+(no VTK, no trame) owns the path derivation, header, row building and write
+policy.  The viewer handler `ctrl.export_basin_integrations` and the new
+`diagnose_params.py` stage `export_integrations` both call it with the same
+inputs, so the headless replay and the button produce byte-identical rows.
+
+**Write policy (user rule).** Create the file when missing or zero bytes; if it
+exists and its first line equals the header that would be written, **append**
+the rows (repeated clicks / diagnose runs grow the file, never overwrite);
+a different header (a different field set) starts `<stem>_Basin_Integrations_2.csv`
+(and `_3`, …) — the earlier file is left untouched.
+
+**Viewer wiring.** `_ensure_maximum_basins()` / `_ensure_minimum_basins()` were
+split out of `compute_and_show_max_basin` / `compute_and_show_basin` so the
+export can fill both caches **without painting** (the painters just call the
+ensure helpers then draw as before).  `_collect_sphere_field_arrays()` is
+shared with `_run_basin_integration`.  The export ignores the Integrate toggle
+and the Refine toggles: it always covers both polarities and the atomic basin.
+
+**Metrics.** The full-sphere totals land in `state.sphere_total_integrals` (and
+`ctx.sphere_total_integrals` in diagnose), added to `PARAM_METRIC_KEYS` so the
+Atomic Basin row is diff-able in a saved params JSON like every other computed
+value.  Export path/error shown in the card are display-only.
+
+**Validation.** `diagnose_params.py` on the arwen atom 9 snapshot writes
+`Data/PLT/arwen.t41_-_SCF_Density_gbd_Basin_Integrations.csv` with the header
+row, the `Atomic Basin` row, 4 maximum rows (MC1/MC3/MC5/MC7) and 3 minimum
+rows (E-MIN_MC4/MIN_793/MIN_9210); MC7's Electron Density cell equals
+`basin_integration_results.E-MAX_MC7` (1.7867 e) to full precision, and the
+`Atomic Basin` cell equals the sphere total (4.8829 e).  A second run appends
+the 8 rows without a second header.
+
+tests: new `tests/test_basin_integration_export.py` (path/header/rows/precision/
+append/counter/unicode + AST source guards for the viewer handler and card);
+`tests/test_sphere_viewer_params_export.py` and `tests/test_diagnose_params.py`
+extended for the new metric/stage.  Full suite 1967 passed / 5 skipped; ruff and
+mypy clean.

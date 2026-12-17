@@ -162,6 +162,9 @@ def _make_state(**overrides: Any) -> _FakeState:
     # stage. An empty dict means no basin was integrated in this session; a state
     # that never ran integration exports {} so the key-set assertion passes.
     values["basin_integration_results"] = {}
+    # sphere totals: the Atomic Basin row of the CSV export; empty until the
+    # export runs, so a state that never exported still covers PARAM_METRIC_KEYS.
+    values["sphere_total_integrals"] = {}
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None

@@ -1354,12 +1354,23 @@ class TestViewerWiring:
     def test_the_computers_share_the_rehydrators(self) -> None:
         """Three builders, one implementation each: the centre pool, the ascent
         table, the descent table. Two copies is where a null-safety fix lands on
-        one side only."""
-        for name in ("compute_and_show_basin", "compute_and_show_max_basin"):
+        one side only.
+
+        The builders sit in ``_ensure_minimum_basins`` / ``_ensure_maximum_basins``
+        -- split out of the ``compute_and_show_*`` painters so the CSV export can
+        fill both caches without touching the scene -- and the painters must go
+        through those ensure helpers.
+        """
+        for name in ("_ensure_minimum_basins", "_ensure_maximum_basins"):
             calls = _calls_in(name)
             assert "_basin_center_objects" in calls, name
             assert "_rehydrate_ascent_rows" in calls, name
             assert "_rehydrate_descent_rows" in calls, name
+        for name, ensure in (
+            ("compute_and_show_basin", "_ensure_minimum_basins"),
+            ("compute_and_show_max_basin", "_ensure_maximum_basins"),
+        ):
+            assert ensure in _calls_in(name), name
 
     def test_the_maximum_side_reads_the_descent_table_for_geometry(self) -> None:
         """A maximum's boundary is traced DOWNHILL from its bounding saddles, so

@@ -389,9 +389,7 @@ def _overlay_refined_max(
         refined target and polyline.
     """
     out = list(records)
-    index = {
-        (rec.saddle_id, rec.branch_index): i for i, rec in enumerate(out)
-    }
+    index = {(rec.saddle_id, rec.branch_index): i for i, rec in enumerate(out)}
     for ref in refined:
         i = index.get((ref.saddle_id, ref.branch_index))
         if i is None or not ref.target_id:
@@ -421,9 +419,7 @@ def _overlay_refined_min(
         refined target and polyline.
     """
     out = list(records)
-    index = {
-        (rec.saddle_id, rec.branch_index): i for i, rec in enumerate(out)
-    }
+    index = {(rec.saddle_id, rec.branch_index): i for i, rec in enumerate(out)}
     for ref in refined:
         i = index.get((ref.saddle_id, ref.branch_index))
         if i is None or not ref.target_id:

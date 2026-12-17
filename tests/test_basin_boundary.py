@@ -1573,9 +1573,7 @@ class TestEffectiveBoundaryTables:
         ]
 
 
-def RefinedConnection_no_target(
-    saddle_id: str, branch_index: int, kind: str
-) -> Any:
+def RefinedConnection_no_target(saddle_id: str, branch_index: int, kind: str) -> Any:
     """A refined record the designation left without a target (``no_target``)."""
     from gba_topology2.src.connection_refine import RefinedConnection
 

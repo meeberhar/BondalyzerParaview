@@ -94,6 +94,11 @@ from gba_topology2.src.basin_center import BasinCenter, extract_basin_centers
 from gba_topology2.src.basin_integration import (
     assemble_ring_from_arcs,
     integrate_basin,
+    sphere_total_integrals,
+)
+from gba_topology2.src.basin_integration_export import (
+    BasinIntegrationRow,
+    write_basin_integration_csv,
 )
 from gba_topology2.src.basin_vertex import (
     VertexTarget,
@@ -365,6 +370,16 @@ class RunContext:
     #: stage_integrate_basins.  The viewer exports these into the params JSON
     #: under ``basin_integration_results`` so they survive a save-reload cycle.
     basin_integration_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Sphere-wide integration totals keyed by field name -- the "Atomic Basin"
+    #: row of the basin integration CSV export.  Populated by
+    #: :func:`stage_export_basin_integrations`.
+    sphere_total_integrals: dict[str, float] = field(default_factory=dict)
+    #: Atom label as the viewer names it (e.g. ``"C9"``), from the mesh
+    #: extraction metadata; the CSV export's ``Atom Name`` column.
+    atom_name: str = ""
+    #: The Select Fields dropdown entries (``{"value", "title"}``) in dropdown
+    #: order; supplies the CSV header's pretty field names.
+    field_items: list[dict[str, str]] = field(default_factory=list)
     #: Raw vtkPolyData for the atom sphere mesh populated by :func:`build_context`
     #: so downstream stages can access the full VTK object without re-reading the
     #: PLT file.  Not serialised; not included in PARAM_METRIC_KEYS.
@@ -1603,6 +1618,93 @@ def stage_integrate_basins(ctx: RunContext) -> dict[str, Any]:
     }
 
 
+def stage_export_basin_integrations(ctx: RunContext) -> dict[str, Any]:
+    """Write the basin integration CSV beside the loaded ``.plt`` dataset.
+
+    Mirrors the viewer's **Export Integration Data** button: the file holds the
+    full-sphere (``Atomic Basin``) totals first, then every maximum basin and
+    every minimum basin, sorted by basin id.  The path, header and append rules
+    live in :mod:`gba_topology2.src.basin_integration_export` so the headless
+    replay and the viewer produce byte-identical rows.
+
+    Runs after :func:`stage_integrate_basins`.  A context without field arrays
+    (the synthetic test fixtures) is a no-op: no file is written.
+
+    Returns:
+        Summary dict with ``csv_path`` (empty when nothing was written) and
+        ``n_rows`` (the header row included).
+    """
+    if not ctx.all_field_arrays:
+        return {"csv_path": "", "n_rows": 0, "reason": "no field arrays"}
+
+    field_names = [
+        fi["value"] for fi in ctx.field_items if fi.get("value") in ctx.all_field_arrays
+    ]
+    if not field_names:
+        field_names = list(ctx.all_field_arrays)
+    pretty_names = {
+        fi["value"]: fi["title"]
+        for fi in ctx.field_items
+        if "value" in fi and "title" in fi
+    }
+
+    sphere_totals = sphere_total_integrals(
+        ctx.pts,
+        ctx.triangles.astype(np.intp),
+        ctx.all_field_arrays,
+        ctx.sphere_radius,
+    )
+    ctx.sphere_total_integrals = sphere_totals
+
+    center: tuple[float, float, float] = (
+        float(ctx.center[0]),
+        float(ctx.center[1]),
+        float(ctx.center[2]),
+    )
+    positions: dict[str, tuple[float, float, float]] = {
+        bc.center_id: (
+            float(bc.position[0]),
+            float(bc.position[1]),
+            float(bc.position[2]),
+        )
+        for bc in ctx.basin_centers
+    }
+    maxima = sorted(
+        bid
+        for bid, entry in ctx.basin_integration_results.items()
+        if entry.get("polarity") == "maximum"
+    )
+    minima = sorted(
+        bid
+        for bid, entry in ctx.basin_integration_results.items()
+        if entry.get("polarity") == "minimum"
+    )
+    rows: list[BasinIntegrationRow] = []
+    for basin_id in [*maxima, *minima]:
+        integrals = ctx.basin_integration_results[basin_id].get("integrals") or {}
+        if not integrals:
+            continue
+        focus = positions.get(basin_id, center)
+        rows.append(
+            BasinIntegrationRow(
+                basin_name=basin_id,
+                focus=focus,
+                integrals=integrals,
+            )
+        )
+
+    csv_path = write_basin_integration_csv(
+        plt_path=ctx.plt_path,
+        atom_name=ctx.atom_name,
+        sphere_center=center,
+        field_names=field_names,
+        pretty_names=pretty_names,
+        sphere_integrals=sphere_totals,
+        basins=rows,
+    )
+    return {"csv_path": csv_path, "n_rows": 1 + len(rows)}
+
+
 def stage_probe(ctx: RunContext) -> dict[str, Any]:
     """Step 3 "Step 3 CP Probing": measure the ridge beside each traced ascent.
 
@@ -1720,6 +1822,7 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("refine", stage_refine),
     ("minimum_basins", stage_minimum_basins),
     ("stage_integrate", stage_integrate_basins),
+    ("export_integrations", stage_export_basin_integrations),
     ("probe", stage_probe),
 ]
 
@@ -1944,6 +2047,10 @@ def build_context(
         probe_basin_id=_scope_id(selection, "selected_basin_center_id"),
         probe_saddle_id=_scope_id(selection, "selected_saddle_id"),
         all_field_arrays=all_field_arrays,
+        atom_name=str(atom_info.get("atom_name", "")),
+        field_items=[
+            {"value": str(fi["value"]), "title": str(fi["title"])} for fi in field_items
+        ],
         sphere_poly=sphere_poly,
     )
 
@@ -2047,6 +2154,10 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
     # metric rather than a false drift.
     if ctx.basin_integration_results:
         metrics["basin_integration_results"] = ctx.basin_integration_results
+    # Full-sphere integration totals (the "Atomic Basin" row of the CSV export).
+    # Same reasoning as above: an older snapshot has no such key and is skipped.
+    if ctx.sphere_total_integrals:
+        metrics["sphere_total_integrals"] = ctx.sphere_total_integrals
     return metrics
 
 

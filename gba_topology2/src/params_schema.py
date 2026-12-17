@@ -596,6 +596,11 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # saved params file and a diagnose_params run so accuracy regressions are
     # caught by the reproduce check.
     "basin_integration_results",
+    # Full-sphere field totals: the "Atomic Basin" row of the basin integration CSV
+    # export.  Written when the export runs (viewer) or when
+    # stage_export_basin_integrations runs (diagnose_params).  Empty when never
+    # computed, so an older snapshot with no such key is simply not compared.
+    "sphere_total_integrals",
 )
 
 # The probe's summary, in the order ``make_ridge_probe_stats`` writes it. Exported so
