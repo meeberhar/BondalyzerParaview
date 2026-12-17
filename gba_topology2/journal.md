@@ -10090,3 +10090,49 @@ both basins now integrate with non-zero area.
 
 ruff/mypy clean; full suite 1947 passed / 5 skipped (the 2 `steps_ADF_to_bondalyzer`
 failures are a pre-existing missing fixture unrelated to this change).
+
+---
+
+## 2026-12-17 — Basin integration: fold the refined boundary into the basin rule
+
+**Symptom.** The E-MAX_MC7 basin of the arwen atom-9 snapshot
+(`arwen.t41_-_SCF_Density_gbd_atom9_20261216T234452Z_params.json`) integrated
+to **0.125 e** of condensed electron density — 0.431 sr — while the C=C bond
+wedge must hold roughly 2 e.
+
+**Cause.** `find_maximum_basins` read the *raw* tables. Two of the three
+saddles bounding MC7 (E-SAD_MC8's ascent branch and its descent branch) have a
+raw status of `occluded` — the straight ray enters E-MIN_MC4's excision disc
+before reaching its target — so the raw table records no endpoint for them.
+The basin rule then sees only SAD_1816 and E-SAD_MC9 as climbing saddles, gets
+4 arcs whose targets have degrees {2, 1, 1}, and `_boundary_cycle` prunes the
+leaves down to a 2-arc non-closing ring. The same gap hits the minimum side.
+
+**Fix.** New `effective_boundary_tables(connections, descent_connections,
+refined_ascent, refined_descent)` in `basin_boundary.py` overlays the refined
+records (designated `vertex_targets` endpoints + traced polylines) onto the
+raw tables by `(saddle_id, branch_index)`. The basin rule and the viewer's
+drawn ring both consume the folded tables (`_effective_arc_rows` in
+`sphere_viewer.py` does the row-level equivalent so the projected ring follows
+the traced polylines, not the partial raw traces).
+
+**Validation (arwen atom 9, `diagnose_params.py` on the saved snapshot).**
+
+| maximum | area_sr | condensed ED (e) |
+|---|---|---|
+| E-MAX_MC7 | 3.9684 | **1.7867** |
+| E-MAX_MC5 | 2.4253 | 0.9535 |
+| E-MAX_MC3 | 3.0584 | 1.0657 |
+| E-MAX_MC1 | 3.1114 | 1.0767 |
+| **sum** | **12.5635** | **4.8826** |
+
+The sum of the four maximum basins is 4.8826 e against a sphere total of
+4.883 e and 12.5635 sr against 4π = 12.5664 sr — an exact partition of unity.
+MC7 now reads 1.79 e (the discrete steepest-ascent basin on the mesh gives
+1.68 e, the geodesic-hexagon variant 1.77 e, so the boundary is right and the
+result is boundary-independent).
+
+`Mean` column removed from the 3-D overlay table as requested.
+
+tests: `tests/test_basin_boundary.py` gains `TestEffectiveBoundaryTables`
+(5 tests). Full suite 1952 passed / 5 skipped; ruff + mypy clean.

@@ -92,6 +92,7 @@ from gba_topology2.src.basin_boundary import (
     MinimumBasin,
     build_connection_graph,
     connection_from_state_dict,
+    effective_boundary_tables,
     find_maximum_basins,
     find_minimum_basins,
     get_basin_arcs,
@@ -8130,6 +8131,49 @@ def run_sphere_viewer(
                 )
         return out
 
+    def _effective_arc_rows(
+        kind: str,
+        base_rows: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Overlay the refined boundary rows onto the drawn connection rows.
+
+        The ring the basin rule builds now names branches the refinement
+        designates (a raw branch whose ray was occluded has no endpoint). The
+        raw table would then join that arc to the WRONG polyline -- the partial
+        trace that ended at the blocker -- so the drawn ring would not be the
+        ring that was integrated. Every branch the refinement targets takes the
+        refined endpoint, polyline and separation here; every other row is kept
+        exactly as drawn (including a smoothing pass's points).
+
+        Args:
+            kind: ``"descent"`` (maximum basin ring) or ``"ascent"`` (minimum
+                basin ring).
+            base_rows: The drawn connection rows for that table.
+
+        Returns:
+            One row per base row, refined where the refinement targets it.
+        """
+        refined = {
+            (r.saddle_id, r.branch_index): r for r in _refined_connections(kind)
+        }
+        out: list[dict[str, Any]] = []
+        for row in base_rows:
+            key = (str(row.get("saddle_id", "")), int(row.get("branch_index", 0)))
+            ref = refined.get(key)
+            new = dict(row)
+            if ref is not None and ref.target_id:
+                new["status"] = "connected"
+                new["verified"] = True
+                new["failure_gate"] = None
+                new["separation_deg"] = float(ref.great_circle_deg)
+                new["arc_points"] = [list(p) for p in ref.points]
+                if kind == "descent":
+                    new["min_id"] = ref.target_id
+                else:
+                    new["max_id"] = ref.target_id
+            out.append(new)
+        return out
+
     def _classify_basin_group(polarity: str) -> dict[str, Any]:
         """Classify the basin group of one polarity, from the render truth.
 
@@ -8260,9 +8304,18 @@ def run_sphere_viewer(
             conn_objs = _rehydrate_ascent_rows()
             descent_objs = _rehydrate_descent_rows()
             centers = _basin_center_objects()
+            # The refined boundary (designated endpoints + traced polylines)
+            # folded into the raw tables: a raw branch whose ray was occluded
+            # has no endpoint, and a ring built from raw tables loses that edge.
+            conn_eff, descent_eff = effective_boundary_tables(
+                conn_objs,
+                descent_objs,
+                _refined_connections("ascent"),
+                _refined_connections("descent"),
+            )
             try:
                 _maximum_basins_cache = find_maximum_basins(
-                    conn_objs, centers, descent_objs
+                    conn_eff, centers, descent_eff
                 )
             except (ValueError, Exception):
                 _maximum_basins_cache = {}
@@ -8291,7 +8344,10 @@ def run_sphere_viewer(
         state.max_basin_arcs = _project_basin_arcs(
             "maximum",
             basin_rows,
-            _state_list(state.min_connections_list, "min_connections_list"),
+            _effective_arc_rows(
+                "descent",
+                _state_list(state.min_connections_list, "min_connections_list"),
+            ),
         )
         _apply_basin_groups()
         stats = state.basin_group_stats or {}
@@ -8333,9 +8389,17 @@ def run_sphere_viewer(
             # descent table -- a v9-era file -- means no adjacency is known and
             # no rings; that is the rule's honest behavior, not a regression,
             # and the metrics above say which case the screen is in.
+            # The refined boundary folded into the raw tables (same reason as
+            # the maximum side: an occluded raw branch has no endpoint).
+            conn_eff, descent_eff = effective_boundary_tables(
+                conn_objs,
+                descents,
+                _refined_connections("ascent"),
+                _refined_connections("descent"),
+            )
             try:
                 _minimum_basins_cache = find_minimum_basins(
-                    conn_objs, basin_centers, descents
+                    conn_eff, basin_centers, descent_eff
                 )
             except (ValueError, Exception):
                 # Topology error or malformed data; use empty dict
@@ -8374,7 +8438,10 @@ def run_sphere_viewer(
                     {b.minimum_id: b for b in drawn_basins}
                 ).values()
             ),
-            _state_list(state.max_connections_list, "max_connections_list"),
+            _effective_arc_rows(
+                "ascent",
+                _state_list(state.max_connections_list, "max_connections_list"),
+            ),
         )
         _apply_basin_groups()
         stats = state.basin_group_stats or {}
@@ -8469,7 +8536,6 @@ def run_sphere_viewer(
                 "field": fname,
                 "pretty": pretty_names.get(fname, get_display_title(fname)),
                 "integral": f"{val:.4g}",
-                "mean": f"{result.means[fname]:.4g}",
             }
             for fname, val in sorted(result.integrals.items())
         ]
@@ -11906,10 +11972,6 @@ def run_sphere_viewer(
                                     style="text-align: left; padding: 1px 8px 2px 0; font-weight: 700;",
                                 )
                                 html.Th(
-                                    "Mean",
-                                    style="text-align: right; padding: 1px 0 2px 8px; font-weight: 700;",
-                                )
-                                html.Th(
                                     "Integral",
                                     style="text-align: right; padding: 1px 0 2px 12px; font-weight: 700;",
                                 )
@@ -11921,10 +11983,6 @@ def run_sphere_viewer(
                                 html.Td(
                                     "{{ row.pretty }}",
                                     style="text-align: left; padding: 1px 8px 1px 0; white-space: nowrap;",
-                                )
-                                html.Td(
-                                    "{{ row.mean }}",
-                                    style="text-align: right; padding: 1px 0 1px 8px;",
                                 )
                                 html.Td(
                                     "{{ row.integral }}",

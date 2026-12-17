@@ -81,6 +81,7 @@ if workspace_root not in sys.path:
 
 from gba_topology2.src.basin_boundary import (
     build_connection_graph,
+    effective_boundary_tables,
     find_maximum_basins,
     find_minimum_basins,
     get_basin_arcs,
@@ -1346,18 +1347,29 @@ def stage_minimum_basins(ctx: RunContext) -> dict[str, Any]:
     try:
         # Build the graph for diagnostics
         ctx.connection_graph = build_connection_graph(ctx.connections)
-        ctx.minimum_basins = find_minimum_basins(
+        # The refined boundary (designated endpoints + traced polylines) folded
+        # into the raw tables: a raw branch whose ray was occluded has no
+        # endpoint, so a ring built from raw tables loses that edge (arwen MC7
+        # came out at 0.43 sr instead of 3.97 sr this way).
+        refined = ctx.refined_connections or {}
+        ascent_eff, descent_eff = effective_boundary_tables(
             ctx.connections,
-            ctx.basin_centers,
             ctx.descent_connections,
+            refined.get("ascent", []),
+            refined.get("descent", []),
+        )
+        ctx.minimum_basins = find_minimum_basins(
+            ascent_eff,
+            ctx.basin_centers,
+            descent_eff,
         )
         # basin v11: the dual. The ascent table is the ADJACENCY here and the
         # descent table is the BOUNDARY GEOMETRY -- the exact exchange of the two
         # arguments the minimum side passes, which is the duality, not a copy.
         ctx.maximum_basins = find_maximum_basins(
-            ctx.connections,
+            ascent_eff,
             ctx.basin_centers,
-            ctx.descent_connections,
+            descent_eff,
         )
     except (ValueError, Exception) as e:
         # Topology error or malformed data; use empty dict
