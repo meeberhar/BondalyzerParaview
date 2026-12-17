@@ -8153,9 +8153,7 @@ def run_sphere_viewer(
         Returns:
             One row per base row, refined where the refinement targets it.
         """
-        refined = {
-            (r.saddle_id, r.branch_index): r for r in _refined_connections(kind)
-        }
+        refined = {(r.saddle_id, r.branch_index): r for r in _refined_connections(kind)}
         out: list[dict[str, Any]] = []
         for row in base_rows:
             key = (str(row.get("saddle_id", "")), int(row.get("branch_index", 0)))
@@ -11926,26 +11924,27 @@ def run_sphere_viewer(
                 ctrl.view_reset_camera = view.reset_camera
 
                 # ── Basin-integration overlay ───────────────────────────────
-                # Floats near the bottom-centre of the 3-D canvas; white
-                # (80 % opaque) rectangle with black text so it stays legible
-                # on any field colour-map.  pointer-events:none so clicks
-                # fall through to the VTK interactor beneath it.
+                # Anchored to the bottom-left of the 3-D canvas; black (80 %
+                # opaque) rectangle with white text so it stays legible on any
+                # field colour-map.  The table body scrolls inside a fixed
+                # max-height box so a long field list cannot grow the card over
+                # the viewer.  Scrolling needs the wheel, so the scrolling box
+                # takes pointer-events:auto -- drags inside the card do not
+                # rotate the viewer (clicks elsewhere on the canvas still do).
                 with html.Div(
                     v_if="integrate_basins_enabled && basin_integration_rows && basin_integration_rows.length > 0",
                     style=(
                         "position: absolute;"
                         "bottom: 18px;"
-                        "left: 50%;"
-                        "transform: translateX(-50%);"
-                        "background: rgba(255,255,255,0.80);"
+                        "left: 18px;"
+                        "background: rgba(0,0,0,0.80);"
                         "border-radius: 6px;"
                         "padding: 6px 12px 8px 12px;"
-                        "color: #000;"
+                        "color: #fff;"
                         "font-size: 11px;"
                         "min-width: 360px;"
-                        "max-width: 90%;"
+                        "max-width: 48%;"
                         "box-shadow: 0 2px 10px rgba(0,0,0,0.30);"
-                        "pointer-events: none;"
                         "z-index: 10;"
                     ),
                 ):
@@ -11959,35 +11958,52 @@ def run_sphere_viewer(
                             " \u2014 "
                             "{{ basin_integration_area_sr ? basin_integration_area_sr.toFixed(4) + '\u202fsr / ' + basin_integration_area_a2.toFixed(4) + '\u202f\u00c5\u00b2' : '' }}"
                         )
-                    # Field table
-                    with html.Table(
-                        style="width: 100%; border-collapse: collapse; font-family: monospace; font-size: 11px;"
+                    # Field table: fixed max-height with its own scrollbar so
+                    # the card cannot grow with the field list.
+                    with html.Div(
+                        style=(
+                            "max-height: 170px;"
+                            "overflow-y: auto;"
+                            "overscroll-behavior: contain;"
+                            "pointer-events: auto;"
+                        )
                     ):
-                        with html.Thead():
-                            with html.Tr(
-                                style="border-bottom: 1px solid rgba(0,0,0,0.25);"
-                            ):
-                                html.Th(
-                                    "Field",
-                                    style="text-align: left; padding: 1px 8px 2px 0; font-weight: 700;",
-                                )
-                                html.Th(
-                                    "Integral",
-                                    style="text-align: right; padding: 1px 0 2px 12px; font-weight: 700;",
-                                )
-                        with html.Tbody():
-                            with html.Tr(
-                                v_for="row in basin_integration_rows",
-                                key="row.field",
-                            ):
-                                html.Td(
-                                    "{{ row.pretty }}",
-                                    style="text-align: left; padding: 1px 8px 1px 0; white-space: nowrap;",
-                                )
-                                html.Td(
-                                    "{{ row.integral }}",
-                                    style="text-align: right; padding: 1px 0 1px 12px;",
-                                )
+                        with html.Table(
+                            style="width: 100%; border-collapse: collapse; font-family: monospace; font-size: 11px;"
+                        ):
+                            with html.Thead():
+                                with html.Tr(
+                                    style="border-bottom: 1px solid rgba(255,255,255,0.30);"
+                                ):
+                                    html.Th(
+                                        "Field",
+                                        style=(
+                                            "text-align: left; padding: 1px 8px 2px 0;"
+                                            " font-weight: 700; position: sticky;"
+                                            " top: 0; background: rgba(0,0,0,0.95);"
+                                        ),
+                                    )
+                                    html.Th(
+                                        "Integral",
+                                        style=(
+                                            "text-align: right; padding: 1px 0 2px 12px;"
+                                            " font-weight: 700; position: sticky;"
+                                            " top: 0; background: rgba(0,0,0,0.95);"
+                                        ),
+                                    )
+                            with html.Tbody():
+                                with html.Tr(
+                                    v_for="row in basin_integration_rows",
+                                    key="row.field",
+                                ):
+                                    html.Td(
+                                        "{{ row.pretty }}",
+                                        style="text-align: left; padding: 1px 8px 1px 0; white-space: nowrap;",
+                                    )
+                                    html.Td(
+                                        "{{ row.integral }}",
+                                        style="text-align: right; padding: 1px 0 1px 12px;",
+                                    )
 
         # Load Parameters dialog. The file is picked in the browser and
         # uploaded to the server, so a snapshot can be restored without the
