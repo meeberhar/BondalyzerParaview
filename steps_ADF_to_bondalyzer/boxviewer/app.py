@@ -114,6 +114,15 @@ CAMERA_RESET_DELAY_S: float = 0.3
 MODE_RUN: str = "run"
 MODE_T41: str = "t41"
 
+#: How many torn-down scenes to keep referenced after a full rebuild.
+#: ``trame_vtk.reference_id`` is the raw C++ pointer address; the browser's
+#: vtk.js proxies are keyed by it.  A freed actor's address can be recycled
+#: by a later allocation, and the serializer would then mutate the browser's
+#: stale proxy (the ghost-surface bug).  Keeping the most recently retired
+#: scenes alive makes recycling a live address impossible; the bound keeps
+#: repeated file reloads from leaking unboundedly.
+RETIRED_SCENES_MAX: int = 3
+
 #: Errors that are shown in the status bar instead of raised to the user.
 _USER_ERRORS = (
     RunfileError,
@@ -534,6 +543,13 @@ def run_viewer(
     bond_source = "none"
     selected_indices: tuple[int, ...] = ()
     atom_actor_ids: dict[str, Sequence[Atom]] = {}
+    # The geometry the live scene's actors were built for.  While it is the
+    # current geometry, a click updates the actors in place (streaming
+    # invariant, see boxviewer.scene); a full rebuild happens only on load.
+    scene_built_for: RunfileGeometry | None = None
+    # Torn-down scenes kept referenced so their VTK addresses are not
+    # recycled under the browser's proxies (see RETIRED_SCENES_MAX).
+    retired_scenes: list[SceneActors] = []
     # The mesh box in the .t41 stage: fixed, never refitted by a click.
     mesh_box: Box | None = None
     mesh_counts: tuple[int, int, int] | None = None
@@ -662,7 +678,14 @@ def run_viewer(
         )
 
     def render_selection(*, reset_camera: bool) -> None:
-        """Rebuild actors from the live selection.
+        """Show the live selection, updating the scene in place when possible.
+
+        When the actors on the renderer were built for the current geometry
+        (the normal case: a click), the outline glyphs and box edges are
+        retargeted in place -- no actor is removed or created, so the browser
+        never sees a reused VTK object address (see the streaming invariant in
+        :mod:`boxviewer.scene`).  A full teardown-and-rebuild runs only when a
+        new file is loaded.
 
         In the ``.run`` stage the box is refitted to the selection.  In the
         ``.t41`` stage the box **is** the mesh read from the file, so it stays
@@ -671,7 +694,7 @@ def run_viewer(
         Args:
             reset_camera: Reset the renderer camera to include the new scene.
         """
-        nonlocal scene
+        nonlocal scene, scene_built_for
         # Bound to a local so the type checker can narrow it: `setup` is a
         # closure variable that the nested rebuild functions assign to.
         active_setup = setup
@@ -694,20 +717,28 @@ def run_viewer(
             box = fitted
             pad = active_setup.pad
 
-        clear_scene(renderer, scene)
-        scene = build_scene(
-            renderer, geometry, display, box, bonds, reset_camera=reset_camera
-        )
-        scene.set_atom_scale(float(state.atom_scale or 1.0))
-        apply_visibility()
+        if scene_built_for is geometry:
+            scene.update_selection(display)
+            scene.update_box(box)
+        else:
+            if scene.all():
+                retired_scenes.append(scene)
+                del retired_scenes[:-RETIRED_SCENES_MAX]
+            clear_scene(renderer, scene)
+            scene = build_scene(
+                renderer, geometry, display, box, bonds, reset_camera=reset_camera
+            )
+            scene.set_atom_scale(float(state.atom_scale or 1.0))
+            apply_visibility()
 
-        actor_ids: dict[str, Sequence[Atom]] = {}
-        for actor, atoms in scene.atom_groups:
-            object_id = reference_id(actor)
-            if object_id:
-                actor_ids[object_id] = atoms
-        atom_actor_ids.clear()
-        atom_actor_ids.update(actor_ids)
+            actor_ids: dict[str, Sequence[Atom]] = {}
+            for actor, atoms in scene.atom_groups:
+                object_id = reference_id(actor)
+                if object_id:
+                    actor_ids[object_id] = atoms
+            atom_actor_ids.clear()
+            atom_actor_ids.update(actor_ids)
+            scene_built_for = geometry
 
         state.selected_atoms_text = format_atom_labels(
             display.indices, geometry.atoms, " (.t41)" if mesh_stage else ""

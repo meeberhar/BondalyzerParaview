@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from boxmaker.atoms import parse_atom_list
+from boxmaker.atoms import AtomSelection, parse_atom_list
 from boxmaker.box import compute_box
 from boxmaker.runfile import parse_runfile
 from boxmaker.setupfile import parse_setup_text
@@ -53,9 +53,15 @@ def _upstream_polydata(actor: vtkActor) -> vtkPolyData:
     producer = connection.GetProducer()
     # The scene only ever feeds mappers from vtkGlyph3D / vtkTubeFilter.
     assert isinstance(producer, (vtkGlyph3D, vtkTubeFilter))
+    producer.Update()  # the filters are lazy; re-run after in-place edits
     poly = producer.GetOutput()
     assert isinstance(poly, vtkPolyData)
     return poly
+
+
+def visible_outlines_of(scene: SceneActors) -> list[vtkActor]:
+    """The outline actors currently visible (elements with selected atoms)."""
+    return [actor for actor in scene.outlines if actor.GetVisibility()]
 
 
 def _sphere_point_count() -> int:
@@ -77,8 +83,12 @@ def test_build_scene_creates_all_groups(scene_inputs: tuple) -> None:
     assert len(scene.atoms) == 3
     assert len(scene.bonds) == 1
     assert len(scene.box) == 1
-    # Subset 1-3 is C, C, O -> two outline groups (C, O).
-    assert len(scene.outlines) == 2
+    # One outline actor per element present in the geometry (a fixed set, so
+    # selection updates never add or remove actors); subset 1-3 (C, C, O)
+    # leaves the H outline hidden.
+    assert len(scene.outlines) == 3
+    visible_outlines = [a for a in scene.outlines if a.GetVisibility()]
+    assert len(visible_outlines) == 2
     # Every actor is in the renderer.
     assert renderer.GetActors().GetNumberOfItems() == len(scene.all())
 
@@ -235,8 +245,9 @@ def test_set_group_visibility_applies_map(scene_inputs: tuple) -> None:
     assert all(actor.GetVisibility() == 0 for actor in scene.atoms)
     assert all(actor.GetVisibility() == 0 for actor in scene.bonds)
     assert all(actor.GetVisibility() == 1 for actor in scene.box)
-    # Groups absent from the map keep their state.
-    assert all(actor.GetVisibility() == 1 for actor in scene.outlines)
+    # Groups absent from the map keep their state: the C/O outlines of the
+    # selection stay visible (the H outline was built hidden, no H selected).
+    assert all(actor.GetVisibility() == 1 for actor in visible_outlines_of(scene))
     with pytest.raises(KeyError):
         scene.set_group_visibility({"nope": True})
 
@@ -296,7 +307,8 @@ def test_real_deck_scene(arwen_deck: Path) -> None:
     scene = build_scene(renderer, geometry, selection, box, bonds)
     assert source == "file"
     assert len(scene.atoms) == 3  # C, H, B
-    assert len(scene.outlines) == 2  # B, C
+    assert len(scene.outlines) == 3  # one per element; H outline hidden
+    assert len(visible_outlines_of(scene)) == 2  # B, C selected
     assert len(scene.bonds) == 1
     assert renderer.GetActors().GetNumberOfItems() == len(scene.all())
 
@@ -359,3 +371,102 @@ def test_scale_survives_clear_scene(scene_inputs: tuple) -> None:
     clear_scene(renderer, scene)
     scene.set_atom_scale(1.5)  # must not raise
     assert scene.atom_scale == 1.5
+
+
+def test_update_selection_retargets_glyphs_in_place(scene_inputs: tuple) -> None:
+    """update_selection keeps actor identity and follows the new subset."""
+    geometry, _selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(
+        renderer, geometry, parse_atom_list("1-3", geometry), box, bonds
+    )
+    before = list(scene.outlines)
+    per_sphere = _sphere_point_count()
+
+    # Select the H atom (index 4): the H outline appears, C/O hide.
+    scene.update_selection(parse_atom_list("4", geometry))
+    assert scene.outlines == before  # same actor objects, no add/remove
+    assert renderer.GetActors().GetNumberOfItems() == len(scene.all())
+    visible = visible_outlines_of(scene)
+    assert len(visible) == 1
+    assert _upstream_polydata(visible[0]).GetNumberOfPoints() == per_sphere  # one glyph
+
+    # Back to a C+O selection.
+    scene.update_selection(parse_atom_list("1,3", geometry))
+    visible = visible_outlines_of(scene)
+    assert len(visible) == 2
+    assert (
+        sum(_upstream_polydata(a).GetNumberOfPoints() for a in visible)
+        == 2 * per_sphere
+    )
+
+
+def test_update_selection_empty_hides_all_outlines(scene_inputs: tuple) -> None:
+    """An empty selection hides every outline (never a zero-point glyph)."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    empty = AtomSelection(atoms=())
+    scene.update_selection(empty)
+    assert all(actor.GetVisibility() == 0 for actor in scene.outlines)
+
+
+def test_outlines_toggle_skips_empty_elements(scene_inputs: tuple) -> None:
+    """Re-showing the outlines group keeps elements with no atoms hidden."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    scene.update_selection(parse_atom_list("4", geometry))  # only H has points
+    scene.set_visible("outlines", True)
+    visible = visible_outlines_of(scene)
+    assert len(visible) == 1
+    assert _upstream_polydata(visible[0]).GetNumberOfPoints() > 0
+
+
+def test_update_box_moves_corners_in_place(scene_inputs: tuple) -> None:
+    """update_box retargets the box input; the actor keeps its identity."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    box_actor = scene.box[0]
+    box_input = scene._box_input
+    assert box_input is not None
+    bounds_before = box_input.GetBounds()
+
+    setup = parse_setup_text(
+        "atom list = 4\nv1 = 1 0 0\nv2 = 0 1 0\nv3 = 0 0 1\npad = 1.0\n"
+    )
+    other = compute_box(
+        parse_atom_list("4", geometry).atoms,
+        setup.v1,
+        setup.v2,
+        setup.v3,
+        pad=setup.pad,
+    )
+    scene.update_box(other)
+    assert scene.box == [box_actor]
+    corners = other.corners()
+    xs = [corner[0] for corner in corners]
+    ys = [corner[1] for corner in corners]
+    zs = [corner[2] for corner in corners]
+    bounds_after = box_input.GetBounds()
+    assert bounds_after[0] == pytest.approx(min(xs))
+    assert bounds_after[1] == pytest.approx(max(xs))
+    assert bounds_after[2] == pytest.approx(min(ys))
+    assert bounds_after[3] == pytest.approx(max(ys))
+    assert bounds_after[4] == pytest.approx(min(zs))
+    assert bounds_after[5] == pytest.approx(max(zs))
+    assert bounds_after != bounds_before
+
+
+def test_atom_scale_survives_updates(scene_inputs: tuple) -> None:
+    """A scale set before an in-place update is not reset by it."""
+    geometry, selection, box, bonds = scene_inputs
+    renderer = vtkRenderer()
+    scene = build_scene(renderer, geometry, selection, box, bonds)
+    scene.set_atom_scale(2.0)
+    scene.update_selection(parse_atom_list("4", geometry))
+    scene.update_box(box)
+    assert scene.atom_scale == 2.0
+    for glyph, base in scene._glyphs:
+        assert glyph.GetScaleFactor() == pytest.approx(base * 2.0)

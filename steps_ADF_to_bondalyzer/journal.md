@@ -1008,3 +1008,55 @@ the edits: 286 passed, 7 skipped, unchanged.
 **Open items.** Unchanged, and now recorded in `AGENTS.md` section 7: bohr input,
 reconciling the box file with real `densf` `GRID` semantics, pre-commit scope. The
 `Examp_Densf.run` test dependency is added to that list by section 4.
+
+## 2026-12-18 — BoxViewer ghost surfaces: `reference_id` collisions from per-click scene rebuilds
+
+**Symptom.** In the browser viewer, clicking atoms to expand the selection drew a
+gray faceted sheet with vertices at (nearly) every atom position, and after enough
+clicks the bounding box filled with box-colored facets. Non-deterministic in click
+count; reproduced on the Apple Silicon / Safari 27 machine, never on the Intel /
+Safari 26.2.2 machine. `sphere_viewer.py` (trame, redraws scenes) never showed it.
+
+**Root cause.** `trame_vtk.reference_id(obj)` is the raw C++ pointer address
+(`obj.__this__[1:17]`). `VtkLocalView` streams scene deltas keyed by that id and
+vtk.js mutates the existing proxy when an id it already owns reappears. Every
+click ran `clear_scene()` + `build_scene()`; the freed actors' addresses were
+recycled by the next allocation (repro: 162/180 ids, 90%, collided across
+rebuilds), so the browser applied *fresh points to stale cells* -- a glyph
+polydata whose cell topology came from a previous, larger glyph set. That is
+exactly the observed sheet through the atom positions, and the box fill (the box
+tube input reusing a glyph's stale cells). The array `digest()` cache keyed by
+(address, MTime) compounds it. Machine dependence is allocator state, not WebGL:
+the collision is produced server-side and repros headlessly with no browser.
+Dependency versions were ruled out -- both machines run byte-identical
+numpy 2.5.2 / vtk 9.7.0 / trame 3.13.2 / trame-vuetify 3.2.5 / trame-vtk 2.11.16,
+so pinning is not a workaround.
+
+**The fix (streaming invariant).** `boxviewer/scene.py` now follows the
+`sphere_viewer.py` pattern: actors are created once per file load and updates
+mutate the *inputs* in place. `SceneActors.update_selection()` rebuilds each
+per-element outline's input `vtkPolyData` points and hides actors whose element
+has no selected atoms (a zero-point glyph would stream points over the browser's
+stale cells -- visibility rides safely in the actor delta); `update_box()`
+retargets the persistent box input's 8 corner points. One outline actor per
+element *present in the geometry* is built (fixed set), so a selection change
+never adds or removes actors. `app.py render_selection()` takes the incremental
+path whenever `scene_built_for is geometry` (the click case) and does a full
+teardown/rebuild only on file load; torn-down scenes go on a bounded retire list
+(`RETIRED_SCENES_MAX = 3`) so a freed address cannot be recycled under proxies
+the browser still holds.
+
+**Tests.** `tests/test_scene_streaming.py` runs the real trame-vtk serializer
+headlessly: `test_teardown_rebuild_recycles_actor_ids` pins the bug (the old
+path collides; 25 rebuild cycles make the allocator-state-dependent collision
+certain), and the incremental tests assert actor identity never changes and
+every streamed id belongs to a live object. `test_scene.py` gained coverage for
+in-place selection/box updates, empty selections, the outlines toggle skipping
+empty elements, and scale surviving updates. Headless end-to-end check against
+the real trame server (22-atom deck, 44 clicks expand + shrink): zero actor
+identity changes, zero streamed ids outside the live scene.
+
+**Gates.** `uv run pytest steps_ADF_to_bondalyzer/tests -q` -> 295 passed,
+7 skipped (baseline 286 + 9 new). `ruff format`/`check` clean on the tree
+(the one pre-existing `I001` in `test_bonds.py` left alone); `mypy` clean on
+`boxmaker`, `boxviewer`, `tests`.

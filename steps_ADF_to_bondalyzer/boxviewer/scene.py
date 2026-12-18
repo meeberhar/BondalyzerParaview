@@ -12,7 +12,18 @@ Actor groups (values are lists of ``vtkActor``):
 - ``bonds``: one tube actor over the bond line segments.
 - ``outlines``: enlarged, front-face-culled cyan spheres on the subset atoms;
   culling leaves only the back-face silhouette, which reads as an outline.
+  One actor per element **present in the geometry** (a fixed set), so a
+  selection change never adds or removes actors.
 - ``box``: twelve tube edges of the fitted box.
+
+**Streaming invariant.** Under trame's ``VtkLocalView`` the browser keys its
+vtk.js proxies by ``reference_id(obj)`` -- the raw C++ pointer address.  Tearing
+the scene down and rebuilding it per atom click recycles those addresses, and
+the browser then mutates stale proxies (ghost surfaces; the original bug).
+A loaded file therefore builds its scene **once**; selection and box changes
+mutate the persistent input polydata in place via
+:meth:`SceneActors.update_selection` and :meth:`SceneActors.update_box`,
+exactly the pattern ``gba_topology2/src/sphere_viewer.py`` uses.
 """
 
 from __future__ import annotations
@@ -215,7 +226,8 @@ class SceneActors:
     Attributes:
         atoms: Ball actors, one per element present.
         bonds: Stick actor (empty list when there are no bonds).
-        outlines: Cyan silhouette actors over the subset atoms.
+        outlines: Cyan silhouette actors, one per element present in the
+            geometry; an element with no selected atoms renders nothing.
         box: The box edge actor.
         atom_groups: Pickable ball actor and the atoms represented by it.
     """
@@ -229,6 +241,12 @@ class SceneActors:
     # :meth:`set_atom_scale` can rescale atoms and outlines together.
     _glyphs: list[tuple[vtkGlyph3D, float]] = field(default_factory=list)
     _scale: float = 1.0
+    # Persistent inputs mutated by the update_* methods (streaming invariant:
+    # the actors and filters above are never replaced, only their data).
+    _outline_inputs: dict[str, vtkPolyData] = field(default_factory=dict)
+    _outline_actors: dict[str, vtkActor] = field(default_factory=dict)
+    _box_input: vtkPolyData | None = None
+    _outlines_visible: bool = True
 
     def all(self) -> list[vtkActor]:
         """Return every actor in the scene."""
@@ -242,6 +260,15 @@ class SceneActors:
         """
         if group not in ("atoms", "bonds", "outlines", "box"):
             raise KeyError(f"unknown actor group {group!r}")
+        if group == "outlines":
+            self._outlines_visible = bool(visible)
+            # An outline whose element has no selected atoms has an empty
+            # input; showing it would stream a points-only dataset over the
+            # cells the browser already holds.  Keep such actors hidden.
+            for symbol, actor in self._outline_actors.items():
+                has_points = self._outline_inputs[symbol].GetNumberOfPoints() > 0
+                actor.SetVisibility(bool(visible) and has_points)
+            return
         for actor in getattr(self, group):
             actor.SetVisibility(bool(visible))
 
@@ -276,6 +303,40 @@ class SceneActors:
         """The current atom size multiplier (1.0 = CPK default)."""
         return self._scale
 
+    def update_selection(self, selection: AtomSelection) -> None:
+        """Point the outline glyphs at ``selection`` without new actors.
+
+        Each per-element outline actor keeps its identity (see the module
+        docstring's streaming invariant); only the input point clouds are
+        rebuilt.  An element with no selected atoms hides its actor: a glyph
+        over zero points would stream a points-only dataset over the stale
+        cells the browser already holds.
+
+        Args:
+            selection: The atoms to outline; may be empty.
+        """
+        by_element = _group_by_element(selection.atoms)
+        for symbol, poly in self._outline_inputs.items():
+            atoms = by_element.get(symbol, [])
+            poly.SetPoints(_points_of(atoms))
+            poly.Modified()
+            actor = self._outline_actors[symbol]
+            actor.SetVisibility(bool(atoms) and self._outlines_visible)
+
+    def update_box(self, box: Box) -> None:
+        """Move the box edges to ``box`` without a new actor.
+
+        Args:
+            box: The (re)fitted box; the actor keeps its identity.
+        """
+        if self._box_input is None:
+            return
+        points = vtkPoints()
+        for corner in box.corners():
+            points.InsertNextPoint(float(corner[0]), float(corner[1]), float(corner[2]))
+        self._box_input.SetPoints(points)
+        self._box_input.Modified()
+
 
 def _atom_scale(atom: Atom) -> float:
     """Return the sphere diameter for ``atom`` (vtkSphereSource r=0.5)."""
@@ -295,8 +356,9 @@ def _sphere_glyph_actor(
     scale: float,
     color: tuple[float, float, float],
     outline: bool,
-) -> tuple[vtkActor, vtkGlyph3D]:
-    """Return a sphere-glyph actor over ``atoms`` and its glyph filter.
+    poly: vtkPolyData | None = None,
+) -> tuple[vtkActor, vtkGlyph3D, vtkPolyData]:
+    """Return a sphere-glyph actor over ``atoms``, its glyph filter, and its input.
 
     Args:
         atoms: Atoms to mark (positions are read from ``atom.xyz``).
@@ -304,8 +366,16 @@ def _sphere_glyph_actor(
         color: RGB in 0-1.
         outline: When ``True``, render only the back-face silhouette (cyan
             outline trick) with lighting suppressed.
+        poly: Existing input polydata to feed the glyph (its points are
+            replaced).  ``None`` creates a fresh one.  Passing a persistent
+            polydata is what lets :meth:`SceneActors.update_selection` change
+            the glyphs without changing the actor's streamed identity.
+
+    Returns:
+        ``(actor, glyph filter, input polydata)``.
     """
-    poly = vtkPolyData()
+    if poly is None:
+        poly = vtkPolyData()
     poly.SetPoints(_points_of(atoms))
 
     sphere = vtkSphereSource()
@@ -339,7 +409,7 @@ def _sphere_glyph_actor(
         prop.SetDiffuse(0.75)
         prop.SetSpecular(0.5)
         prop.SetSpecularPower(40)
-    return actor, glyph
+    return actor, glyph, poly
 
 
 def _lines_actor(
@@ -349,6 +419,21 @@ def _lines_actor(
     color: tuple[float, float, float],
 ) -> vtkActor:
     """Return a tube actor for ``edges`` (index pairs into ``points``)."""
+    actor, _poly = _lines_actor_with_input(points, edges, radius, color)
+    return actor
+
+
+def _lines_actor_with_input(
+    points: vtkPoints,
+    edges: Sequence[tuple[int, int]],
+    radius: float,
+    color: tuple[float, float, float],
+) -> tuple[vtkActor, vtkPolyData]:
+    """Return a tube actor for ``edges`` and its persistent input polydata.
+
+    The input is exposed so :meth:`SceneActors.update_box` can move the box
+    corners in place; the lines (topology) never change, only the points.
+    """
     lines = vtkCellArray()
     for first, second in edges:
         line = vtkIdList()
@@ -378,7 +463,7 @@ def _lines_actor(
     prop.SetDiffuse(0.75)
     prop.SetSpecular(0.5)
     prop.SetSpecularPower(40)
-    return actor
+    return actor, poly
 
 
 def _group_by_element(atoms: Sequence[Atom]) -> dict[str, list[Atom]]:
@@ -411,12 +496,13 @@ def build_scene(
         The created :class:`SceneActors`.
     """
     scene = SceneActors()
+    element_groups = _group_by_element(geometry.atoms)
 
     # Atoms: one actor per element so each CPK color is a plain actor color.
-    for symbol, atoms in _group_by_element(geometry.atoms).items():
+    for symbol, atoms in element_groups.items():
         red, green, blue = get_cpk_color(symbol)
         base_scale = _atom_scale(atoms[0])
-        actor, glyph = _sphere_glyph_actor(
+        actor, glyph, _poly = _sphere_glyph_actor(
             atoms,
             scale=base_scale,
             color=(red / 255.0, green / 255.0, blue / 255.0),
@@ -445,28 +531,41 @@ def build_scene(
             renderer.AddActor(actor)
             scene.bonds.append(actor)
 
-    # Subset outlines: enlarged cyan silhouettes, grouped by element so the
-    # enlargement follows each element's atom scale.
-    for symbol, atoms in _group_by_element(selection.atoms).items():
+    # Subset outlines: enlarged cyan silhouettes, one actor per element
+    # present in the geometry (a fixed set), grouped by element so the
+    # enlargement follows each element's atom scale.  An element with no
+    # selected atoms starts hidden; :meth:`SceneActors.update_selection`
+    # swaps the input points and toggles visibility as the selection changes.
+    selected_by_element = _group_by_element(selection.atoms)
+    for symbol, atoms in element_groups.items():
         base_scale = OUTLINE_SCALE * _atom_scale(atoms[0])
-        actor, glyph = _sphere_glyph_actor(
-            atoms,
+        shown = selected_by_element.get(symbol, [])
+        poly = vtkPolyData()
+        actor, glyph, _ = _sphere_glyph_actor(
+            shown,
             scale=base_scale,
             color=OUTLINE_COLOR,
             outline=True,
+            poly=poly,
         )
+        actor.SetVisibility(bool(shown))
         renderer.AddActor(actor)
         scene.outlines.append(actor)
         scene._glyphs.append((glyph, base_scale))
+        scene._outline_inputs[symbol] = poly
+        scene._outline_actors[symbol] = actor
 
-    # Box: 12 edges of the fitted box.
-    corners = box.corners()
+    # Box: 12 edges of the fitted box, on a persistent input so the box can
+    # be refitted in place.
     box_points = vtkPoints()
-    for corner in corners:
+    for corner in box.corners():
         box_points.InsertNextPoint(float(corner[0]), float(corner[1]), float(corner[2]))
-    box_actor = _lines_actor(box_points, BOX_EDGES, BOX_TUBE_RADIUS, BOX_COLOR)
+    box_actor, box_input = _lines_actor_with_input(
+        box_points, BOX_EDGES, BOX_TUBE_RADIUS, BOX_COLOR
+    )
     renderer.AddActor(box_actor)
     scene.box.append(box_actor)
+    scene._box_input = box_input
 
     if reset_camera:
         renderer.ResetCamera()
@@ -483,3 +582,6 @@ def clear_scene(renderer: vtkRenderer, scene: SceneActors) -> None:
     scene.box.clear()
     scene.atom_groups.clear()
     scene._glyphs.clear()
+    scene._outline_inputs.clear()
+    scene._outline_actors.clear()
+    scene._box_input = None
