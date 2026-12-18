@@ -1434,3 +1434,153 @@ class TestEthene3MaximumBasin:
             "E-SAD_MS3"
             in serialize_minimum_basins(min_basins)["MIN_5011"]["boundary_saddles"]
         )
+
+
+class TestEffectiveBoundaryTables:
+    """Refined boundary records folded into the raw connector tables.
+
+    The raw table is the field's own verdict from the ray/gradient search, and
+    that search can be OCCLUDED: a branch whose straight ray hits a minimum's
+    excision disc before it reaches the maximum it climbs to is recorded with
+    no endpoint even though the topology (and the magenta boundary the viewer
+    draws) does connect them. A basin ring built from the raw table then loses
+    that branch and the remaining arcs prune to a shrunken polygon -- arwen's
+    MC7 basin came out at 0.43 sr instead of 3.97 sr that way.
+    """
+
+    @staticmethod
+    def _refined(
+        saddle_id: str,
+        branch_index: int,
+        target_id: str,
+        kind: str,
+        points: tuple[tuple[float, float, float], ...] = (
+            (0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, -1.0),
+        ),
+    ) -> Any:
+        """Build a RefinedConnection with the minimal fields the overlay reads."""
+        from gba_topology2.src.connection_refine import RefinedConnection
+
+        return RefinedConnection(
+            saddle_id=saddle_id,
+            target_id=target_id,
+            kind=kind,
+            branch_index=branch_index,
+            method="geodesic",
+            points=points,
+        )
+
+    def test_occluded_ascent_branch_takes_refined_target(self) -> None:
+        from gba_topology2.src.basin_boundary import effective_boundary_tables
+
+        raw = [
+            _make_connection("S1", "MAX_A", branch_index=0),
+            _make_connection("S3", None, status="occluded", branch_index=0),
+        ]
+        refined = [self._refined("S3", 0, "MAX_A", "ascent")]
+        ascent, _ = effective_boundary_tables(raw, [], refined, [])
+        by_key = {(c.saddle_id, c.branch_index): c for c in ascent}
+        patched = by_key[("S3", 0)]
+        assert patched.max_id == "MAX_A"
+        assert patched.status == "connected"
+        assert patched.verified is True
+        assert patched.arc_points == refined[0].points
+        # The untouched branch keeps its own record.
+        assert by_key[("S1", 0)] == raw[0]
+
+    def test_occluded_descent_branch_takes_refined_target(self) -> None:
+        from gba_topology2.src.basin_boundary import effective_boundary_tables
+
+        raw = [
+            _make_descent("S1", "MIN_1", branch_index=0),
+            _make_descent("S3", None, status="occluded", branch_index=1),
+        ]
+        refined = [self._refined("S3", 1, "MIN_1", "descent")]
+        _, descent = effective_boundary_tables([], raw, [], refined)
+        by_key = {(c.saddle_id, c.branch_index): c for c in descent}
+        patched = by_key[("S3", 1)]
+        assert patched.min_id == "MIN_1"
+        assert patched.status == "connected"
+        assert patched.verified is True
+        assert patched.arc_points == refined[0].points
+        assert by_key[("S1", 0)] == raw[0]
+
+    def test_refined_without_target_or_unknown_branch_is_ignored(self) -> None:
+        from gba_topology2.src.basin_boundary import effective_boundary_tables
+
+        raw = [_make_connection("S1", "MAX_A", branch_index=0)]
+        no_target = [
+            RefinedConnection_no_target("S1", 0, "ascent"),
+            self._refined("S9", 0, "MAX_B", "ascent"),
+        ]
+        ascent, _ = effective_boundary_tables(raw, [], no_target, [])
+        assert ascent == raw
+
+    def test_empty_refinement_returns_raw_tables(self) -> None:
+        from gba_topology2.src.basin_boundary import effective_boundary_tables
+
+        ascent_raw = [_make_connection("S1", "MAX_A", branch_index=0)]
+        descent_raw = [_make_descent("S1", "MIN_1", branch_index=0)]
+        ascent, descent = effective_boundary_tables(ascent_raw, descent_raw)
+        assert ascent == ascent_raw
+        assert descent == descent_raw
+
+    def test_overlay_closes_the_ring_that_raw_tables_shrink(self) -> None:
+        from gba_topology2.src.basin_boundary import effective_boundary_tables
+
+        centers = [
+            _make_basin_center("MAX_A", "maximum", (0.0, 0.0, 1.0)),
+            _make_basin_center("MIN_1", "minimum", (1.0, 0.0, 0.0)),
+            _make_basin_center("MIN_2", "minimum", (0.0, 1.0, 0.0)),
+            _make_basin_center("MIN_3", "minimum", (-1.0, 0.0, 0.0)),
+        ]
+        # S1, S2 climb into MAX_A; S3's climb is occluded in the raw table.
+        raw_ascent = [
+            _make_connection("S1", "MAX_A", branch_index=0),
+            _make_connection("S2", "MAX_A", branch_index=0),
+            _make_connection("S3", None, status="occluded", branch_index=0),
+        ]
+        raw_descent = [
+            _make_descent("S1", "MIN_1", branch_index=0),
+            _make_descent("S1", "MIN_2", branch_index=1),
+            _make_descent("S2", "MIN_2", branch_index=0),
+            _make_descent("S2", "MIN_3", branch_index=1),
+            _make_descent("S3", "MIN_3", branch_index=0),
+            _make_descent("S3", None, status="occluded", branch_index=1),
+        ]
+        refined_ascent = [self._refined("S3", 0, "MAX_A", "ascent")]
+        refined_descent = [self._refined("S3", 1, "MIN_1", "descent")]
+
+        raw_ring = find_maximum_basins(raw_ascent, centers, raw_descent)["MAX_A"]
+        assert len(raw_ring.boundary_arcs) == 2
+
+        ascent_eff, descent_eff = effective_boundary_tables(
+            raw_ascent, raw_descent, refined_ascent, refined_descent
+        )
+        eff_ring = find_maximum_basins(ascent_eff, centers, descent_eff)["MAX_A"]
+        assert len(eff_ring.boundary_arcs) == 6
+        assert sorted(
+            (a.saddle_id, a.branch_index, a.min_id) for a in eff_ring.boundary_arcs
+        ) == [
+            ("S1", 0, "MIN_1"),
+            ("S1", 1, "MIN_2"),
+            ("S2", 0, "MIN_2"),
+            ("S2", 1, "MIN_3"),
+            ("S3", 0, "MIN_3"),
+            ("S3", 1, "MIN_1"),
+        ]
+
+
+def RefinedConnection_no_target(saddle_id: str, branch_index: int, kind: str) -> Any:
+    """A refined record the designation left without a target (``no_target``)."""
+    from gba_topology2.src.connection_refine import RefinedConnection
+
+    return RefinedConnection(
+        saddle_id=saddle_id,
+        target_id="",
+        kind=kind,
+        branch_index=branch_index,
+        method="geodesic",
+    )

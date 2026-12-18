@@ -17,7 +17,7 @@ their helpers and their shape rather than one being derived from the other.
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import MISSING, dataclass, fields, replace
 from types import UnionType
 from typing import (
     Any,
@@ -30,6 +30,7 @@ from typing import (
 )
 
 from gba_topology2.src.basin_center import BasinCenter
+from gba_topology2.src.connection_refine import RefinedConnection
 from gba_topology2.src.max_connection import MaxConnection, MinConnection
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "build_connection_graph",
     "build_descent_graph",
     "connection_from_state_dict",
+    "effective_boundary_tables",
     "find_maximum_basins",
     "find_minimum_basins",
     "get_basin_arcs",
@@ -370,6 +372,107 @@ def _boundary_cycle(
         # Every target was a leaf: no closed cycle to extract.
         return list(arcs)
     return kept
+
+
+def _overlay_refined_max(
+    records: Sequence[MaxConnection],
+    refined: Sequence[RefinedConnection],
+) -> list[MaxConnection]:
+    """Overlay refined ascent records onto a raw ascent table.
+
+    Args:
+        records: The raw ascent table.
+        refined: The refined ascent records (designated boundary branches).
+
+    Returns:
+        A new table in which every branch the refinement targets carries the
+        refined target and polyline.
+    """
+    out = list(records)
+    index = {(rec.saddle_id, rec.branch_index): i for i, rec in enumerate(out)}
+    for ref in refined:
+        i = index.get((ref.saddle_id, ref.branch_index))
+        if i is None or not ref.target_id:
+            continue
+        out[i] = replace(
+            out[i],
+            max_id=ref.target_id,
+            status="connected",
+            verified=True,
+            arc_points=tuple(ref.points),
+        )
+    return out
+
+
+def _overlay_refined_min(
+    records: Sequence[MinConnection],
+    refined: Sequence[RefinedConnection],
+) -> list[MinConnection]:
+    """Overlay refined descent records onto a raw descent table.
+
+    Args:
+        records: The raw descent table.
+        refined: The refined descent records (designated boundary branches).
+
+    Returns:
+        A new table in which every branch the refinement targets carries the
+        refined target and polyline.
+    """
+    out = list(records)
+    index = {(rec.saddle_id, rec.branch_index): i for i, rec in enumerate(out)}
+    for ref in refined:
+        i = index.get((ref.saddle_id, ref.branch_index))
+        if i is None or not ref.target_id:
+            continue
+        out[i] = replace(
+            out[i],
+            min_id=ref.target_id,
+            status="connected",
+            verified=True,
+            arc_points=tuple(ref.points),
+        )
+    return out
+
+
+def effective_boundary_tables(
+    connections: Sequence[MaxConnection],
+    descent_connections: Sequence[MinConnection],
+    refined_ascent: Sequence[RefinedConnection] = (),
+    refined_descent: Sequence[RefinedConnection] = (),
+) -> tuple[list[MaxConnection], list[MinConnection]]:
+    """Fold the refined boundary records into the raw connection tables.
+
+    The raw connector table is the field's own verdict from the ray/gradient
+    search, and that search can be OCCLUDED -- a branch whose straight ray
+    enters a minimum's excision disc before it reaches the maximum it climbs to
+    is recorded as ``occluded`` with no endpoint, even though the topology
+    (and the refined boundary the viewer draws in magenta) does connect them.
+    A basin ring built from the raw table then loses that branch, and the
+    remaining arcs are pruned to a shrunken, non-closing polygon (arwen's MC7
+    basin came out at 0.43 sr instead of 3.97 sr that way).
+
+    The refined table is the designated boundary: ``vertex_targets`` names the
+    extremum each boundary branch connects, and the refinement supplies the
+    traced polyline that reaches it. Overlaying it on the raw table keeps the
+    raw table for every branch refinement did not target (a branch the
+    designation left ``no_target`` stays as the ray measured it) while giving
+    the basin rule the endpoint and geometry of every designated boundary.
+
+    Args:
+        connections: The raw ascent table (``MaxConnection`` records).
+        descent_connections: The raw descent table (``MinConnection`` records).
+        refined_ascent: Refined ascent records, keyed by
+            ``(saddle_id, branch_index)`` when overlaid.
+        refined_descent: Refined descent records, same keying.
+
+    Returns:
+        ``(ascent, descent)`` tables ready for :func:`find_maximum_basins` and
+        :func:`find_minimum_basins`.
+    """
+    return (
+        _overlay_refined_max(connections, refined_ascent),
+        _overlay_refined_min(descent_connections, refined_descent),
+    )
 
 
 def find_minimum_basins(

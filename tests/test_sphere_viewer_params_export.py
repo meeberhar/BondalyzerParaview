@@ -158,6 +158,13 @@ def _make_state(**overrides: Any) -> _FakeState:
     values["connection_refine_stats"] = {"descent": None, "ascent": None}
     # basin Step 4: the refinement LEVEL 2 verdicts, per kind, same rule.
     values["connection_smooth_stats"] = {"descent": None, "ascent": None}
+    # basin_integration: per-basin field integrals, populated by the integration
+    # stage. An empty dict means no basin was integrated in this session; a state
+    # that never ran integration exports {} so the key-set assertion passes.
+    values["basin_integration_results"] = {}
+    # sphere totals: the Atomic Basin row of the CSV export; empty until the
+    # export runs, so a state that never exported still covers PARAM_METRIC_KEYS.
+    values["sphere_total_integrals"] = {}
     values["selected_cp"] = {"id_label": "SAD_42", "is_effective": False}
     values["selected_cluster"] = {"id": "MC3"}
     values["selected_catastrophe"] = None

@@ -92,8 +92,11 @@ from gba_topology2.src.basin_boundary import (
     MinimumBasin,
     build_connection_graph,
     connection_from_state_dict,
+    effective_boundary_tables,
     find_maximum_basins,
     find_minimum_basins,
+    get_basin_arcs,
+    get_max_basin_arcs,
     min_connection_from_state_dict,
     min_connection_to_state_dict,
     serialize_connection_graph,
@@ -103,6 +106,17 @@ from gba_topology2.src.basin_boundary import (
 from gba_topology2.src.basin_center import (
     BasinCenter,
     extract_basin_centers,
+)
+from gba_topology2.src.basin_integration import (
+    BasinIntegralResult,
+    assemble_ring_from_arcs,
+    integrate_basin,
+    is_condensed_field,
+    sphere_total_integrals,
+)
+from gba_topology2.src.basin_integration_export import (
+    BasinIntegrationRow,
+    write_basin_integration_csv,
 )
 from gba_topology2.src.basin_overlay import (
     LEVEL_GEODESIC,
@@ -339,6 +353,10 @@ __all__ = [
 _minimum_basins_cache: dict[str, MinimumBasin] | None = None
 _maximum_basins_cache: dict[str, MaximumBasin] | None = None
 _connection_graph: Any = None
+# Basin integration cache: per-basin result dicts (from BasinIntegralResult.to_dict()).
+# Populated on-demand by _run_basin_integration; cleared when caches rebuild.
+# Written into the saved params JSON under ``basin_integrals``.
+_basin_integrals_cache: dict[str, dict[str, Any]] = {}
 
 # Vuetify theme handed to createVuetify() through the layout's
 # ``vuetify_config=`` argument (which stores it as ``trame__vuetify3_config``).
@@ -1316,15 +1334,9 @@ def extract_atom_sphere_mesh(
         aname = pd.GetArrayName(i)
         if not aname:
             continue
-        lower_a = aname.lower().strip()
-        is_condensed = "(condensed)" in lower_a or lower_a in (
-            "v",
-            "v (condensed)",
-            "î±",
-            "α",
-            "alpha",
-            "trajectory parameter",
-        )
+        # Single source of truth for "condensed vs surface density": the
+        # same predicate the integrator uses to pick the vertex-sum rule.
+        is_condensed = is_condensed_field(aname)
         is_ignored = aname in (
             "X",
             "Y",
@@ -3597,6 +3609,29 @@ def run_sphere_viewer(
     # string is what tells the operator to select one. Empty means nothing is
     # waiting.
     state.basin_selection_pending = {"minimum": "", "maximum": ""}
+    # Basin Integration card state: the toggle, the last-computed result rows,
+    # and the basin it describes. `basin_integration_rows` is a list of
+    # {field, integral, mean} dicts for display in the table.  `basin_integration_id`
+    # and `_polarity` tell the card what it computed.  None / empty means the stage
+    # has not run yet (or refine_max_boundary is off).
+    state.integrate_basins_enabled = False
+    state.basin_integration_id = ""
+    state.basin_integration_polarity = ""
+    state.basin_integration_area_sr = None
+    state.basin_integration_area_a2 = None
+    state.basin_integration_status = ""
+    state.basin_integration_rows = []
+    # Metric: per-basin integration result dicts, written into derived_metrics
+    # on save so the values are diff-able against diagnose_params.  Keyed by
+    # basin_id.  Empty dict = never integrated in this session.
+    state.basin_integration_results = {}
+    # Metric: full-sphere field totals (the "Atomic Basin" row of the CSV
+    # export), computed when the export runs.  Empty = export not run yet.
+    state.sphere_total_integrals = {}
+    # Path of the most recent basin-integration CSV export (empty = none yet
+    # this session), and the message of the last export failure, for the card.
+    state.basin_integration_export_path = ""
+    state.basin_integration_export_error = ""
     # JSON-safe exports of the basin topology, written when the cache computes
     # and cleared when the arc table rebuilds. SAVE PARAMETERS copies these
     # into derived_metrics (PARAM_METRIC_KEYS); None means "never computed", so
@@ -6459,6 +6494,17 @@ def run_sphere_viewer(
         # basin Step 4: same for the refined boundary of the CP on screen, whose
         # connections ARE the ring's edges.
         _emit_refined_connections()
+        # Basin Integration: fire when the toggle is on AND the refined boundary
+        # pipeline is active (refine_max_boundary or refine_min_boundary).  The
+        # trigger does NOT require the per-selection display toggles
+        # (show_basin_for_selected_maximum / minimum) to be on: integration should
+        # work whenever the magenta arcs are available, regardless of whether the
+        # blue polygon fill is shown.
+        if state.integrate_basins_enabled and basin_item is not None:
+            if basin_item.get("polarity") == "maximum" and state.refine_max_boundary:
+                _run_basin_integration(basin_item["id"], "maximum")
+            elif basin_item.get("polarity") == "minimum" and state.refine_min_boundary:
+                _run_basin_integration(basin_item["id"], "minimum")
         render_window.Render()
         request_view_update()
 
@@ -6652,7 +6698,26 @@ def run_sphere_viewer(
         state.wedge_selection = WedgeSelection().to_dict()
         state.wedge_status = PICK_SHOWN_ALL_MESSAGE
 
-    @state.change("locator_mode")
+    @state.change("integrate_basins_enabled")
+    def on_integrate_basins_toggle(
+        integrate_basins_enabled: bool = False, **kwargs: Any
+    ) -> None:
+        """Re-run (or clear) integration when the toggle flips.
+
+        When enabled with a basin already selected and its boundary visible,
+        run the integration immediately so the user gets results without
+        needing to re-click.  When disabled, clear the table.
+        """
+        if not integrate_basins_enabled:
+            state.basin_integration_rows = []
+            state.basin_integration_status = ""
+            return
+        # Fire on the already-selected basin if its refine boundary is active.
+        if state.refine_max_boundary and state.selected_maximum_id:
+            _run_basin_integration(state.selected_maximum_id, "maximum")
+        elif state.refine_min_boundary and state.selected_minimum_id:
+            _run_basin_integration(state.selected_minimum_id, "minimum")
+
     def on_locator_mode_change(locator_mode: str | None = None, **kwargs: Any) -> None:
         """Normalise the mode, snapshot the handoff, keep the panel honest.
 
@@ -7074,6 +7139,9 @@ def run_sphere_viewer(
         _minimum_basins_cache = None
         _maximum_basins_cache = None
         _connection_graph = None
+        _basin_integrals_cache.clear()
+        state.basin_integration_results = {}
+        state.sphere_total_integrals = {}
         state.minimum_basins = None
         state.maximum_basins = None
         state.selected_cp = None
@@ -7395,6 +7463,9 @@ def run_sphere_viewer(
         global _minimum_basins_cache, _maximum_basins_cache
         _minimum_basins_cache = None
         _maximum_basins_cache = None
+        _basin_integrals_cache.clear()
+        state.basin_integration_results = {}
+        state.sphere_total_integrals = {}
         state.minimum_basins = None
         state.maximum_basins = None
         state.params_last_loaded_path = os.path.abspath(path)
@@ -7443,6 +7514,9 @@ def run_sphere_viewer(
                 camera_center=session.center,
                 timestamp=save_instant,
             )
+            # Note: basin_integration_results is now in PARAM_METRIC_KEYS so it goes into
+            # derived_metrics automatically via state.basin_integration_results (synced by
+            # _run_basin_integration).  No separate top-level injection needed.
             out_path = unique_params_path(
                 session.plt_path, session.atom_number, save_instant
             )
@@ -8066,6 +8140,47 @@ def run_sphere_viewer(
                 )
         return out
 
+    def _effective_arc_rows(
+        kind: str,
+        base_rows: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Overlay the refined boundary rows onto the drawn connection rows.
+
+        The ring the basin rule builds now names branches the refinement
+        designates (a raw branch whose ray was occluded has no endpoint). The
+        raw table would then join that arc to the WRONG polyline -- the partial
+        trace that ended at the blocker -- so the drawn ring would not be the
+        ring that was integrated. Every branch the refinement targets takes the
+        refined endpoint, polyline and separation here; every other row is kept
+        exactly as drawn (including a smoothing pass's points).
+
+        Args:
+            kind: ``"descent"`` (maximum basin ring) or ``"ascent"`` (minimum
+                basin ring).
+            base_rows: The drawn connection rows for that table.
+
+        Returns:
+            One row per base row, refined where the refinement targets it.
+        """
+        refined = {(r.saddle_id, r.branch_index): r for r in _refined_connections(kind)}
+        out: list[dict[str, Any]] = []
+        for row in base_rows:
+            key = (str(row.get("saddle_id", "")), int(row.get("branch_index", 0)))
+            ref = refined.get(key)
+            new = dict(row)
+            if ref is not None and ref.target_id:
+                new["status"] = "connected"
+                new["verified"] = True
+                new["failure_gate"] = None
+                new["separation_deg"] = float(ref.great_circle_deg)
+                new["arc_points"] = [list(p) for p in ref.points]
+                if kind == "descent":
+                    new["min_id"] = ref.target_id
+                else:
+                    new["max_id"] = ref.target_id
+            out.append(new)
+        return out
+
     def _classify_basin_group(polarity: str) -> dict[str, Any]:
         """Classify the basin group of one polarity, from the render truth.
 
@@ -8177,6 +8292,47 @@ def run_sphere_viewer(
             ),
         }
 
+    def _ensure_maximum_basins() -> dict[str, MaximumBasin]:
+        """Fill and return the maximum-basin cache without painting.
+
+        Builds the cache once from the ascent/descent tables with the refined
+        boundary folded in -- the same tables the render and the integration
+        use -- and publishes the serialized topology to
+        ``state.maximum_basins``.  Split out of
+        :func:`compute_and_show_max_basin` so the CSV export can read every
+        maximum basin without touching the scene.
+
+        Returns:
+            The maximum-basin cache keyed by maximum id (empty on failure).
+        """
+        global _maximum_basins_cache
+        if _maximum_basins_cache is None:
+            conn_objs = _rehydrate_ascent_rows()
+            descent_objs = _rehydrate_descent_rows()
+            centers = _basin_center_objects()
+            # The refined boundary (designated endpoints + traced polylines)
+            # folded into the raw tables: a raw branch whose ray was occluded
+            # has no endpoint, and a ring built from raw tables loses that edge.
+            conn_eff, descent_eff = effective_boundary_tables(
+                conn_objs,
+                descent_objs,
+                _refined_connections("ascent"),
+                _refined_connections("descent"),
+            )
+            try:
+                _maximum_basins_cache = find_maximum_basins(
+                    conn_eff, centers, descent_eff
+                )
+            except (ValueError, Exception):
+                _maximum_basins_cache = {}
+            # Export the topology the render below draws, with the shared
+            # serializers, so a saved params file and a diagnose_params results
+            # file diff field-for-field against each other on BOTH sides. The
+            # minimum side's export is left to compute_and_show_basin, which
+            # already owns it; only the new key is written here.
+            state.maximum_basins = serialize_maximum_basins(_maximum_basins_cache)
+        return _maximum_basins_cache or {}
+
     @ctrl.add("compute_and_show_max_basin")
     def compute_and_show_max_basin(maximum_id: str | None = None) -> None:
         """Lazily compute a maximum's basin boundary and draw it (basin v11).
@@ -8191,25 +8347,7 @@ def run_sphere_viewer(
         Args:
             maximum_id: Maximum CP ID to show, or None for "show all" mode.
         """
-        global _maximum_basins_cache
-        if _maximum_basins_cache is None:
-            conn_objs = _rehydrate_ascent_rows()
-            descent_objs = _rehydrate_descent_rows()
-            centers = _basin_center_objects()
-            try:
-                _maximum_basins_cache = find_maximum_basins(
-                    conn_objs, centers, descent_objs
-                )
-            except (ValueError, Exception):
-                _maximum_basins_cache = {}
-            # Export the topology the render below draws, with the shared
-            # serializers, so a saved params file and a diagnose_params results
-            # file diff field-for-field against each other on BOTH sides. The
-            # minimum side's export is left to compute_and_show_basin, which
-            # already owns it; only the new key is written here.
-            state.maximum_basins = serialize_maximum_basins(_maximum_basins_cache)
-
-        cache = _maximum_basins_cache or {}
+        cache = _ensure_maximum_basins()
         drawn_ids: list[str] = []
         if state.show_all_maximum_basins:
             drawn_ids = sorted(cache)
@@ -8227,7 +8365,10 @@ def run_sphere_viewer(
         state.max_basin_arcs = _project_basin_arcs(
             "maximum",
             basin_rows,
-            _state_list(state.min_connections_list, "min_connections_list"),
+            _effective_arc_rows(
+                "descent",
+                _state_list(state.min_connections_list, "min_connections_list"),
+            ),
         )
         _apply_basin_groups()
         stats = state.basin_group_stats or {}
@@ -8235,6 +8376,56 @@ def run_sphere_viewer(
             print(f"[sphere_viewer] {warning}")
         render_window.Render()
         request_view_update()
+
+    def _ensure_minimum_basins() -> dict[str, MinimumBasin]:
+        """Fill and return the minimum-basin cache without painting.
+
+        Builds the cache once from the ascent/descent tables with the refined
+        boundary folded in, and publishes the serialized topology and
+        connection graph to state.  Split out of :func:`compute_and_show_basin`
+        so the CSV export can read every minimum basin without repainting.
+
+        Returns:
+            The minimum-basin cache keyed by minimum id (empty on failure).
+        """
+        global _minimum_basins_cache, _connection_graph
+        # Lazily compute basins if not cached
+        if _minimum_basins_cache is None:
+            conn_objs = _rehydrate_ascent_rows()
+            # basin v10: the descent table, rehydrated exactly like the arcs --
+            # the None-safe, dataclass-driven rehydrator, loud per-row drops.
+            # These rows ARE the adjacency the boundary rule consumes.
+            descents = _rehydrate_descent_rows()
+            basin_centers = _basin_center_objects()
+
+            # Compute basins: boundary = the ascent arcs at the saddles whose
+            # descent drains into each minimum (basin v10 adjacency). No
+            # descent table -- a v9-era file -- means no adjacency is known and
+            # no rings; that is the rule's honest behavior, not a regression,
+            # and the metrics above say which case the screen is in.
+            # The refined boundary folded into the raw tables (same reason as
+            # the maximum side: an occluded raw branch has no endpoint).
+            conn_eff, descent_eff = effective_boundary_tables(
+                conn_objs,
+                descents,
+                _refined_connections("ascent"),
+                _refined_connections("descent"),
+            )
+            try:
+                _minimum_basins_cache = find_minimum_basins(
+                    conn_eff, basin_centers, descent_eff
+                )
+            except (ValueError, Exception):
+                # Topology error or malformed data; use empty dict
+                _minimum_basins_cache = {}
+            # Export the topology the render below is about to draw, with the
+            # shared serializers so the saved params diff field-for-field
+            # against diagnose_params' results dump.
+            _connection_graph = serialize_connection_graph(
+                build_connection_graph(conn_objs)
+            )
+            state.minimum_basins = serialize_minimum_basins(_minimum_basins_cache)
+        return _minimum_basins_cache or {}
 
     @ctrl.add("compute_and_show_basin")
     def compute_and_show_basin(minimum_id: str | None = None) -> None:
@@ -8254,35 +8445,7 @@ def run_sphere_viewer(
         Args:
             minimum_id: Minimum CP ID to show, or None for "show all" mode.
         """
-        global _minimum_basins_cache, _connection_graph
-        # Lazily compute basins if not cached
-        if _minimum_basins_cache is None:
-            conn_objs = _rehydrate_ascent_rows()
-            # basin v10: the descent table, rehydrated exactly like the arcs --
-            # the None-safe, dataclass-driven rehydrator, loud per-row drops.
-            # These rows ARE the adjacency the boundary rule consumes.
-            descents = _rehydrate_descent_rows()
-            basin_centers = _basin_center_objects()
-
-            # Compute basins: boundary = the ascent arcs at the saddles whose
-            # descent drains into each minimum (basin v10 adjacency). No
-            # descent table -- a v9-era file -- means no adjacency is known and
-            # no rings; that is the rule's honest behavior, not a regression,
-            # and the metrics above say which case the screen is in.
-            try:
-                _minimum_basins_cache = find_minimum_basins(
-                    conn_objs, basin_centers, descents
-                )
-            except (ValueError, Exception):
-                # Topology error or malformed data; use empty dict
-                _minimum_basins_cache = {}
-            # Export the topology the render below is about to draw, with the
-            # shared serializers so the saved params diff field-for-field
-            # against diagnose_params' results dump.
-            _connection_graph = serialize_connection_graph(
-                build_connection_graph(conn_objs)
-            )
-            state.minimum_basins = serialize_minimum_basins(_minimum_basins_cache)
+        cache = _ensure_minimum_basins()
 
         # Determine which basins to draw, project them to render rows, and let
         # the shared group pass decide what is visible (basin v11). The minimum
@@ -8291,17 +8454,17 @@ def run_sphere_viewer(
         # received "minimum"; it now owns a group, which is what makes the two
         # polarities orderable against each other at all.
         drawn_basins: list[MinimumBasin] = []
-        if state.show_all_minimum_basins and _minimum_basins_cache:
+        if state.show_all_minimum_basins and cache:
             # Draw all basin boundaries
-            drawn_basins = list(_minimum_basins_cache.values())
+            drawn_basins = list(cache.values())
         elif (
             state.show_basin_for_selected_minimum
             and minimum_id
-            and _minimum_basins_cache
-            and minimum_id in _minimum_basins_cache
+            and cache
+            and minimum_id in cache
         ):
             # Draw only the selected minimum's boundary
-            drawn_basins = [_minimum_basins_cache[minimum_id]]
+            drawn_basins = [cache[minimum_id]]
 
         state.min_basin_arcs = _project_basin_arcs(
             "minimum",
@@ -8310,7 +8473,10 @@ def run_sphere_viewer(
                     {b.minimum_id: b for b in drawn_basins}
                 ).values()
             ),
-            _state_list(state.max_connections_list, "max_connections_list"),
+            _effective_arc_rows(
+                "ascent",
+                _state_list(state.max_connections_list, "max_connections_list"),
+            ),
         )
         _apply_basin_groups()
         stats = state.basin_group_stats or {}
@@ -8318,6 +8484,246 @@ def run_sphere_viewer(
             print(f"[sphere_viewer] {warning}")
         render_window.Render()
         request_view_update()
+
+    def _collect_sphere_field_arrays() -> dict[str, npt.NDArray[np.float64]]:
+        """Collect every numeric point-data field array on the atom sphere.
+
+        Iterates ``session.field_items`` (the Select Fields dropdown entries),
+        so the dict order is the dropdown order.  Built on demand so a session
+        opened before the feature existed still works, and shared by the
+        single-basin integration and the CSV export.
+
+        Returns:
+            Mapping from field name to the ``(V,)`` float64 vertex array;
+            non-numeric or missing arrays are skipped.
+        """
+        pd = session.sphere_poly.GetPointData()
+        all_fields: dict[str, npt.NDArray[np.float64]] = {}
+        for fi in session.field_items:
+            fname = fi["value"]
+            fa = pd.GetArray(fname)
+            if fa is None:
+                continue
+            try:
+                all_fields[fname] = np.asarray(
+                    numpy_support.vtk_to_numpy(fa), dtype=np.float64
+                )
+            except (TypeError, ValueError):
+                pass
+        return all_fields
+
+    def _basin_positions() -> dict[str, tuple[float, float, float]]:
+        """Return the world-frame focus position of every basin centre, by id.
+
+        Returns:
+            Mapping from basin-centre id (superset of the basin ids) to its
+            world-frame ``(x, y, z)`` position.
+        """
+        out: dict[str, tuple[float, float, float]] = {}
+        for bc in _state_list(state.basin_centers_list, "basin_centers_list"):
+            pos = bc.get("position")
+            if pos is None or len(pos) < 3:
+                continue
+            out[str(bc.get("id", ""))] = (
+                float(pos[0]),
+                float(pos[1]),
+                float(pos[2]),
+            )
+        return out
+
+    def _run_basin_integration(basin_id: str, polarity: str) -> None:
+        """Compute field integrals over a single basin and push results to state.
+
+        Called when the user clicks a basin AND ``integrate_basins_enabled`` is
+        True AND ``show_basin_for_selected_maximum`` (or minimum) is on.  Uses
+        the same boundary arcs that the render path computed, so it always
+        matches the drawn basin boundary.
+
+        Args:
+            basin_id:  The ID of the basin (matches the key in the cache dict).
+            polarity:  ``'maximum'`` or ``'minimum'``.
+        """
+        # Collect all float arrays from the sphere mesh.  We build this on
+        # demand so a session opened before the feature existed still works.
+        all_fields = _collect_sphere_field_arrays()
+
+        if not all_fields:
+            state.basin_integration_status = "No field arrays available"
+            state.basin_integration_rows = []
+            return
+
+        # Retrieve the boundary arcs from the appropriate cache.  If the cache
+        # was never populated (the user has refine_max_boundary on but hasn't
+        # viewed the per-selection polygon), compute it now so integration always
+        # works whenever the refined boundary pipeline has the data it needs.
+        arcs: list[Any] = []
+        if polarity == "maximum":
+            if _maximum_basins_cache is None or basin_id not in (
+                _maximum_basins_cache or {}
+            ):
+                compute_and_show_max_basin(basin_id)
+            if _maximum_basins_cache:
+                basin_obj = _maximum_basins_cache.get(basin_id)
+                if basin_obj is not None:
+                    arcs = get_max_basin_arcs(basin_obj)
+        elif polarity == "minimum":
+            if _minimum_basins_cache is None or basin_id not in (
+                _minimum_basins_cache or {}
+            ):
+                compute_and_show_basin(basin_id)
+            if _minimum_basins_cache:
+                basin_obj_min = _minimum_basins_cache.get(basin_id)
+                if basin_obj_min is not None:
+                    arcs = get_basin_arcs(basin_obj_min)
+
+        ring = assemble_ring_from_arcs(arcs)
+        result: BasinIntegralResult = integrate_basin(
+            ring,
+            session.pts_np,
+            session.triangles_np.astype(np.intp),
+            all_fields,
+            session.center,
+            session.sphere_radius,
+            basin_id=basin_id,
+            polarity=polarity,
+            subdivision=8,
+        )
+
+        state.basin_integration_id = basin_id
+        state.basin_integration_polarity = polarity
+        state.basin_integration_area_sr = result.area_sr
+        state.basin_integration_area_a2 = result.area_a2
+        state.basin_integration_status = result.status
+
+        # Build pretty-name lookup from the field_items list (same titles as
+        # the "Select Field" dropdown).
+        pretty_names: dict[str, str] = {
+            fi["value"]: fi["title"] for fi in session.field_items
+        }
+        rows = [
+            {
+                "field": fname,
+                "pretty": pretty_names.get(fname, get_display_title(fname)),
+                "integral": f"{val:.4g}",
+            }
+            for fname, val in sorted(result.integrals.items())
+        ]
+        state.basin_integration_rows = rows
+
+        # Persist the full result dict into the params-compatible cache.  Also
+        # sync state.basin_integration_results so the value is picked up by PARAM_METRIC_KEYS
+        # and lands in derived_metrics of the saved params JSON, where it can be
+        # diffed against diagnose_params output.
+        _basin_integrals_cache[basin_id] = result.to_dict()
+        state.basin_integration_results = dict(_basin_integrals_cache)
+
+    @ctrl.add("export_basin_integrations")
+    def export_basin_integrations() -> None:
+        """Write the basin integration CSV beside the loaded ``.plt`` file.
+
+        Exports the full-sphere (``Atomic Basin``) totals plus every maximum
+        and every minimum basin, regardless of the Refine toggles or the
+        Integrate toggle: the file is the complete partition of unity for the
+        atom sphere.  The path, column layout, precision and append rules are
+        shared with ``diagnose_params.py`` via
+        :mod:`gba_topology2.src.basin_integration_export`.
+
+        State written:
+            ``state.sphere_total_integrals`` -- the full-sphere totals.
+            ``state.basin_integration_export_path`` -- the file written.
+            ``state.basin_integration_export_error`` -- empty on success.
+        """
+        center = (
+            float(session.center[0]),
+            float(session.center[1]),
+            float(session.center[2]),
+        )
+        all_fields = _collect_sphere_field_arrays()
+        if not all_fields:
+            state.basin_integration_export_path = ""
+            state.basin_integration_export_error = "No field arrays available"
+            return
+
+        field_names = [
+            fi["value"] for fi in session.field_items if fi["value"] in all_fields
+        ]
+        if not field_names:
+            field_names = list(all_fields)
+        pretty_names: dict[str, str] = {
+            fi["value"]: fi["title"] for fi in session.field_items
+        }
+
+        tris = session.triangles_np.astype(np.intp)
+        try:
+            sphere_totals = sphere_total_integrals(
+                session.pts_np, tris, all_fields, session.sphere_radius
+            )
+            state.sphere_total_integrals = sphere_totals
+
+            positions = _basin_positions()
+            basins: list[BasinIntegrationRow] = []
+
+            def _integrate_one(
+                polarity: str, basin_id: str, ring: Any
+            ) -> BasinIntegrationRow | None:
+                """Integrate one basin's ring; None when the ring is degenerate."""
+                result = integrate_basin(
+                    ring,
+                    session.pts_np,
+                    tris,
+                    all_fields,
+                    session.center,
+                    session.sphere_radius,
+                    basin_id=basin_id,
+                    polarity=polarity,
+                    subdivision=8,
+                )
+                if not result.integrals:
+                    return None
+                return BasinIntegrationRow(
+                    basin_name=basin_id,
+                    focus=positions.get(basin_id, center),
+                    integrals=result.integrals,
+                )
+
+            max_cache = _ensure_maximum_basins()
+            for basin_id in sorted(max_cache):
+                row = _integrate_one(
+                    "maximum",
+                    basin_id,
+                    assemble_ring_from_arcs(get_max_basin_arcs(max_cache[basin_id])),
+                )
+                if row is not None:
+                    basins.append(row)
+
+            min_cache = _ensure_minimum_basins()
+            for basin_id in sorted(min_cache):
+                row = _integrate_one(
+                    "minimum",
+                    basin_id,
+                    assemble_ring_from_arcs(get_basin_arcs(min_cache[basin_id])),
+                )
+                if row is not None:
+                    basins.append(row)
+
+            path = write_basin_integration_csv(
+                plt_path=session.plt_path,
+                atom_name=str(session.atom_info.get("atom_name", "")),
+                sphere_center=center,
+                field_names=field_names,
+                pretty_names=pretty_names,
+                sphere_integrals=sphere_totals,
+                basins=basins,
+            )
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            state.basin_integration_export_path = ""
+            state.basin_integration_export_error = f"{type(exc).__name__}: {exc}"
+            print(f"[sphere_viewer] Basin integration export failed: {exc}")
+            return
+
+        state.basin_integration_export_path = path
+        state.basin_integration_export_error = ""
+        print(f"[sphere_viewer] Basin integration CSV: {path} ({1 + len(basins)} rows)")
 
     # Initial pipeline update
     update_field()
@@ -11555,6 +11961,73 @@ def run_sphere_viewer(
                                 html.Span("{{ mem.id_label }}")
                                 html.Span("{{ mem.value.toFixed(6) }}")
 
+                # Basin Integration Card
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=3,
+                    classes="mb-3 border-teal",
+                    color="surface",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-1 font-weight-bold d-flex align-center"
+                        ):
+                            v3.VIcon(
+                                "mdi-math-integral-box", classes="mr-2", color="teal"
+                            )
+                            html.Span("Basin Integration")
+                    with v3.VCardText(classes="py-2"):
+                        # Toggle
+                        v3.VSwitch(
+                            label="Integrate Fields For Selected Basin",
+                            v_model="integrate_basins_enabled",
+                            density="compact",
+                            color="teal",
+                            hide_details=True,
+                            classes="mb-2",
+                        )
+                        # Export button: writes the full-sphere totals plus every
+                        # maximum and minimum basin to a CSV beside the .plt.
+                        # Independent of the toggle above (and of the Refine
+                        # toggles): the export always covers the whole sphere.
+                        v3.VBtn(
+                            "Export Integration Data",
+                            prepend_icon="mdi-file-delimited-outline",
+                            click=ctrl.export_basin_integrations,
+                            variant="tonal",
+                            density="compact",
+                            color="teal",
+                            classes="mb-2",
+                            tooltip=(
+                                "Write the full-sphere totals and every maximum and "
+                                "minimum basin to <stem>_Basin_Integrations.csv beside "
+                                "the .plt (appended; a different field set starts a "
+                                "_2 file)"
+                            ),
+                        )
+                        with html.Div(
+                            v_if="basin_integration_export_path",
+                            classes="text-caption text-teal mb-2",
+                        ):
+                            html.Span(
+                                "Last export: {{ basin_integration_export_path }}"
+                            )
+                        with html.Div(
+                            v_if="basin_integration_export_error",
+                            classes="text-caption text-error mb-2",
+                        ):
+                            html.Span("{{ basin_integration_export_error }}")
+                        # Hint shown while no results are ready
+                        with html.Div(
+                            v_if="!integrate_basins_enabled || !basin_integration_rows || basin_integration_rows.length === 0",
+                            classes="text-caption text-medium-emphasis",
+                        ):
+                            html.Span(
+                                "Click a maximum or minimum basin with the corresponding "
+                                "Refined Boundaries toggle enabled to integrate. "
+                                "Results appear as an overlay in the 3-D view."
+                            )
+
         # Toolbar
         with layout.toolbar:
             v3.VSpacer()
@@ -11659,6 +12132,88 @@ def run_sphere_viewer(
                 view = VtkRemoteView(render_window, interactive_ratio=1.0)
                 ctrl.view_update = view.update
                 ctrl.view_reset_camera = view.reset_camera
+
+                # ── Basin-integration overlay ───────────────────────────────
+                # Anchored to the bottom-left of the 3-D canvas; black (80 %
+                # opaque) rectangle with white text so it stays legible on any
+                # field colour-map.  The table body scrolls inside a fixed
+                # max-height box so a long field list cannot grow the card over
+                # the viewer.  Scrolling needs the wheel, so the scrolling box
+                # takes pointer-events:auto -- drags inside the card do not
+                # rotate the viewer (clicks elsewhere on the canvas still do).
+                with html.Div(
+                    v_if="integrate_basins_enabled && basin_integration_rows && basin_integration_rows.length > 0",
+                    style=(
+                        "position: absolute;"
+                        "bottom: 18px;"
+                        "left: 18px;"
+                        "background: rgba(0,0,0,0.80);"
+                        "border-radius: 6px;"
+                        "padding: 6px 12px 8px 12px;"
+                        "color: #fff;"
+                        "font-size: 11px;"
+                        "min-width: 360px;"
+                        "max-width: 48%;"
+                        "box-shadow: 0 2px 10px rgba(0,0,0,0.30);"
+                        "z-index: 10;"
+                    ),
+                ):
+                    # Header: basin id / polarity / area
+                    with html.Div(
+                        style="margin-bottom: 4px; font-weight: 700; font-size: 11px; white-space: nowrap;"
+                    ):
+                        html.Span(
+                            "{{ basin_integration_id }}"
+                            " ({{ basin_integration_polarity }})"
+                            " \u2014 "
+                            "{{ basin_integration_area_sr ? basin_integration_area_sr.toFixed(4) + '\u202fsr / ' + basin_integration_area_a2.toFixed(4) + '\u202f\u00c5\u00b2' : '' }}"
+                        )
+                    # Field table: fixed max-height with its own scrollbar so
+                    # the card cannot grow with the field list.
+                    with html.Div(
+                        style=(
+                            "max-height: 170px;"
+                            "overflow-y: auto;"
+                            "overscroll-behavior: contain;"
+                            "pointer-events: auto;"
+                        )
+                    ):
+                        with html.Table(
+                            style="width: 100%; border-collapse: collapse; font-family: monospace; font-size: 11px;"
+                        ):
+                            with html.Thead():
+                                with html.Tr(
+                                    style="border-bottom: 1px solid rgba(255,255,255,0.30);"
+                                ):
+                                    html.Th(
+                                        "Field",
+                                        style=(
+                                            "text-align: left; padding: 1px 8px 2px 0;"
+                                            " font-weight: 700; position: sticky;"
+                                            " top: 0; background: rgba(0,0,0,0.95);"
+                                        ),
+                                    )
+                                    html.Th(
+                                        "Integral",
+                                        style=(
+                                            "text-align: right; padding: 1px 0 2px 12px;"
+                                            " font-weight: 700; position: sticky;"
+                                            " top: 0; background: rgba(0,0,0,0.95);"
+                                        ),
+                                    )
+                            with html.Tbody():
+                                with html.Tr(
+                                    v_for="row in basin_integration_rows",
+                                    key="row.field",
+                                ):
+                                    html.Td(
+                                        "{{ row.pretty }}",
+                                        style="text-align: left; padding: 1px 8px 1px 0; white-space: nowrap;",
+                                    )
+                                    html.Td(
+                                        "{{ row.integral }}",
+                                        style="text-align: right; padding: 1px 0 1px 12px;",
+                                    )
 
         # Load Parameters dialog. The file is picked in the browser and
         # uploaded to the server, so a snapshot can be restored without the

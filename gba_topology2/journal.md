@@ -10013,3 +10013,218 @@ touches only the glyph radius), the message was the liar.
 then counts outside-ness over `inside[kept_idx]` only, matching the angle
 path. A dropped seed is not "outside", it seeds nothing at all. Full suite
 2009 passed / 7 skipped; ruff and mypy clean on the touched module.
+
+## 2026-12-16 — Basin integration correctness fixes
+
+Three correctness bugs repaired in `gba_topology2/src/basin_integration.py`:
+
+### 1. Inside-vertex test: winding-number threshold
+
+**Root cause.** The old test `(win_v * win_anchor) > 0` used the anchor's
+winding number as a sign reference. For concave basins (e.g. E-MAX_MC5's
+C-shaped ring) the ring centroid falls inside the *hole* of the C, giving
+`win_anchor ≈ 0`. Multiplying by zero gives nothing.
+
+**Fix.** The gnomonic winding number gives:
+- `W ≈ +2π` for vertices inside a CCW ring
+- `W ≈ 0` for the equatorial outside band
+- `W ≈ −2π` for vertices near the antipodal region
+
+The sign follows `sign(area_sr)`, which is computed by the SSA fan formula
+and is always correct regardless of anchor position. The correct universal
+test is therefore:
+
+```python
+sign_sr = 1.0 if area_sr >= 0.0 else -1.0
+inside_v = (win_v * sign_sr) > np.pi
+```
+
+This is anchor-independent and handles concave basins correctly.
+
+### 2. Triangle area computation: vertex-fraction weights
+
+Replaced the hard `inside_t`/`outside_t` centroid membership with a soft
+vertex-fraction weight per triangle:
+
+```python
+frac_t = (mask_v[tris[:, 0]] + mask_v[tris[:, 1]] + mask_v[tris[:, 2]]) / 3.0
+```
+
+For boundary triangles, `frac_t ∈ {0, 1/3, 2/3, 1}`. This gives O(h)
+convergence as the mesh is refined and avoids the centroid-flip artefact
+where a nearly-on-boundary centroid could place a large triangle entirely
+wrong. The area-weighted mean uses `area_disc` (the mesh-based area) so a
+constant field gives `mean = 1.0` exactly.
+
+### 3. Ring assembly: "pinch" topology
+
+**Root cause.** `assemble_ring_from_arcs` traverses a bipartite saddle-target
+graph alternately. For a basin where two arcs share the same saddle (e.g.
+E-MAX_MC3: `[('SAD_1816', 'E-MIN_MC4'), ('SAD_1816', 'MIN_793')]`), the walker
+gets stuck at the first target (E-MIN_MC4 only connects back via the arc just
+used) and returns only 25 points instead of the full 50.
+
+**Fix.** When stuck at a target with no unused arcs, search for another target
+that *does* have unused arcs and teleport there, adding the teleport-target
+position as an explicit bridge vertex. The walker then continues normally.
+Result: E-MAX_MC3 ring grows from 25 → 50 points; MIN_793 from 25 → 108;
+both basins now integrate with non-zero area.
+
+### Validation
+
+- All 11 unit tests pass (`tests/test_basin_integration.py`).
+- `diagnose_params.py --only stage_integrate` on the arwen atom-9 snapshot
+  now shows non-zero areas for all 7 basins:
+  - E-MAX_MC7: 0.431 sr, E-MAX_MC5: 1.901 sr, E-MAX_MC3: **0.069 sr** ✓,
+    E-MAX_MC1: 3.062 sr, MIN_793: **3.275 sr** ✓, MIN_9210: 2.267 sr,
+    E-MIN_MC4: 2.523 sr.
+- Partition-of-unity shortfall (43 % max coverage, 64 % min coverage) is
+  explained by 2 unresolved descent arcs (`SAD_1754/0`, `SAD_8294/1 no_target`)
+  that cannot form closed rings — an open-topology property of the data, not an
+  integration bug.
+- `diagnose_params.py` output now includes a compact `basins:` summary section
+  per basin (polarity, status, area_sr, area_a2, means dict).
+- Integration results land in `derived_metrics.basin_integration_results` in the
+  saved params JSON (PARAM_METRIC_KEYS), matching the viewer's save format for
+  direct A/B diffing.
+
+ruff/mypy clean; full suite 1947 passed / 5 skipped (the 2 `steps_ADF_to_bondalyzer`
+failures are a pre-existing missing fixture unrelated to this change).
+
+---
+
+## 2026-12-17 — Basin integration: fold the refined boundary into the basin rule
+
+**Symptom.** The E-MAX_MC7 basin of the arwen atom-9 snapshot
+(`arwen.t41_-_SCF_Density_gbd_atom9_20261216T234452Z_params.json`) integrated
+to **0.125 e** of condensed electron density — 0.431 sr — while the C=C bond
+wedge must hold roughly 2 e.
+
+**Cause.** `find_maximum_basins` read the *raw* tables. Two of the three
+saddles bounding MC7 (E-SAD_MC8's ascent branch and its descent branch) have a
+raw status of `occluded` — the straight ray enters E-MIN_MC4's excision disc
+before reaching its target — so the raw table records no endpoint for them.
+The basin rule then sees only SAD_1816 and E-SAD_MC9 as climbing saddles, gets
+4 arcs whose targets have degrees {2, 1, 1}, and `_boundary_cycle` prunes the
+leaves down to a 2-arc non-closing ring. The same gap hits the minimum side.
+
+**Fix.** New `effective_boundary_tables(connections, descent_connections,
+refined_ascent, refined_descent)` in `basin_boundary.py` overlays the refined
+records (designated `vertex_targets` endpoints + traced polylines) onto the
+raw tables by `(saddle_id, branch_index)`. The basin rule and the viewer's
+drawn ring both consume the folded tables (`_effective_arc_rows` in
+`sphere_viewer.py` does the row-level equivalent so the projected ring follows
+the traced polylines, not the partial raw traces).
+
+**Validation (arwen atom 9, `diagnose_params.py` on the saved snapshot).**
+
+| maximum | area_sr | condensed ED (e) |
+|---|---|---|
+| E-MAX_MC7 | 3.9684 | **1.7867** |
+| E-MAX_MC5 | 2.4253 | 0.9535 |
+| E-MAX_MC3 | 3.0584 | 1.0657 |
+| E-MAX_MC1 | 3.1114 | 1.0767 |
+| **sum** | **12.5635** | **4.8826** |
+
+The sum of the four maximum basins is 4.8826 e against a sphere total of
+4.883 e and 12.5635 sr against 4π = 12.5664 sr — an exact partition of unity.
+MC7 now reads 1.79 e (the discrete steepest-ascent basin on the mesh gives
+1.68 e, the geodesic-hexagon variant 1.77 e, so the boundary is right and the
+result is boundary-independent).
+
+`Mean` column removed from the 3-D overlay table as requested.
+
+tests: `tests/test_basin_boundary.py` gains `TestEffectiveBoundaryTables`
+(5 tests). Full suite 1952 passed / 5 skipped; ruff + mypy clean.
+
+## 2026-12-17 — Basin integration CSV export
+
+The Basin Integration card gains an **Export Integration Data** button under
+the *Integrate Fields For Selected Basin* toggle.  It writes
+`<plt stem>_Basin_Integrations.csv` beside the loaded `.plt` holding the
+**full-sphere (`Atomic Basin`) totals first, then every maximum basin and every
+minimum basin** — the complete partition of unity for the atom sphere.
+
+**Columns.** Column headers (written once in the header row):
+
+| Column | Contents |
+|---|---|
+| `Atom Name` | e.g. `C9` |
+| `Basin Name` | `Atomic Basin`, `E-MAX_MC3`, `MIN_793`, … |
+| `Focus X Pos.` / `Focus Y Pos.` / `Focus Z Pos.` | world-frame focus of the (reduced) critical point; the sphere centre for `Atomic Basin` |
+| `Electron Density (ρ)`, `V`, … | the pretty `Select Field` dropdown titles, one per field, values at full precision (`repr(float(v))`, shortest round-trip) |
+
+**One implementation, two callers.** `gba_topology2/src/basin_integration_export.py`
+(no VTK, no trame) owns the path derivation, header, row building and write
+policy.  The viewer handler `ctrl.export_basin_integrations` and the new
+`diagnose_params.py` stage `export_integrations` both call it with the same
+inputs, so the headless replay and the button produce byte-identical rows.
+
+**Write policy (user rule).** Create the file when missing or zero bytes; if it
+exists and its first line equals the header that would be written, **append**
+the rows (repeated clicks / diagnose runs grow the file, never overwrite);
+a different header (a different field set) starts `<stem>_Basin_Integrations_2.csv`
+(and `_3`, …) — the earlier file is left untouched.
+
+**Viewer wiring.** `_ensure_maximum_basins()` / `_ensure_minimum_basins()` were
+split out of `compute_and_show_max_basin` / `compute_and_show_basin` so the
+export can fill both caches **without painting** (the painters just call the
+ensure helpers then draw as before).  `_collect_sphere_field_arrays()` is
+shared with `_run_basin_integration`.  The export ignores the Integrate toggle
+and the Refine toggles: it always covers both polarities and the atomic basin.
+
+**Metrics.** The full-sphere totals land in `state.sphere_total_integrals` (and
+`ctx.sphere_total_integrals` in diagnose), added to `PARAM_METRIC_KEYS` so the
+Atomic Basin row is diff-able in a saved params JSON like every other computed
+value.  Export path/error shown in the card are display-only.
+
+**Validation.** `diagnose_params.py` on the arwen atom 9 snapshot writes
+`Data/PLT/arwen.t41_-_SCF_Density_gbd_Basin_Integrations.csv` with the header
+row, the `Atomic Basin` row, 4 maximum rows (MC1/MC3/MC5/MC7) and 3 minimum
+rows (E-MIN_MC4/MIN_793/MIN_9210); MC7's Electron Density cell equals
+`basin_integration_results.E-MAX_MC7` (1.7867 e) to full precision, and the
+`Atomic Basin` cell equals the sphere total (4.8829 e).  A second run appends
+the 8 rows without a second header.
+
+tests: new `tests/test_basin_integration_export.py` (path/header/rows/precision/
+append/counter/unicode + AST source guards for the viewer handler and card);
+`tests/test_sphere_viewer_params_export.py` and `tests/test_diagnose_params.py`
+extended for the new metric/stage.  Full suite 1967 passed / 5 skipped; ruff and
+mypy clean.
+
+## 2026-12-17 — Basin integration: α (solid angle) is a condensed field
+
+**Symptom.** The integrated `α` field was wrong for every basin: an atomic basin
+(the whole sphere) gave 0.0021 instead of 1.0, while every other field was
+correct.
+
+**Cause.** `α` is the per-vertex solid-angle **fraction** of each gradient bundle
+(`Σ_v α(v) = 1.0` over the 10 079 vertices of the arwen C9 sphere), so it is a
+per-bundle quantity and must be integrated as a **vertex sum** exactly like the
+`(condensed)` fields.  But `integrate_basin` and `sphere_total_integrals`
+selected the vertex-sum rule with the substring test `"(condensed)" in name`,
+and the array is named plain `α` (mojibake `î±` in the legacy .plt encoding).
+It therefore fell into the surface-density branch: the weighted triangle sum
+`Σ_t f̄ₜ·Aₜ` with `Aₜ` in Å² — for a field whose values already sum to 1 the
+result is order `A_t·Σα/(3V)` ≈ 2·10⁻⁴, not 1.
+
+**Fix.** The viewer's field-discovery whitelist (which *did* know `α` / `î±` /
+`V` / `alpha` / `trajectory parameter` were condensed, so the field appeared in
+the `Select Field` dropdown) is now extracted into a single shared predicate
+`is_condensed_field(name)` in `gba_topology2/src/basin_integration.py`, used by:
+
+- `integrate_basin` (per-basin integral),
+- `sphere_total_integrals` (atomic-basin reference row),
+- `sphere_viewer.extract_atom_sphere_mesh` field discovery (dropdown).
+
+**Validation.** `diagnose_params.py` on the arwen atom 9 snapshot:
+`sphere_total_integrals["α"] = 0.9999999999` (atomic basin = 1.0 ✓);
+maximum basins MC1/MC3/MC5/MC7 give 0.2481/0.2426/0.1944/0.3147 (sum 0.9998 ≈
+the full sphere); MC7's 0.3147 matches its area fraction 3.9684/4π = 0.3158.
+The other fields' integrals are unchanged.
+
+tests: `TestIsCondensedField` (aliases vs densities) and `TestSolidAngleField`
+(full sphere = 1.0, cap integral ≈ cap-area fraction, α vertex-summed while an
+identically valued density field is area-weighted) in
+`tests/test_basin_integration.py`.  Full suite 1992 passed / 5 skipped; ruff and
+mypy clean.
