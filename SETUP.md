@@ -48,7 +48,7 @@ If you prefer to skip manual venv activation:
 
 ```bash
 # Let uv manage the virtual environment automatically
-uv run python BondalyzerParaView/trame_viewer.py ../Data/PLT/ethene4.plt
+uv run trame-viewer ../Data/PLT/ethene4.plt
 ```
 
 ## Verifying Installation
@@ -73,8 +73,8 @@ this repository** -- by default they live in the sibling directory `../Data/PLT`
 source .venv/bin/activate
 python BondalyzerParaView/trame_viewer.py ../Data/PLT/ethene4.plt
 
-# Or use uv run directly
-uv run python BondalyzerParaView/trame_viewer.py ../Data/PLT/ethene4.plt
+# Or use the console entry point installed by `uv sync` (works from any directory)
+uv run trame-viewer ../Data/PLT/ethene4.plt
 ```
 
 The application will start a web server (default: http://localhost:8080/)

@@ -25,18 +25,20 @@ dev = [
     "pre-commit>=3.0",
 ]
 
-[tool.setuptools]
-packages = ["gba_topology", "gba_topology2", "gba_topology2.src"]
-py-modules = [
-    "plt_zone0_to_vtk",
-    "plt_1d_to_vtm",
-    "plt_gba_to_vtm",
-    "inspect_plt",
-    "inspect_plt2",
-    "trame_viewer",
-    "verify_paraview_molecule",
-    "check_env",
+[project.scripts]
+boxviewer = "steps_ADF_to_bondalyzer.BoxViewer:main"
+sphere-viewer = "gba_topology2.src.sphere_viewer:main"
+trame-viewer = "BondalyzerParaView.trame_viewer:main"
+
+[tool.setuptools.packages.find]
+namespaces = true
+include = [
+    "gba_topology*",
+    "gba_topology2*",
+    "BondalyzerParaView*",
+    "steps_ADF_to_bondalyzer*",
 ]
+exclude = ["tests*", "tools*", "Data*", ".probe*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
