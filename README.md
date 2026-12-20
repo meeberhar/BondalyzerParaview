@@ -48,8 +48,13 @@ not read these files; they use the committed fixtures in `tests/fixtures/`
 Interactive viewer for full molecular skeleton, critical points, 3D scalar fields (SCA), and GBA basin patches:
 
 ```bash
-uv run python BondalyzerParaView/trame_viewer.py ../Data/PLT/ethene4.plt
+uv run trame-viewer ../Data/PLT/ethene4.plt
 ```
+
+After `uv sync`, three console commands are installed in the project venv and
+work from any directory: `uv run trame-viewer`, `uv run sphere-viewer`
+(`gba_topology2/src/sphere_viewer.py`) and `uv run boxviewer`
+(`steps_ADF_to_bondalyzer/BoxViewer.py`).
 
 #### Isolated Atom Sphere Condensed Field Visualizer (`stage0_sphere_view.py`)
 Sandbox tool for inspecting condensed fields on isolated atomic bounding spheres with Morse critical point detection and level-set isocontours:
