@@ -26,7 +26,7 @@ dev = [
 ]
 
 [project.scripts]
-boxviewer = "steps_ADF_to_bondalyzer.BoxViewer:main"
+box-viewer = "steps_ADF_to_bondalyzer.BoxViewer:main"
 sphere-viewer = "gba_topology2.src.sphere_viewer:main"
 trame-viewer = "BondalyzerParaView.trame_viewer:main"
 
