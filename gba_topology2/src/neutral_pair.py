@@ -185,7 +185,7 @@ def _unit_vector(position: tuple[float, float, float]) -> np.ndarray:
     return arr / norm
 
 
-def _pair_geometry(
+def union_geometry(
     members: list[CriticalPoint],
     sphere_radius: float,
     delta_theta_mesh_rad: float,
@@ -246,7 +246,7 @@ def _pair_geometry(
     return centroid, centroid_unit, ring_radius, max_ang, ring
 
 
-def _spatial_diameter(
+def union_spatial_diameter(
     members: list[CriticalPoint], centroid: tuple[float, float, float]
 ) -> float:
     """Return twice the largest member-to-centroid distance.
@@ -319,14 +319,14 @@ def _build_pair(
     if local_chi != 0:
         return None
 
-    centroid, centroid_unit, ring_radius, max_ang, ring = _pair_geometry(
+    centroid, centroid_unit, ring_radius, max_ang, ring = union_geometry(
         members=members,
         sphere_radius=sphere_radius,
         delta_theta_mesh_rad=delta_theta_mesh_rad,
         min_boundary_margin_deg=min_boundary_margin_deg,
         num_boundary_points=num_boundary_points,
     )
-    spatial_diameter = _spatial_diameter(members, centroid)
+    spatial_diameter = union_spatial_diameter(members, centroid)
     as_cluster = MicroCluster(
         cluster_id=pair_id,
         members=list(members),

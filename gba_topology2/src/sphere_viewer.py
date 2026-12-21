@@ -221,6 +221,16 @@ from gba_topology2.src.harmonic_nudge import (
     perfect_boundary_ports,
     reposition_ports_on_ring,
 )
+from gba_topology2.src.local_override import (
+    LocalCombineResult,
+    LocalUnion,
+    apply_effective_cp_moves,
+    apply_local_combines,
+    apply_raw_cp_moves,
+    local_move_map,
+    ray_sphere_intersection,
+    rescale_to_sphere,
+)
 from gba_topology2.src.locator_workflow import (
     DEFAULT_MODE as LOCATOR_DEFAULT_MODE,
 )
@@ -538,6 +548,26 @@ def _state_list(value: object, name: str) -> list[dict[str, Any]]:
         return []
     if isinstance(value, list):
         return cast("list[dict[str, Any]]", value)
+    raise TypeError(f"trame state {name!r} is not a list: {type(value).__name__}")
+
+
+def _state_str_list(value: object, name: str) -> list[str]:
+    """Read one trame state list of strings, treating an unset key as empty.
+
+    Args:
+        value: The raw value read from ``state``.
+        name: The control's name, for the error message.
+
+    Returns:
+        The strings, or an empty list when nothing is set.
+
+    Raises:
+        TypeError: If the value is set to something that is not a list.
+    """
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [v for v in cast("list[object]", value) if isinstance(v, str)]
     raise TypeError(f"trame state {name!r} is not a list: {type(value).__name__}")
 
 
@@ -1876,6 +1906,35 @@ def apply_neutral_pairs(
     return result, pairs
 
 
+def local_union_to_unit(union: LocalUnion) -> ReductionUnit:
+    """Wrap a local combine union as a reduction unit.
+
+    Args:
+        union: The union produced by :func:`apply_local_combines`.
+
+    Returns:
+        A ReductionUnit carrying the union's summed index and members.
+    """
+    return ReductionUnit(
+        unit_id=union.union_id,
+        origin_ids=union.origin_ids,
+        members=list(union.members),
+        centroid=union.centroid,
+        centroid_unit=union.centroid_unit,
+        local_euler_index=union.local_euler_index,
+        n_maxima=union.n_maxima,
+        n_minima=union.n_minima,
+        n_saddles=union.n_saddles,
+        total_saddle_index=union.total_saddle_index,
+        boundary_ring=list(union.boundary_ring),
+        is_string=False,
+        morphology="local_combine",
+        aspect_ratio=1.0,
+        spatial_diameter=_unit_spatial_diameter(union.members, union.centroid),
+        as_cluster=union.as_cluster,
+    )
+
+
 def raw_cp_to_ui(
     cp: CriticalPoint, center: tuple[float, float, float] | None = None
 ) -> dict[str, Any]:
@@ -1903,6 +1962,7 @@ def raw_cp_to_ui(
         "id_label": f"{cp.cp_type[:3].upper()}_{cp.vertex_id}",
         "is_effective": False,
         "is_hidden": False,
+        "moved_locally": False,
     }
 
 
@@ -1973,6 +2033,7 @@ def effective_cp_to_ui(
         "id_label": entity_id,
         "is_effective": True,
         "is_hidden": False,
+        "moved_locally": False,
         "net_index": index,
         "member_count": len(members),
         "origin_id": origin_id,
@@ -3555,6 +3616,9 @@ def run_sphere_viewer(
         "n_clusters_irreducible": 0,
         "n_clusters_bridged": 0,
         "n_neutral_pairs": 0,
+        "n_local_combines": 0,
+        "local_combines": [],
+        "n_local_moves": 0,
         "n_effective_cps": 0,
         "n_raw_cps_hidden": 0,
         "n_nudged": 0,
@@ -3787,6 +3851,18 @@ def run_sphere_viewer(
     state.show_overlay_min = False
     state.show_overlay_cps = False
 
+    # Local overrides: the operator's manual layer beside the automatic
+    # topology.  ``local_overrides`` is the persisted section (schema v20);
+    # ``override_selection`` is the transient set of unit ids designated for
+    # the next local combine, and ``move_target_id`` is the CP id awaiting a
+    # click-to-place move.  None of these are DEFAULT_UI_STATE controls: they
+    # are written by @ctrl actions, not sliders, so they are deliberately
+    # absent from the @state.change recompute list.
+    state.local_overrides = {"combines": [], "moves": []}
+    state.override_selection = []
+    state.move_target_id = ""
+    state.override_message = ""
+
     # Cached in memory for 3D picking ray-cast
     runtime_cps: list[CriticalPoint] = []
     runtime_clusters: list[MicroCluster] = []
@@ -3984,8 +4060,9 @@ def run_sphere_viewer(
 
         # 3b. Neutral-pair annihilation. Bridging owns every MS corridor; this
         # stage only sees the standalone units bridging left behind. A pair of
-        # nearby opposite-index units with a low barrier carries chi = 0, so
-        # Step 6 annihilates it through effective_reduction_decision.
+        # nearby opposite-index units carries chi = 0, so Step 6 annihilates
+        # it through effective_reduction_decision. Distance is the only gate.
+        field_span = float(np.ptp(f_vals_np)) if len(f_vals_np) > 0 else 1.0
         do_neutral_pairs = bool(state.reduce_neutral_pairs)
         neutral_pairs: list[NeutralPair] = []
         if do_neutral_pairs:
@@ -3993,7 +4070,6 @@ def run_sphere_viewer(
             claimed_for_pairs = catastrophe_claimed_cluster_ids(
                 catastrophes, reduce_cats_for_claim
             )
-            field_span = float(np.ptp(f_vals_np)) if len(f_vals_np) > 0 else 1.0
             units, neutral_pairs = apply_neutral_pairs(
                 units=units,
                 delta_theta_mesh_rad=session.delta_theta_rad,
@@ -4002,6 +4078,34 @@ def run_sphere_viewer(
                 excluded_origin_ids=claimed_for_pairs,
                 sphere_radius=session.sphere_radius,
             )
+
+        # 3c. Local combines: the operator's manual layer beside the automatic
+        # topology.  Designated units are fused into a synthetic LC# unit with
+        # the summed index; the automatic stages above never see this list, and
+        # removing the spec restores the automatic topology exactly.  Local
+        # combines collapse regardless of reduce_multi_clusters.
+        local_overrides_raw = _state_dict(state.local_overrides, "local_overrides")
+        local_combine_specs = local_overrides_raw.get("combines", [])
+        local_combine_results: list[LocalCombineResult] = []
+        if isinstance(local_combine_specs, list) and local_combine_specs:
+            units, local_combine_results = apply_local_combines(
+                units=units,
+                combines=[s for s in local_combine_specs if isinstance(s, dict)],
+                delta_theta_mesh_rad=session.delta_theta_rad,
+                sphere_radius=session.sphere_radius,
+                field_span=field_span,
+                build=local_union_to_unit,
+            )
+        local_combined_ids = {r.union_id for r in local_combine_results if r.applied}
+        # Forget designations whose units no longer exist (the automatic
+        # topology moved under them, or a combine consumed them).
+        current_unit_ids = {u.unit_id for u in units}
+        designation = [
+            uid
+            for uid in _state_str_list(state.override_selection, "override_selection")
+            if uid in current_unit_ids
+        ]
+        state.override_selection = designation
 
         # Build VTK geometry for cluster boundary rings
         ring_pts = vtkPoints()
@@ -4306,11 +4410,18 @@ def run_sphere_viewer(
         annihilated_unit_ids: set[str] = set()
         irreducible_unit_ids: set[str] = set()
 
-        if reduce_clusts:
+        if reduce_clusts or local_combined_ids:
             for unit in units:
                 if len(unit.members) <= 1:
                     continue
-                if any(oid in cat_cluster_ids for oid in unit.origin_ids):
+                is_local_combine = unit.unit_id in local_combined_ids
+                if not reduce_clusts and not is_local_combine:
+                    continue
+                # A local combine is the operator's explicit judgement, so the
+                # automatic catastrophe claim-skip does not strand it.
+                if not is_local_combine and any(
+                    oid in cat_cluster_ids for oid in unit.origin_ids
+                ):
                     continue
                 eff = classify_cluster_polarity(
                     cluster=unit.as_cluster,
@@ -4380,7 +4491,11 @@ def run_sphere_viewer(
                         members=unit.members,
                         origin_id=unit.unit_id,
                         origin_label=(
-                            "Saddle Corridor" if unit.is_string else "Micro-Cluster"
+                            "Local Combine"
+                            if unit.morphology == "local_combine"
+                            else (
+                                "Saddle Corridor" if unit.is_string else "Micro-Cluster"
+                            )
                         ),
                         fold_order=fold_order,
                         nudge=cl_nudge if do_nudge else None,
@@ -4429,6 +4544,29 @@ def run_sphere_viewer(
             cl_dict["is_annulled"] = cl_dict["id"] in annihilated_unit_ids
             cl_dict["is_irreducible"] = cl_dict["id"] in irreducible_unit_ids
         state.clusters_list = clusters_ui
+
+        # 5b. Local CP moves — the manual layer applied AFTER the automatic
+        # topology is complete and BEFORE anything downstream reads the CP set.
+        # Micro-clustering, units, rings and the reduction above were computed
+        # from the original Morse positions and never see these moves; the
+        # adjusted copies below are what glyphs, basin centers, launch seeds,
+        # connection pool and basin boundaries receive.
+        local_moves = local_overrides_raw.get("moves", [])
+        if isinstance(local_moves, list) and local_moves:
+            adjusted_raw = apply_raw_cp_moves(
+                morse_res, local_moves, session.sphere_radius
+            )
+            morse_res = adjusted_raw
+            all_raw_cps = (
+                adjusted_raw.minima + adjusted_raw.maxima + adjusted_raw.saddles
+            )
+            effective_cps_ui = apply_effective_cp_moves(
+                effective_cps_ui,
+                local_moves,
+                session.center,
+                session.sphere_radius,
+            )
+            runtime_cps = all_raw_cps
 
         # 6. Populate CP glyph point sets from the (possibly reduced) CP set.
         maxima_pts.Reset()
@@ -4492,10 +4630,14 @@ def run_sphere_viewer(
         sad_actor.SetVisibility(bool(state.show_cps and state.show_saddles))
 
         # 7. Flatten CP list for UI: visible raw CPs first, then effective CPs.
+        moved_raw_ids = set(
+            local_move_map(local_moves) if isinstance(local_moves, list) else {}
+        )
         cps_ui: list[dict[str, Any]] = []
         for cp in all_raw_cps:
             cp_dict = raw_cp_to_ui(cp, session.center)
             cp_dict["is_hidden"] = cp.vertex_id in hidden_vertex_ids
+            cp_dict["moved_locally"] = cp_dict["id_label"] in moved_raw_ids
             cps_ui.append(cp_dict)
         cps_ui.extend(effective_cps_ui)
         state.all_cps_list = sorted(cps_ui, key=lambda x: -x["value"])
@@ -5065,6 +5207,13 @@ def run_sphere_viewer(
             "n_clusters_irreducible": n_clusts_irreducible,
             "n_clusters_bridged": n_bridged,
             "n_neutral_pairs": len(neutral_pairs),
+            "n_local_combines": sum(1 for r in local_combine_results if r.applied),
+            "local_combines": [
+                r.to_dict(session.center) for r in local_combine_results
+            ],
+            "n_local_moves": len(
+                local_move_map(local_moves) if isinstance(local_moves, list) else {}
+            ),
             "n_effective_cps": len(effective_cps_ui),
             "n_raw_cps_hidden": n_raw_hidden,
             "n_nudged": len(nudge_degs) if do_nudge else 0,
@@ -6901,6 +7050,60 @@ def run_sphere_viewer(
             disp_x = norm_x * w
             disp_y = (1.0 - norm_y) * h
 
+            # Armed move: place the pending CP on the atom sphere and consume
+            # the click instead of picking.  The ray runs through the click from
+            # the near to the far clip plane and is intersected with the atom
+            # sphere; the centred-frame hit is stored as a local move override.
+            move_target = _state_str(state.move_target_id, "move_target_id")
+            if move_target:
+                renderer.SetDisplayPoint(disp_x, disp_y, 0.0)
+                renderer.DisplayToWorld()
+                near = renderer.GetWorldPoint()
+                renderer.SetDisplayPoint(disp_x, disp_y, 1.0)
+                renderer.DisplayToWorld()
+                far = renderer.GetWorldPoint()
+                nw = near[3] if near[3] not in (0.0, None) else 1.0
+                fw = far[3] if far[3] not in (0.0, None) else 1.0
+                origin = (near[0] / nw, near[1] / nw, near[2] / nw)
+                far_w = (far[0] / fw, far[1] / fw, far[2] / fw)
+                direction = (
+                    far_w[0] - origin[0],
+                    far_w[1] - origin[1],
+                    far_w[2] - origin[2],
+                )
+                hit = ray_sphere_intersection(
+                    origin, direction, session.center, session.sphere_radius
+                )
+                if hit is not None:
+                    local_hit = rescale_to_sphere(
+                        to_local(hit, session.center), session.sphere_radius
+                    )
+                    current = _state_dict(state.local_overrides, "local_overrides")
+                    moves = [
+                        m
+                        for m in current.get("moves", [])
+                        if isinstance(m, dict) and m.get("target_id") != move_target
+                    ]
+                    moves.append(
+                        {
+                            "target_id": move_target,
+                            "position": [local_hit[0], local_hit[1], local_hit[2]],
+                        }
+                    )
+                    state.local_overrides = {
+                        "combines": list(current.get("combines", [])),
+                        "moves": moves,
+                    }
+                    state.move_target_id = ""
+                    state.override_message = f"Moved {move_target} locally."
+                    update_field()
+                else:
+                    state.override_message = (
+                        "Click missed the atom sphere; move is still armed."
+                    )
+                    request_view_update()
+                return
+
             # Ray-pick in 3D world coordinates
             picker.Pick(disp_x, disp_y, 0, renderer)
             picked_actor = picker.GetActor()
@@ -7271,6 +7474,13 @@ def run_sphere_viewer(
         state.selected_catastrophe = None
         state.selected_basin_center = None
         state.highlighted_cluster_id = None
+        # Local overrides are keyed by ids that index the mesh that produced
+        # them: on a new atom (or a reset) they name unrelated objects, so the
+        # manual layer goes with the analysis it was adjusting.
+        state.local_overrides = {"combines": [], "moves": []}
+        state.override_selection = []
+        state.move_target_id = ""
+        state.override_message = ""
         highlight_actor.SetVisibility(False)
         basin_center_actor.SetVisibility(False)
         wedge_inner_actor.SetVisibility(False)
@@ -7540,6 +7750,11 @@ def run_sphere_viewer(
         # onto the live atom.
         if plan.camera is not None:
             apply_camera(plan.camera)
+
+        # The manual override layer rides on the snapshot: restore it after any
+        # reload (clear_analysis_visuals dropped the previous session's layer)
+        # and before the single rebuild below.
+        state.local_overrides = dict(plan.local_overrides)
 
         update_field()
         # The overlay LAST, after the rebuild: the rebuild re-emits the field's
@@ -8026,6 +8241,120 @@ def run_sphere_viewer(
     @ctrl.add("clear_basin_center_selection")
     def clear_basin_center_selection() -> None:
         select_basin_center(None)
+
+    @ctrl.add("toggle_combine_designation")
+    def toggle_combine_designation(unit_id: str | None = None) -> None:
+        """Toggle a reduction unit in/out of the pending combine set.
+
+        Args:
+            unit_id: Unit id to toggle; defaults to ``selected_cluster['id']``.
+        """
+        target = unit_id
+        if not target and isinstance(state.selected_cluster, dict):
+            target = state.selected_cluster.get("id")
+        if not isinstance(target, str) or not target:
+            return
+        current = _state_str_list(state.override_selection, "override_selection")
+        if target in current:
+            current = [uid for uid in current if uid != target]
+        else:
+            current.append(target)
+        state.override_selection = current
+        state.override_message = ""
+        render_window.Render()
+        request_view_update()
+
+    @ctrl.add("combine_designated_units")
+    def combine_designated_units() -> None:
+        """Combine the designated units into one local ``LC#`` union."""
+        designated = [
+            uid
+            for uid in _state_str_list(state.override_selection, "override_selection")
+            if uid
+        ]
+        if len(designated) < 2:
+            state.override_message = "Designate at least two units to combine."
+            request_view_update()
+            return
+        current = _state_dict(state.local_overrides, "local_overrides")
+        combines = list(current.get("combines", []))
+        next_index = 1
+        for spec in combines:
+            cid = str(spec.get("id", ""))
+            if cid.startswith("LC") and cid[2:].isdigit():
+                next_index = max(next_index, int(cid[2:]) + 1)
+        spec = {"id": f"LC{next_index}", "unit_ids": list(designated)}
+        state.local_overrides = {
+            "combines": combines + [spec],
+            "moves": list(current.get("moves", [])),
+        }
+        state.override_selection = []
+        state.override_message = f"Local combine {spec['id']} created."
+        update_field()
+
+    @ctrl.add("remove_local_combine")
+    def remove_local_combine(combine_id: str) -> None:
+        """Delete one local combine spec and rebuild the automatic topology."""
+        current = _state_dict(state.local_overrides, "local_overrides")
+        remaining = [
+            spec
+            for spec in current.get("combines", [])
+            if isinstance(spec, dict) and spec.get("id") != combine_id
+        ]
+        state.local_overrides = {
+            "combines": remaining,
+            "moves": list(current.get("moves", [])),
+        }
+        state.override_message = f"Local combine {combine_id} removed."
+        update_field()
+
+    @ctrl.add("arm_move_selected_cp")
+    def arm_move_selected_cp() -> None:
+        """Arm click-to-place for the currently selected critical point."""
+        target = ""
+        if isinstance(state.selected_cp, dict):
+            target = str(state.selected_cp.get("id_label", ""))
+        if not target and isinstance(state.selected_basin_center, dict):
+            target = str(state.selected_basin_center.get("id", ""))
+        if not target:
+            state.override_message = "Select a critical point, then click Move."
+            request_view_update()
+            return
+        state.move_target_id = target
+        state.override_message = f"Click the sphere to place {target}."
+        request_view_update()
+
+    @ctrl.add("cancel_move")
+    def cancel_move() -> None:
+        """Disarm the pending click-to-place move."""
+        state.move_target_id = ""
+        state.override_message = ""
+        request_view_update()
+
+    @ctrl.add("remove_local_move")
+    def remove_local_move(target_id: str) -> None:
+        """Delete one local CP move spec and rebuild the topology."""
+        current = _state_dict(state.local_overrides, "local_overrides")
+        remaining = [
+            m
+            for m in current.get("moves", [])
+            if isinstance(m, dict) and m.get("target_id") != target_id
+        ]
+        state.local_overrides = {
+            "combines": list(current.get("combines", [])),
+            "moves": remaining,
+        }
+        state.override_message = f"Local move {target_id} removed."
+        update_field()
+
+    @ctrl.add("clear_local_overrides")
+    def clear_local_overrides() -> None:
+        """Drop every local combine and move and rebuild the automatic topology."""
+        state.local_overrides = {"combines": [], "moves": []}
+        state.override_selection = []
+        state.move_target_id = ""
+        state.override_message = "Local overrides cleared."
+        update_field()
 
     def _rehydrate_ascent_rows() -> list[MaxConnection]:
         """Rebuild the ascent table from its JSON rows.
@@ -9659,6 +9988,17 @@ def run_sphere_viewer(
                                     classes="text-caption font-mono",
                                 )
 
+                        v3.VBtn(
+                            "Designate {{ selected_cluster.id }} for Local Combine",
+                            size="small",
+                            variant="tonal",
+                            color="purple",
+                            classes="mt-2",
+                            click=(
+                                ctrl.toggle_combine_designation,
+                                "[selected_cluster.id]",
+                            ),
+                        )
                         html.Div(
                             "Constituent Critical Points",
                             classes="text-caption font-weight-bold text-medium-emphasis mt-2 mb-1",
@@ -9780,6 +10120,128 @@ def run_sphere_viewer(
                             color="grey",
                             classes="mt-1",
                         )
+
+                # Local Overrides Card: the operator's manual layer beside the
+                # automatic topology.  Local combines fuse designated units into
+                # LC# units; local moves place raw/effective CPs by click.  Both
+                # are recorded in the snapshot's local_overrides section and are
+                # applied after the automatic stages, so removing them restores
+                # the automatic topology exactly.
+                with v3.VCard(
+                    v_if="locator_mode === 'find_basins'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            html.Span("Local Overrides (Manual)")
+                            v3.VChip(
+                                "{{ reduction_stats.n_local_combines || 0 }} combine(s)",
+                                size="x-small",
+                                color="purple",
+                            )
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        html.Div(
+                            "Designate two or more clusters (from the Step 2 "
+                            "table or the Inspector) and combine them into one "
+                            "LC# unit; the result follows the same net-index "
+                            "rule as automatic reduction. Non-neutral results "
+                            "are allowed with a warning. Moves place the "
+                            "selected CP on the clicked point of the sphere.",
+                            classes="text-caption text-medium-emphasis mb-2",
+                        )
+                        with html.Div(
+                            classes="d-flex flex-wrap align-center ga-2 mb-2",
+                        ):
+                            v3.VBtn(
+                                "Designate Selected Cluster",
+                                size="small",
+                                variant="tonal",
+                                color="purple",
+                                click=ctrl.toggle_combine_designation,
+                            )
+                            v3.VBtn(
+                                "Combine Designated ({{ override_selection.length }})",
+                                size="small",
+                                variant="tonal",
+                                color="purple",
+                                disabled=("override_selection.length < 2",),
+                                click=ctrl.combine_designated_units,
+                            )
+                            v3.VBtn(
+                                "Clear All Overrides",
+                                size="small",
+                                variant="text",
+                                click=ctrl.clear_local_overrides,
+                            )
+                        with html.Div(
+                            v_if="override_selection.length > 0",
+                            classes="d-flex flex-wrap ga-1 mb-2",
+                        ):
+                            with v3.VChip(
+                                v_for="uid in override_selection",
+                                key="uid",
+                                size="x-small",
+                                color="purple",
+                                closable=True,
+                                click=(ctrl.toggle_combine_designation, "[uid]"),
+                            ):
+                                html.Span("{{ uid }}")
+                        html.Div(
+                            "{{ override_message }}",
+                            v_if="override_message",
+                            classes="text-caption text-info mb-1",
+                        )
+                        with html.Div(
+                            v_for="spec in reduction_stats.local_combines",
+                            key="spec.id",
+                            classes="text-caption font-mono d-flex justify-space-between align-center mb-1",
+                        ):
+                            html.Span(
+                                "{{ spec.id }} = {{ spec.unit_ids.join(' + ') }} (chi {{ spec.local_euler_index }})"
+                            )
+                            v3.VChip(
+                                "{{ spec.warning ? 'warning' : 'applied' }}",
+                                size="x-small",
+                                color="deep-orange",
+                            )
+                            v3.VBtn(
+                                icon="mdi-close",
+                                size="x-small",
+                                variant="text",
+                                click=(ctrl.remove_local_combine, "[spec.id]"),
+                            )
+                        with html.Div(
+                            v_for="mv in local_overrides.moves",
+                            key="mv.target_id",
+                            classes="text-caption font-mono d-flex justify-space-between align-center mb-1",
+                        ):
+                            html.Span("{{ mv.target_id }} moved")
+                            v3.VBtn(
+                                icon="mdi-close",
+                                size="x-small",
+                                variant="text",
+                                click=(ctrl.remove_local_move, "[mv.target_id]"),
+                            )
+                        with html.Div(
+                            v_if="move_target_id",
+                            classes="d-flex align-center ga-2 mt-1",
+                        ):
+                            v3.VChip(
+                                "Placing {{ move_target_id }} — click the sphere",
+                                size="x-small",
+                                color="amber-darken-2",
+                            )
+                            v3.VBtn(
+                                "Cancel",
+                                size="x-small",
+                                variant="text",
+                                click=ctrl.cancel_move,
+                            )
 
                 # Step 5: Catastrophes (Monkey & Octupolar Saddles) & Boundary Ports Card
                 with v3.VCard(
@@ -12116,6 +12578,25 @@ def run_sphere_viewer(
                                 classes="text-caption font-mono text-medium-emphasis",
                             )
 
+                        with html.Div(classes="d-flex align-center ga-2 mt-2"):
+                            v3.VBtn(
+                                "Move {{ selected_cp.id_label }} (click sphere)",
+                                size="small",
+                                variant="tonal",
+                                color="amber-darken-2",
+                                click=ctrl.arm_move_selected_cp,
+                            )
+                            v3.VChip(
+                                "Moved locally",
+                                size="x-small",
+                                color="purple",
+                                v_if="selected_cp.moved_locally",
+                            )
+                        with html.Div(
+                            v_if="move_target_id",
+                            classes="text-caption text-amber-darken-2 mt-1",
+                        ):
+                            html.Span("Armed: {{ move_target_id }} — click the sphere")
                         with html.Div(v_if="!!selected_cp.members", classes="mt-2"):
                             html.Div(
                                 "Constituent Critical Points",

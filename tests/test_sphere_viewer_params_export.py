@@ -443,15 +443,46 @@ def test_a_version_19_snapshot_loads_the_retired_barrier_key_ignored() -> None:
 
     The v19 snapshot has the barrier slider in ``params.floats``.  The key is
     no longer a control, so the loader ignores it rather than rejecting the
-    file, and the distance-only pairing of v20 applies.
+    file, and the distance-only pairing of v20 applies.  A v19 file also
+    predates ``local_overrides``, so the loader supplies the empty section.
     """
     payload = _export()
     payload["schema_version"] = 19
     payload["params"]["floats"]["neutral_pair_barrier_tol"] = 0.049
+    payload.pop("local_overrides", None)
 
     params = load_params_from_dict(payload)
     assert "neutral_pair_barrier_tol" not in params
     assert params["k_pair"] == pytest.approx(payload["params"]["floats"]["k_pair"])
+    assert params["local_overrides"] == {"combines": [], "moves": []}
+
+
+def test_export_carries_the_local_overrides_section() -> None:
+    """A v20 snapshot writes local_overrides; the loader normalises it back."""
+    payload = _export(
+        local_overrides={
+            "combines": [
+                {"id": "LC1", "unit_ids": ["MC8", "MC26"]},
+                {"id": "LC2", "unit_ids": ["MC1"]},  # invalid: <2 ids
+            ],
+            "moves": [
+                {"target_id": "E-SAD_MC8", "position": [0.0, 0.0, 1.0]},
+                {"target_id": "E-SAD_MC9", "position": ["bad", 0, 0]},  # invalid
+            ],
+        }
+    )
+    assert payload["local_overrides"] == {
+        "combines": [{"id": "LC1", "unit_ids": ["MC8", "MC26"]}],
+        "moves": [{"target_id": "E-SAD_MC8", "position": [0.0, 0.0, 1.0]}],
+    }
+    params = load_params_from_dict(payload)
+    assert params["local_overrides"] == payload["local_overrides"]
+
+
+def test_export_defaults_local_overrides_to_empty() -> None:
+    """A state with no local overrides writes the empty section, not None."""
+    payload = _export()
+    assert payload["local_overrides"] == {"combines": [], "moves": []}
 
 
 def test_legacy_version_loads_with_defaults_for_new_controls() -> None:
@@ -574,6 +605,7 @@ def test_load_sections_passthrough() -> None:
     assert params["context"]["atom_name"] == "C1"
     assert params["derived_metrics"]["launch_stats"]["max_fold_order"] == 2
     assert params["selection"]["selected_cluster_id"] == "MC3"
+    assert params["local_overrides"] == {"combines": [], "moves": []}
 
 
 STAMP = datetime(2026, 12, 5, 15, 33, 50, tzinfo=timezone.utc)

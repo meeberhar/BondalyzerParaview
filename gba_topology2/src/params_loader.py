@@ -61,6 +61,9 @@ class RestorePlan:
             in its own file. A snapshot of an UPLOADED overlay records the bare
             filename the browser reported, which this module cannot resolve; it
             is passed through and the viewer reports that it could not.
+        local_overrides: The manual override layer (``{"combines": [...],
+            "moves": [...]}``) from the snapshot's optional ``local_overrides``
+            section, normalised. Empty when the snapshot predates the section.
     """
 
     plt_path: str | None
@@ -71,6 +74,9 @@ class RestorePlan:
     field_items: list[dict[str, str]] = field(default_factory=list)
     source_path: str | None = None
     overlay_path: str | None = None
+    local_overrides: dict[str, Any] = field(
+        default_factory=lambda: {"combines": [], "moves": []}
+    )
 
     @property
     def requires_reload(self) -> bool:
@@ -201,6 +207,17 @@ def resolve_restore_plan(
     )
     controls.pop("overlay_last_imported_path", None)
 
+    raw_overrides = params.get("local_overrides")
+    local_overrides = (
+        raw_overrides
+        if isinstance(raw_overrides, dict)
+        else {"combines": [], "moves": []}
+    )
+    local_overrides = {
+        "combines": list(local_overrides.get("combines", [])),
+        "moves": list(local_overrides.get("moves", [])),
+    }
+
     return RestorePlan(
         plt_path=target_plt,
         atom_number=target_atom,
@@ -210,6 +227,7 @@ def resolve_restore_plan(
         field_items=field_items,
         source_path=source_path,
         overlay_path=overlay_path,
+        local_overrides=local_overrides,
     )
 
 

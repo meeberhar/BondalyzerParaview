@@ -25,6 +25,9 @@ The snapshot has five top-level sections:
 ``derived_metrics`` / ``selection``
     Diagnostics captured at observation time. These are outputs, never inputs:
     a loader must not feed them back into the pipeline.
+``local_overrides``
+    Optional manual layer (schema v20): local combines and CP position moves.
+    Absent in older files, which means "no overrides".
 
 Everything here is pure and UI-free, so the format can be exercised without a
 browser, a render window or a viewer instance.
@@ -53,6 +56,7 @@ __all__ = [
     "PARAM_CONTROL_KEYS",
     "PARAM_FLOAT_KEYS",
     "PARAM_LEGACY_SCHEMA_VERSIONS",
+    "PARAM_LOCAL_OVERRIDES_SECTION",
     "PARAM_METRIC_KEYS",
     "PARAM_OPTIONAL_STRING_KEYS",
     "PARAM_STRING_KEYS",
@@ -63,11 +67,81 @@ __all__ = [
     "make_arc_gradify_stats",
     "make_ridge_probe_stats",
     "make_trace_connector_stats",
+    "normalize_local_overrides",
     "save_params_to_dict",
     "snapshot_timestamp",
     "timestamp_slug",
     "unique_params_path",
 ]
+
+#: Optional top-level snapshot section carrying the operator's manual
+#: overrides (local combines and CP position moves).  Absent in files saved
+#: before schema v20, which means "no overrides".
+PARAM_LOCAL_OVERRIDES_SECTION = "local_overrides"
+
+
+def normalize_local_overrides(raw: Any) -> dict[str, Any]:
+    """Return a validated, JSON-safe local-overrides section.
+
+    The section is optional and forward-tolerant: anything malformed or absent
+    reads as "no overrides", so a snapshot from before the feature (or a file
+    the operator hand-edited) still loads.  Valid entries are copied shallowly
+    into new dicts so callers cannot mutate a shared default.
+
+    Args:
+        raw: The ``local_overrides`` value from a snapshot, or None.
+
+    Returns:
+        Dict ``{"combines": [...], "moves": [...]}`` with only well-formed
+        entries kept:
+        ``combines`` entries are ``{"id": str, "unit_ids": [str, ...]}`` with
+        at least two ids; ``moves`` entries are ``{"target_id": str,
+        "position": [float, float, float]}``.
+    """
+    combines: list[dict[str, Any]] = []
+    moves: list[dict[str, Any]] = []
+    if not isinstance(raw, dict):
+        return {"combines": combines, "moves": moves}
+
+    raw_combines = raw.get("combines")
+    if isinstance(raw_combines, list):
+        for entry in raw_combines:
+            if not isinstance(entry, dict):
+                continue
+            cid = entry.get("id")
+            unit_ids = entry.get("unit_ids")
+            if not isinstance(cid, str) or not cid:
+                continue
+            if not isinstance(unit_ids, list):
+                continue
+            cleaned = [u for u in unit_ids if isinstance(u, str) and u]
+            if len(cleaned) < 2:
+                continue
+            combines.append({"id": cid, "unit_ids": cleaned})
+
+    raw_moves = raw.get("moves")
+    if isinstance(raw_moves, list):
+        for entry in raw_moves:
+            if not isinstance(entry, dict):
+                continue
+            target = entry.get("target_id")
+            pos = entry.get("position")
+            if not isinstance(target, str) or not target:
+                continue
+            if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+                continue
+            coords: list[float] = []
+            ok = True
+            for c in pos:
+                if isinstance(c, bool) or not isinstance(c, (int, float)):
+                    ok = False
+                    break
+                coords.append(float(c))
+            if not ok:
+                continue
+            moves.append({"target_id": target, "position": coords})
+
+    return {"combines": combines, "moves": moves}
 
 
 # Canonical baseline for every interactive control in the viewer. Consumed
@@ -1038,7 +1112,7 @@ def save_params_to_dict(
     Returns:
         Schema-versioned export dict with keys: schema_version, tool,
         timestamp_utc, params (bools/floats/strings), context, camera,
-        derived_metrics, selection.
+        derived_metrics, selection, local_overrides.
 
     Raises:
         KeyError: If a control key is missing from the state object.
@@ -1125,6 +1199,8 @@ def save_params_to_dict(
                 "A camera snapshot requires the nucleus it was captured around"
             )
         payload[PARAM_CAMERA_SECTION] = camera_section_to_dict(camera, camera_center)
+    raw_overrides = getattr(state_like, PARAM_LOCAL_OVERRIDES_SECTION, None)
+    payload[PARAM_LOCAL_OVERRIDES_SECTION] = normalize_local_overrides(raw_overrides)
     return payload
 
 
@@ -1145,7 +1221,9 @@ def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
 
     Returns:
         Dict with the flat control params, plus "context",
-        "derived_metrics", "selection" and "camera" passthrough sections.
+        "derived_metrics", "selection", "camera" and "local_overrides"
+        passthrough sections (``local_overrides`` is always normalised to a
+        dict with ``combines``/``moves`` lists).
 
     Raises:
         ValueError: If schema_version is missing, unsupported, or a legacy
@@ -1203,4 +1281,7 @@ def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
         value = payload.get(section)
         if isinstance(value, dict):
             result[section] = value
+    result[PARAM_LOCAL_OVERRIDES_SECTION] = normalize_local_overrides(
+        payload.get(PARAM_LOCAL_OVERRIDES_SECTION)
+    )
     return result

@@ -283,8 +283,16 @@ class TestRunStages:
             # include a claimed origin, and before ports/reduction so the
             # annihilated unit is visible to Step 6.
             "neutral_pairs",
+            # Local combines are the operator's manual layer: they fuse
+            # designated units into LC# unions and must run after the automatic
+            # units/neutral pairing, before Step 6 consumes the unit list.
+            "local_overrides",
             "ports",
             "reduction",
+            # Local CP moves are applied to copies AFTER automatic reduction,
+            # before the basin-boundary consumers (basins, launch, connect),
+            # so the automatic clustering/units never see a manual position.
+            "local_moves",
             "basins",
             "launch",
             "connect",
@@ -365,6 +373,90 @@ class TestRunStages:
         names = [name for name, _ in STAGES]
         assert names.index("neutral_pairs") > names.index("catastrophes")
         assert names.index("neutral_pairs") < names.index("reduction")
+
+    def test_local_overrides_stage_is_off_by_default(self) -> None:
+        """With no override specs the stage reports nothing and leaves units alone."""
+        ctx = _make_ctx(k_pitch=0.5)
+        by_name = dict(run_stages(ctx, stop_after="local_overrides"))
+        assert by_name["local_overrides"] == {"n_local_combines": 0, "combines": []}
+        assert ctx.local_combines == []
+        assert len(ctx.units) == 6
+
+    def test_local_combine_stage_fuses_designated_units(self) -> None:
+        """A local combine replaces the designated units with one LC# union."""
+        ctx = _make_ctx(k_pitch=0.5)
+        ctx.local_overrides = {
+            "combines": [{"id": "LC1", "unit_ids": ["MC1", "MC3"]}],
+            "moves": [],
+        }
+        by_name = dict(run_stages(ctx, stop_after="local_overrides"))
+        assert by_name["local_overrides"]["n_local_combines"] == 1
+        assert [u.unit_id for u in ctx.units] == [
+            "LC1",
+            "MC2",
+            "MC4",
+            "MC5",
+            "MC6",
+        ]
+        assert ctx.units[0].local_euler_index == 2
+        # The spec is reported with its warning because chi = +2.
+        spec = by_name["local_overrides"]["combines"][0]
+        assert spec["applied"] is True
+        assert "net index +2" in spec["warning"]
+
+    def test_local_combine_collapses_without_reduce_multi_clusters(self) -> None:
+        """A local combine is the operator's judgement, so it collapses regardless."""
+        ctx = _make_ctx(k_pitch=0.5)
+        ctx.local_overrides = {
+            "combines": [{"id": "LC1", "unit_ids": ["MC1", "MC3"]}],
+            "moves": [],
+        }
+        by_name = dict(run_stages(ctx, stop_after="reduction"))
+        assert by_name["reduction"]["n_local_combines"] == 1
+        assert by_name["reduction"]["n_clusters_irreducible"] == 1
+        assert ctx.units[0].unit_id == "LC1"
+
+    def test_local_raw_move_reaches_basin_centers(self) -> None:
+        """A raw-CP move is applied after reduction and reaches basin centers."""
+        ctx = _make_ctx(k_pitch=0.5)
+        ctx.local_overrides = {
+            "combines": [],
+            "moves": [{"target_id": "MAX_0", "position": [0.0, 0.0, 1.0]}],
+        }
+        run_stages(ctx, stop_after="basins")
+        max_zero = next(b for b in ctx.basin_centers if b.center_id == "MAX_0")
+        assert max_zero.position == pytest.approx((0.0, 0.0, 1.0))
+
+    def test_local_move_does_not_change_automatic_units(self) -> None:
+        """A move is applied after reduction, so automatic units are untouched."""
+        ctx = _make_ctx(k_pitch=0.5)
+        run_stages(ctx, stop_after="reduction")
+        auto_units = [(u.unit_id, u.centroid) for u in ctx.units]
+
+        ctx2 = _make_ctx(k_pitch=0.5)
+        ctx2.local_overrides = {
+            "combines": [],
+            "moves": [{"target_id": "MAX_0", "position": [0.0, 0.0, 1.0]}],
+        }
+        run_stages(ctx2, stop_after="local_moves")
+        assert [(u.unit_id, u.centroid) for u in ctx2.units] == auto_units
+
+    def test_local_effective_move_changes_displayed_position(self) -> None:
+        """A move on an effective CP changes its position after automatic reduction."""
+        ctx = _make_ctx(k_pitch=0.5)
+        ctx.local_overrides = {
+            "combines": [{"id": "LC1", "unit_ids": ["MC1", "MC3", "MC5"]}],
+            "moves": [{"target_id": "E-MIN_LC1", "position": [0.0, 0.0, 1.0]}],
+        }
+        by_name = dict(run_stages(ctx, stop_after="local_moves"))
+        assert ctx.effective_cps
+        eff = next(e for e in ctx.effective_cps if e["id_label"] == "E-MIN_LC1")
+        assert eff["type"] == "E-MIN"
+        assert eff["moved_locally"] is True
+        assert eff["position"] == pytest.approx([0.0, 0.0, 1.0])
+        assert by_name["reduction"]["n_local_combines"] == 1
+        assert by_name["reduction"]["n_local_moves"] == 1
+        assert by_name["local_moves"]["n_local_moves"] == 1
 
     def test_connect_stage_populates_connection_table(self) -> None:
         """The connect stage runs last and fills the Step 3 context fields.

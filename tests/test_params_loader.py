@@ -320,6 +320,37 @@ def test_plan_without_a_camera_has_none() -> None:
     assert plan.camera is None
 
 
+def test_plan_carries_the_local_overrides_section() -> None:
+    """The manual override layer rides through the restore plan."""
+    overrides = {
+        "combines": [{"id": "LC1", "unit_ids": ["MC1", "MC2"]}],
+        "moves": [{"target_id": "E-SAD_MC8", "position": [0.0, 0.0, 1.0]}],
+    }
+    payload = _export(local_overrides=overrides)
+    params = load_params_from_dict(payload)
+    plan = resolve_restore_plan(
+        params,
+        current_plt_path=os.path.abspath(PLT),
+        current_atom_number=1,
+    )
+
+    assert plan.local_overrides == overrides
+
+
+def test_plan_without_local_overrides_has_the_empty_section() -> None:
+    """A snapshot predating the section resolves to no overrides."""
+    payload = _export()
+    payload.pop("local_overrides", None)
+    params = load_params_from_dict(payload)
+    plan = resolve_restore_plan(
+        params,
+        current_plt_path=os.path.abspath(PLT),
+        current_atom_number=1,
+    )
+
+    assert plan.local_overrides == {"combines": [], "moves": []}
+
+
 def test_plan_camera_can_be_rebased_onto_the_live_atom() -> None:
     """The plan's camera can be moved onto a different nucleus."""
     payload = _export(camera=CAMERA, camera_center=CENTER)

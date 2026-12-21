@@ -10325,3 +10325,57 @@ Effect on CH3Cl `CH3Cl_atom5_20261221T221645Z_params.json` at `k_pair = 5.75`
 (barrier ignored): 3 pairs form — MC8+MC26, MC30+MC39, MC27+MC38 — instead of 2.
 At `k_pair = 2.5`: 2 pairs.  A v19 replay therefore legitimately drifts in
 `reduction_stats.n_neutral_pairs`, which is the intended change.
+
+## 2026-12-21 — local overrides: manual combine and CP position moves (schema v20)
+
+The automatic topology is a global description of the field. The operator also
+needs a per-object manual layer, kept independent of the automatic stages and
+persisted in the params snapshot:
+
+* **Local combines** (``local_override.py``, ``apply_local_combines``): designate
+  two or more current units (``MC#``, ``MS#``, ``NP#`` or an earlier ``LC#``) and
+  fuse them into one synthetic ``LC#`` unit carrying the summed Euler index.
+  The union uses the same shared union geometry as the neutral pair
+  (``neutral_pair.union_geometry`` / ``union_spatial_diameter``) and goes through
+  the same ``effective_reduction_decision`` rule: ``chi = 0`` annihilates,
+  ``chi = -1`` -> E-SAD, ``chi = +1`` -> E-MAX/E-MIN, ``chi >= +2`` irreducible.
+  Non-neutral results are allowed and carry a warning sentence. A local combine
+  collapses regardless of ``reduce_multi_clusters`` (the operator's judgment),
+  and later specs may chain on earlier ``LC#`` units.
+* **Local CP moves** (``apply_raw_cp_moves``, ``apply_effective_cp_moves``):
+  place a raw (``SAD_561``) or effective (``E-SAD_MC8``) CP at a clicked point on
+  the atom sphere. Moves are applied AFTER the automatic reduction to copies:
+  the automatic micro-clustering, units, rings and counts never see a manual
+  position (raw moves use ``dataclasses.replace`` on the frozen
+  ``CriticalPoint``), while glyphs, basin centers, launch seeds, connection pool
+  and basin-boundary functions consume the adjusted set - the final adjusted
+  topology IS the topology passed to the basin returns.
+
+**Viewer wiring.** Step 3c (``apply_local_combines``) runs after neutral pairing
+and before Step 6; Step 5b applies moves to copies after reduction and before
+glyph/UI/basin extraction. Step 6 collapses local-combine units even with
+``reduce_multi_clusters`` off and labels them ``Local Combine``. ``on_scene_click``
+intersects the click ray with the atom sphere (``ray_sphere_intersection``) when
+a move is armed. New ``@ctrl`` actions: ``toggle_combine_designation``,
+``combine_designated_units``, ``remove_local_combine``, ``arm_move_selected_cp``,
+``cancel_move``, ``remove_local_move``, ``clear_local_overrides``. New local
+card plus inspector buttons; moved CPs show the "Moved locally" chip;
+``clear_analysis_visuals`` (atom switch / reset) drops the layer.
+
+**Persistence.** Top-level ``local_overrides`` section
+(``{"combines": [{"id","unit_ids"}], "moves": [{"target_id","position"}]}``),
+centred-frame positions, normalised by ``params_schema.normalize_local_overrides``;
+schema v20 (v19 legacy has no section -> empty). ``RestorePlan.local_overrides``
+carries it through ``resolve_restore_plan`` and ``apply_restore_plan``.
+``diagnose_params.py`` honours the section: ``local_overrides`` stage after
+``neutral_pairs`` (combines) and ``local_moves`` stage after ``reduction`` (moves
+on copies, before basins/launch/connect), plus ``reduction_stats`` keys
+``n_local_combines``/``local_combines``/``n_local_moves`` and dump sections.
+
+**Validation.** ``tests/test_local_override.py`` (18 cases: neutral/non-neutral
+combine, multiplicity sum, missing/one-id refusal, chaining, ring encloses
+members, raw/effective moves, rescale, ray-sphere hit/miss); diagnose tests
+(stage order, off-by-default, local combine collapse, automatic units unchanged
+by a move, raw/effective moves reach basin centers / effective positions); schema
+round-trip and v19 legacy; loader plan passthrough. ruff/mypy clean on the gated
+trees.

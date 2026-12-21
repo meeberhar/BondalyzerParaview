@@ -13,8 +13,10 @@ Stages (viewer order, --only stops after the named one, inclusive):
     units         build_reduction_units (Step 4 corridor bridging)
     catastrophes  classify_catastrophes (Step 5)
     neutral_pairs apply_neutral_pairs (Step 4b neutral-pair annihilation)
+    local_overrides apply_local_combines (Step 3c local combines, LC#)
     ports         profile_boundary_loop (+ perfect/reposition)
     reduction     Step 6 effective-CP reduction + harmonic nudge
+    local_moves   apply_raw_cp_moves / apply_effective_cp_moves (Step 5b)
     basins        extract_basin_centers
     launch        expand_excision_seed (excision-boundary launch seeds)
     connect       connect_seed_to_maxima (Step 3 ascent-branch first-hit), then the
@@ -144,6 +146,13 @@ from gba_topology2.src.harmonic_nudge import (
     perfect_boundary_ports,
     reposition_ports_on_ring,
 )
+from gba_topology2.src.local_override import (
+    LocalCombineResult,
+    apply_effective_cp_moves,
+    apply_local_combines,
+    apply_raw_cp_moves,
+    local_move_map,
+)
 from gba_topology2.src.max_connection import (
     ConnectionTarget,
     DiscGeometry,
@@ -192,6 +201,7 @@ from gba_topology2.src.sphere_viewer import (
     extract_atom_sphere_mesh,
     fusable_catastrophes,
     load_params_from_dict,
+    local_union_to_unit,
     make_arc_gradify_stats,
     make_ridge_probe_stats,
     make_trace_connector_stats,
@@ -242,6 +252,10 @@ class RunContext:
         bridge_gate: Per-component elongation-gate outcome.
         units: Reduction units (cluster or bridged corridor).
         n_bridged: Clusters folded into a corridor.
+        local_overrides: The snapshot's manual override layer
+            (``{"combines": [...], "moves": [...]}``); empty when absent.
+        local_combines: Outcome of each local-combine spec, set by the
+            local_overrides stage.
         catastrophes: Detected catastrophe constellations.
         catastrophes_ui: Viewer-shaped catastrophe dicts.
         n_ports_perfected: Ports re-placed by the perfect-angles toggle.
@@ -284,6 +298,10 @@ class RunContext:
     units: list[ReductionUnit] = field(default_factory=list)
     n_bridged: int = 0
     neutral_pairs: list[NeutralPair] = field(default_factory=list)
+    local_overrides: dict[str, Any] = field(
+        default_factory=lambda: {"combines": [], "moves": []}
+    )
+    local_combines: list[LocalCombineResult] = field(default_factory=list)
     catastrophes: list[EffectiveCatastrophe] = field(default_factory=list)
     catastrophes_ui: list[dict[str, Any]] = field(default_factory=list)
     n_ports_perfected: int = 0
@@ -663,6 +681,42 @@ def stage_neutral_pairs(ctx: RunContext) -> dict[str, Any]:
     }
 
 
+def stage_local_overrides(ctx: RunContext) -> dict[str, Any]:
+    """Apply the operator's local-combine specs to the reduction units.
+
+    Mirrors the viewer's Step 3c: a local combine fuses two or more current
+    units into one ``LC#`` union carrying the summed Euler index.  The
+    automatic stages above never see this list, so removing the spec restores
+    the automatic topology exactly.  Local combines collapse regardless of
+    ``reduce_multi_clusters``.
+
+    Args:
+        ctx: Run context with the ``units`` stage run.
+
+    Returns:
+        Summary of the local-combine specs applied.
+    """
+    combines = ctx.local_overrides.get("combines", [])
+    if not ctx.units or not isinstance(combines, list) or not combines:
+        ctx.local_combines = []
+        return {"n_local_combines": 0, "combines": []}
+
+    field_span = float(np.ptp(ctx.f_vals)) if len(ctx.f_vals) > 0 else 1.0
+    ctx.units, ctx.local_combines = apply_local_combines(
+        units=ctx.units,
+        combines=[s for s in combines if isinstance(s, dict)],
+        delta_theta_mesh_rad=ctx.delta_theta_rad,
+        sphere_radius=ctx.sphere_radius,
+        field_span=field_span,
+        build=local_union_to_unit,
+    )
+    applied = [r for r in ctx.local_combines if r.applied]
+    return {
+        "n_local_combines": len(applied),
+        "combines": [r.to_dict(ctx.center) for r in ctx.local_combines],
+    }
+
+
 def stage_ports(ctx: RunContext) -> dict[str, Any]:
     """Profile every catastrophe excision boundary and count its ports."""
     do_perfect = bool(_p(ctx, "perfect_port_angles"))
@@ -792,12 +846,18 @@ def stage_reduction(ctx: RunContext) -> dict[str, Any]:
     claimed = catastrophe_claimed_cluster_ids(ctx.catastrophes, reduce_cats)
     annihilated: set[str] = set()
     irreducible: set[str] = set()
+    local_combined_ids = {r.union_id for r in ctx.local_combines if r.applied}
 
-    if reduce_clusts:
+    if reduce_clusts or local_combined_ids:
         for unit in ctx.units:
             if len(unit.members) <= 1:
                 continue
-            if any(oid in claimed for oid in unit.origin_ids):
+            is_local_combine = unit.unit_id in local_combined_ids
+            if not reduce_clusts and not is_local_combine:
+                continue
+            # A local combine is the operator's explicit judgement, so the
+            # automatic catastrophe claim-skip does not strand it.
+            if not is_local_combine and any(oid in claimed for oid in unit.origin_ids):
                 continue
             eff = classify_cluster_polarity(
                 cluster=unit.as_cluster,
@@ -853,7 +913,9 @@ def stage_reduction(ctx: RunContext) -> dict[str, Any]:
                     members=unit.members,
                     origin_id=unit.unit_id,
                     origin_label=(
-                        "Saddle Corridor" if unit.is_string else "Micro-Cluster"
+                        "Local Combine"
+                        if unit.morphology == "local_combine"
+                        else ("Saddle Corridor" if unit.is_string else "Micro-Cluster")
                     ),
                     fold_order=fold_order,
                     nudge=cl_nudge if do_nudge else None,
@@ -905,6 +967,15 @@ def stage_reduction(ctx: RunContext) -> dict[str, Any]:
         "n_clusters_irreducible": n_irred,
         "n_clusters_bridged": ctx.n_bridged,
         "n_neutral_pairs": len(ctx.neutral_pairs),
+        "n_local_combines": len(local_combined_ids),
+        "local_combines": [r.to_dict(ctx.center) for r in ctx.local_combines],
+        "n_local_moves": len(
+            local_move_map(
+                ctx.local_overrides.get("moves", [])
+                if isinstance(ctx.local_overrides.get("moves", []), list)
+                else []
+            )
+        ),
         "n_effective_cps": len(effs),
         "n_raw_cps_hidden": len(hidden),
         "n_nudged": len(nudge_degs) if do_nudge else 0,
@@ -939,6 +1010,33 @@ def stage_reduction(ctx: RunContext) -> dict[str, Any]:
         for u in ctx.units
     ]
     return {**ctx.reduction_stats, "display_counts": dict(ctx.display_counts)}
+
+
+def stage_local_moves(ctx: RunContext) -> dict[str, Any]:
+    """Apply local CP position moves to copies AFTER automatic reduction.
+
+    Mirrors the viewer's Step 5b: the automatic clustering, units and reduction
+    were computed from the original Morse positions and never see a manual
+    move; the adjusted copies set here are what the boundary stages (basin
+    centers, launch seeds, connection pool) receive.  Raw moves are applied
+    with ``dataclasses.replace`` so the original frozen CPs stay untouched.
+
+    Args:
+        ctx: Run context with the ``reduction`` stage run.
+
+    Returns:
+        Summary of the local moves applied.
+    """
+    moves = ctx.local_overrides.get("moves", [])
+    if not isinstance(moves, list) or not moves:
+        return {"n_local_moves": 0}
+    morse = ctx.require_morse()
+    ctx.morse = apply_raw_cp_moves(morse, moves, ctx.sphere_radius)
+    ctx.raw_cps = ctx.morse.minima + ctx.morse.maxima + ctx.morse.saddles
+    ctx.effective_cps = apply_effective_cp_moves(
+        ctx.effective_cps, moves, ctx.center, ctx.sphere_radius
+    )
+    return {"n_local_moves": len(local_move_map(moves))}
 
 
 def stage_basins(ctx: RunContext) -> dict[str, Any]:
@@ -1859,8 +1957,10 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("units", stage_units),
     ("catastrophes", stage_catastrophes),
     ("neutral_pairs", stage_neutral_pairs),
+    ("local_overrides", stage_local_overrides),
     ("ports", stage_ports),
     ("reduction", stage_reduction),
+    ("local_moves", stage_local_moves),
     ("basins", stage_basins),
     ("launch", stage_launch),
     ("connect", stage_connect),
@@ -1982,6 +2082,7 @@ def build_context(
     atom_num: int | None,
     field_name: str | None,
     selection: dict[str, Any] | None = None,
+    local_overrides: dict[str, Any] | None = None,
 ) -> RunContext:
     """Load the mesh described by the params file and prepare the pipeline.
 
@@ -1994,6 +2095,8 @@ def build_context(
             scope, and the ridge probe measures the arcs ON SCREEN, so the probe
             stage cannot reproduce a saved counter without it. A pre-v8 snapshot
             records the basin end only; a pre-v7 one records no saddle end at all.
+        local_overrides: The snapshot's optional ``local_overrides`` section
+            (manual combines and CP position moves). Absent means empty.
 
     Returns:
         A RunContext ready for ``run_stages``.
@@ -2092,6 +2195,11 @@ def build_context(
         locator=make_kdtree_nearest_finder(sphere_poly),
         probe_basin_id=_scope_id(selection, "selected_basin_center_id"),
         probe_saddle_id=_scope_id(selection, "selected_saddle_id"),
+        local_overrides=(
+            local_overrides
+            if isinstance(local_overrides, dict)
+            else {"combines": [], "moves": []}
+        ),
         all_field_arrays=all_field_arrays,
         atom_name=str(atom_info.get("atom_name", "")),
         field_items=[
@@ -2238,6 +2346,8 @@ def dump_results(ctx: RunContext, path: str) -> None:
         ],
         "bridge_gate": ctx.bridge_gate,
         "neutral_pairs": [pair.to_dict(ctx.center) for pair in ctx.neutral_pairs],
+        "local_overrides": ctx.local_overrides,
+        "local_combines": [r.to_dict(ctx.center) for r in ctx.local_combines],
         "catastrophes": ctx.catastrophes_ui,
         "effective_cps": ctx.effective_cps,
         "basin_centers": [
@@ -2436,6 +2546,7 @@ def main() -> int:
         atom_num=args.atom,
         field_name=args.field,
         selection=payload.get("selection"),
+        local_overrides=params.get("local_overrides"),
     )
     ctx.probe_all = bool(args.probe_all)
     if not args.quiet:
