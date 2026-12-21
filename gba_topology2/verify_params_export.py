@@ -80,6 +80,7 @@ values["reduction_stats"] = {
     "n_clusters_annihilated": 0,
     "n_clusters_irreducible": 0,
     "n_clusters_bridged": 0,
+    "n_neutral_pairs": 0,
     "n_effective_cps": 0,
     "n_raw_cps_hidden": 0,
     "n_nudged": 0,

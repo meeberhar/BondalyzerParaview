@@ -279,6 +279,10 @@ class TestRunStages:
             "bridge",
             "units",
             "catastrophes",
+            # Neutral pairing runs after catastrophe claims so a pair can never
+            # include a claimed origin, and before ports/reduction so the
+            # annihilated unit is visible to Step 6.
+            "neutral_pairs",
             "ports",
             "reduction",
             "basins",
@@ -343,6 +347,24 @@ class TestRunStages:
         assert by_name["reduction"]["display_counts"]["euler"] == 2
         assert by_name["basins"]["n_basin_centers"] == 4
         assert by_name["launch"]["n_saddles_seeded"] == 2
+
+    def test_neutral_pairs_stage_is_off_by_default(self) -> None:
+        """The stage reports zero pairs and leaves the units untouched when off."""
+        ctx = _make_ctx()
+        results = run_stages(ctx, stop_after="neutral_pairs")
+        by_name = dict(results)
+        assert by_name["neutral_pairs"]["n_neutral_pairs"] == 0
+        assert ctx.neutral_pairs == []
+        # The reduction stage reports the same count in its stats block.
+        ctx2 = _make_ctx()
+        by_name2 = dict(run_stages(ctx2, stop_after="reduction"))
+        assert by_name2["reduction"]["n_neutral_pairs"] == 0
+
+    def test_neutral_pairs_stage_runs_after_catastrophes(self) -> None:
+        """The stage must see the catastrophe claims, so it follows them."""
+        names = [name for name, _ in STAGES]
+        assert names.index("neutral_pairs") > names.index("catastrophes")
+        assert names.index("neutral_pairs") < names.index("reduction")
 
     def test_connect_stage_populates_connection_table(self) -> None:
         """The connect stage runs last and fills the Step 3 context fields.

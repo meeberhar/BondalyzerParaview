@@ -10228,3 +10228,60 @@ tests: `TestIsCondensedField` (aliases vs densities) and `TestSolidAngleField`
 identically valued density field is area-weighted) in
 `tests/test_basin_integration.py`.  Full suite 1992 passed / 5 skipped; ruff and
 mypy clean.
+
+## 2026-12-21 — Neutral-pair annihilation: a proximity rule beside corridor bridging
+
+**Symptom.** On `CH3Cl_atom5_20261221T194623Z_params.json` two index-0 pairs
+refused to combine: `MAX_410` (MC26) with the effective saddle `E-SAD_MC8`
+(`min_562`, `sad_561`, `sad_563`), and `MAX_4013` (MC30) with `SAD_4011`
+(MC39).  Raising `k_bridge` until they merged chained them into `E-MIN_MS2`
+and destroyed unrelated CPs, so the parameter was not the problem.
+
+**Why bridging cannot do it.** Corridor bridging (`string_aggregator`) is a
+*shape* rule: it joins collinear, elongated fragments whose uncovered tip-to-tip
+gap is within `k_bridge` and whose **pooled** tangent-plane aspect ratio reaches
+the corridor threshold.  A compact extremum beside a compact saddle cluster is
+not a corridor, and a two-cluster component is degenerate for the pooled PCA
+gate — `diagnose_params.py --only bridge` rejects both pairs with
+`pooled AR 1.217, chi 0` and `degenerate 2-point, chi 0`.  Widening the radius
+only adds more clusters to the same rejected component.
+
+**Fix.** A new stage, `gba_topology2/src/neutral_pair.py`, pairs nearby
+opposite-index standalone units on a *proximity + index + barrier* rule:
+
+- only single-origin, non-string units (`abs(chi) == 1`) are eligible, so a
+  bridged `MS` corridor is never split or consumed;
+- centroids within `k_pair * delta_theta` (default `k_pair = 2.5`);
+- the scalar range across both units at most `barrier_tol * ptp(field)`
+  (default `neutral_pair_barrier_tol = 0.005`);
+- greedy disjoint matching by increasing separation, then barrier;
+- origins claimed by a fused catastrophe are excluded, so a pair cannot be
+  stranded by Step 6's claim-skip rule.
+
+The pair is emitted as a `ReductionUnit` with `chi = 0`, so the existing Step 6
+`effective_reduction_decision` annihilates it through `E-NONE` — members hidden,
+ring kept in the annulment style.  No new reduction path was added.
+
+**Ordering.** The stage runs after `classify_catastrophes` (it needs the claim
+set) and before the ports/reduction stages, in both the viewer (Step 3b) and
+`diagnose_params.py` (`neutral_pairs`, between `catastrophes` and `ports`).
+
+**Controls.** `reduce_neutral_pairs` (default off), `k_pair`, and
+`neutral_pair_barrier_tol`; schema bumped 18 -> 19 with 18 added to
+`PARAM_LEGACY_SCHEMA_VERSIONS`, so a v18 snapshot loads with the stage off.
+`reduction_stats.n_neutral_pairs` reports the count.
+
+**Validation.** `diagnose_params.py --only reduction --set
+reduce_neutral_pairs=true` on the CH3Cl snapshot forms `NP1 = MC30 + MC39`
+(separation 4.058 deg, relative barrier 7.94e-6), annihilating 2 units instead
+of 1: display counts maxima 8 -> 7, saddles 13 -> 12, euler 2, valid.  The
+`MC26`/`MC8` pair is correctly left alone at the default barrier (relative
+barrier ~0.146, far above 0.005) — it is a genuine high-relief extremum, not a
+neutral pair.
+
+tests: new `tests/test_neutral_pair.py` (18 cases: index/separation/barrier
+gates, corridor and claim exclusion, disjoint greedy matching, ring geometry,
+viewer wrapper); `tests/test_diagnose_params.py` stage order and off-by-default;
+`tests/test_sphere_viewer_params_export.py` v18 legacy load;
+`tests/test_sphere_viewer_reduction.py` baseline defaults.  ruff and mypy clean
+on the gated trees.

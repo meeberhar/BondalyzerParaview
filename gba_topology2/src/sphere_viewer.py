@@ -272,6 +272,7 @@ from gba_topology2.src.molecule_inset import (
 )
 from gba_topology2.src.molecule_model import Molecule, read_molecule
 from gba_topology2.src.morse_detector import CriticalPoint, compute_discrete_morse_cps
+from gba_topology2.src.neutral_pair import NeutralPair, find_neutral_pairs
 from gba_topology2.src.params_loader import RestorePlan, resolve_restore_plan
 from gba_topology2.src.params_schema import (
     DEFAULT_UI_STATE,
@@ -328,6 +329,7 @@ __all__ = [
     "PARAM_STRING_KEYS",
     "VUE3_THEME_CONFIG",
     "ReductionUnit",
+    "apply_neutral_pairs",
     "basin_center_id_for_cluster",
     "basin_center_id_for_cp",
     "build_reduction_units",
@@ -1777,6 +1779,104 @@ def build_reduction_units(
     order = {cl.cluster_id: i for i, cl in enumerate(clusters)}
     units.sort(key=lambda u: (-len(u.members), min(order[o] for o in u.origin_ids)))
     return units, n_bridged
+
+
+def neutral_pair_to_unit(pair: NeutralPair) -> ReductionUnit:
+    """Wrap a neutral pair as a reduction unit.
+
+    Args:
+        pair: The neutral pair produced by :func:`find_neutral_pairs`.
+
+    Returns:
+        A ReductionUnit carrying the pair's summed (zero) index.
+    """
+    return ReductionUnit(
+        unit_id=pair.pair_id,
+        origin_ids=pair.origin_ids,
+        members=list(pair.members),
+        centroid=pair.centroid,
+        centroid_unit=pair.centroid_unit,
+        local_euler_index=pair.local_euler_index,
+        n_maxima=pair.n_maxima,
+        n_minima=pair.n_minima,
+        n_saddles=pair.n_saddles,
+        total_saddle_index=pair.total_saddle_index,
+        boundary_ring=list(pair.boundary_ring),
+        is_string=False,
+        morphology="neutral_pair",
+        aspect_ratio=1.0,
+        spatial_diameter=_unit_spatial_diameter(pair.members, pair.centroid),
+        as_cluster=pair.as_cluster,
+    )
+
+
+def apply_neutral_pairs(
+    units: list[ReductionUnit],
+    delta_theta_mesh_rad: float,
+    field_span: float,
+    k_pair: float,
+    barrier_tol: float,
+    excluded_origin_ids: Iterable[str] = (),
+    sphere_radius: float = 1.0,
+) -> tuple[list[ReductionUnit], list[NeutralPair]]:
+    """Replace eligible single-cluster units with neutral-pair units.
+
+    Bridging runs first and owns every ``MS`` corridor; this stage only sees
+    the standalone units bridging left behind.  A pair is formed when two
+    single-origin units have opposite net index, centroids within
+    ``k_pair * delta_theta`` and a scalar range across both units at most
+    ``barrier_tol * field_span``.  The pair carries ``chi = 0`` so Step 6
+    annihilates it through ``effective_reduction_decision``.
+
+    Args:
+        units: Post-bridge reduction units.
+        delta_theta_mesh_rad: Mesh pitch in radians.
+        field_span: Scalar field span ``ptp(f)``.
+        k_pair: Maximum centroid separation in mesh-pitch units.
+        barrier_tol: Maximum relative scalar range across the pair.
+        excluded_origin_ids: Cluster IDs owned by another reduction stage.
+        sphere_radius: Sphere radius R.
+
+    Returns:
+        Tuple of (units with neutral pairs substituted, the pairs found).
+    """
+    pairs = find_neutral_pairs(
+        units=units,
+        delta_theta_mesh_rad=delta_theta_mesh_rad,
+        field_span=field_span,
+        k_pair=k_pair,
+        barrier_tol=barrier_tol,
+        excluded_origin_ids=excluded_origin_ids,
+        sphere_radius=sphere_radius,
+    )
+    if not pairs:
+        return list(units), []
+
+    pair_by_unit: dict[str, NeutralPair] = {}
+    for pair in pairs:
+        pair_by_unit[pair.unit_a_id] = pair
+        pair_by_unit[pair.unit_b_id] = pair
+
+    order = {u.unit_id: i for i, u in enumerate(units)}
+    result: list[ReductionUnit] = []
+    emitted: set[str] = set()
+    for unit in units:
+        matched = pair_by_unit.get(unit.unit_id)
+        if matched is None:
+            result.append(unit)
+            continue
+        if matched.pair_id in emitted:
+            continue
+        emitted.add(matched.pair_id)
+        result.append(neutral_pair_to_unit(matched))
+
+    result.sort(
+        key=lambda u: (
+            -len(u.members),
+            min(order.get(oid, len(order)) for oid in u.origin_ids),
+        )
+    )
+    return result, pairs
 
 
 def raw_cp_to_ui(
@@ -3457,6 +3557,7 @@ def run_sphere_viewer(
         "n_clusters_annihilated": 0,
         "n_clusters_irreducible": 0,
         "n_clusters_bridged": 0,
+        "n_neutral_pairs": 0,
         "n_effective_cps": 0,
         "n_raw_cps_hidden": 0,
         "n_nudged": 0,
@@ -3869,6 +3970,45 @@ def run_sphere_viewer(
             k_bridge=_state_number(state.k_bridge, "k_bridge"),
         )
 
+        # 3. Run Catastrophe Classifier (Phase 2 & Phase 3)
+        # Runs on the raw micro-clusters, not the bridged units, so catastrophe
+        # detection is identical whether or not aggregation is enabled.
+        b_tol = _state_number(state.cat_barrier_tol, "cat_barrier_tol")
+        ang_mult = _state_number(state.cat_angular_tol_mult, "cat_angular_tol_mult")
+        catastrophes, _ = classify_catastrophes(
+            clusters=clusters,
+            field_vals=f_vals_np,
+            delta_theta_mesh_rad=session.delta_theta_rad,
+            sphere_radius=session.sphere_radius,
+            barrier_tol=b_tol,
+            angular_tol_mult=ang_mult,
+        )
+        runtime_catastrophes = catastrophes
+
+        # 3b. Neutral-pair annihilation. Bridging owns every MS corridor; this
+        # stage only sees the standalone units bridging left behind. A pair of
+        # nearby opposite-index units with a low barrier carries chi = 0, so
+        # Step 6 annihilates it through effective_reduction_decision.
+        do_neutral_pairs = bool(state.reduce_neutral_pairs)
+        neutral_pairs: list[NeutralPair] = []
+        if do_neutral_pairs:
+            reduce_cats_for_claim = bool(state.reduce_catastrophes)
+            claimed_for_pairs = catastrophe_claimed_cluster_ids(
+                catastrophes, reduce_cats_for_claim
+            )
+            field_span = float(np.ptp(f_vals_np)) if len(f_vals_np) > 0 else 1.0
+            units, neutral_pairs = apply_neutral_pairs(
+                units=units,
+                delta_theta_mesh_rad=session.delta_theta_rad,
+                field_span=field_span,
+                k_pair=_state_number(state.k_pair, "k_pair"),
+                barrier_tol=_state_number(
+                    state.neutral_pair_barrier_tol, "neutral_pair_barrier_tol"
+                ),
+                excluded_origin_ids=claimed_for_pairs,
+                sphere_radius=session.sphere_radius,
+            )
+
         # Build VTK geometry for cluster boundary rings
         ring_pts = vtkPoints()
         ring_lines = vtkCellArray()
@@ -3944,21 +4084,6 @@ def run_sphere_viewer(
             )
         # NOTE: state.clusters_list is assigned after the Step 6 reduction stage,
         # once the annulled / irreducible flags are known.
-
-        # 3. Run Catastrophe Classifier (Phase 2 & Phase 3)
-        # Runs on the raw micro-clusters, not the bridged units, so catastrophe
-        # detection is identical whether or not aggregation is enabled.
-        b_tol = _state_number(state.cat_barrier_tol, "cat_barrier_tol")
-        ang_mult = _state_number(state.cat_angular_tol_mult, "cat_angular_tol_mult")
-        catastrophes, _ = classify_catastrophes(
-            clusters=clusters,
-            field_vals=f_vals_np,
-            delta_theta_mesh_rad=session.delta_theta_rad,
-            sphere_radius=session.sphere_radius,
-            barrier_tol=b_tol,
-            angular_tol_mult=ang_mult,
-        )
-        runtime_catastrophes = catastrophes
 
         # Build VTK geometry for catastrophe boundary rings and boundary ports
         c_ring_pts = vtkPoints()
@@ -4945,6 +5070,7 @@ def run_sphere_viewer(
             "n_clusters_annihilated": n_clusts_annihilated,
             "n_clusters_irreducible": n_clusts_irreducible,
             "n_clusters_bridged": n_bridged,
+            "n_neutral_pairs": len(neutral_pairs),
             "n_effective_cps": len(effective_cps_ui),
             "n_raw_cps_hidden": n_raw_hidden,
             "n_nudged": len(nudge_degs) if do_nudge else 0,
@@ -7044,6 +7170,9 @@ def run_sphere_viewer(
         "show_rings",
         "aggregate_strings",
         "k_bridge",
+        "reduce_neutral_pairs",
+        "k_pair",
+        "neutral_pair_barrier_tol",
         "show_catastrophes",
         "show_ports",
         "cat_barrier_tol",
@@ -9472,7 +9601,7 @@ def run_sphere_viewer(
                                     "mdi-chart-bubble", classes="mr-2", color="warning"
                                 )
                                 html.Span(
-                                    "{{ selected_cluster.is_string ? 'Corridor' : 'Cluster' }} {{ selected_cluster.id }} ({{ selected_cluster.size }} CPs)"
+                                    "{{ selected_cluster.is_string ? 'Corridor' : (selected_cluster.morphology === 'neutral_pair' ? 'Neutral Pair' : 'Cluster') }} {{ selected_cluster.id }} ({{ selected_cluster.size }} CPs)"
                                 )
                             v3.VBtn(
                                 icon="mdi-close",
@@ -9504,7 +9633,7 @@ def run_sphere_viewer(
                                     classes="text-caption text-medium-emphasis",
                                 )
                                 html.Div(
-                                    "{{ selected_cluster.morphology === 'string' ? 'String (Type 2)' : 'Compact (Type 1)' }} (AR: {{ selected_cluster.aspect_ratio ? selected_cluster.aspect_ratio.toFixed(2) : '1.00' }})",
+                                    "{{ selected_cluster.morphology === 'string' ? 'String (Type 2)' : (selected_cluster.morphology === 'neutral_pair' ? 'Neutral Pair (chi = 0)' : 'Compact (Type 1)') }} (AR: {{ selected_cluster.aspect_ratio ? selected_cluster.aspect_ratio.toFixed(2) : '1.00' }})",
                                     classes="text-body-2 font-weight-bold",
                                 )
                             with v3.VCol(cols=6):
@@ -9617,6 +9746,68 @@ def run_sphere_viewer(
                             density="compact",
                             thumb_label=False,
                             color="cyan",
+                            classes="mt-1",
+                        )
+
+                        v3.VDivider(classes="my-2")
+                        v3.VSwitch(
+                            label="Annihilate Neutral Pairs (chi = 0)",
+                            v_model=("reduce_neutral_pairs",),
+                            density="compact",
+                            color="grey",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        html.Div(
+                            "Pairs nearby opposite-index standalone units whose "
+                            "scalar range is below the barrier tolerance. Bridged "
+                            "corridors are owned by bridging and are never split.",
+                            classes="text-caption text-medium-emphasis mb-2",
+                        )
+
+                        with html.Div(
+                            classes="d-flex justify-space-between align-center mt-1"
+                        ):
+                            html.Div(
+                                "Pair Radius (k · δθ)",
+                                classes="text-caption font-weight-bold text-medium-emphasis",
+                            )
+                            html.Div(
+                                "{{ Number(k_pair).toFixed(1) }}x ({{ (k_pair * geom_info.mesh_pitch_deg).toFixed(1) }}°)",
+                                classes="text-caption font-weight-bold text-grey",
+                            )
+
+                        v3.VSlider(
+                            min=1.0,
+                            max=6.0,
+                            step=0.25,
+                            v_model=("k_pair",),
+                            density="compact",
+                            thumb_label=False,
+                            color="grey",
+                            classes="mt-1",
+                        )
+
+                        with html.Div(
+                            classes="d-flex justify-space-between align-center mt-1"
+                        ):
+                            html.Div(
+                                "Pair Barrier Tol (Relative)",
+                                classes="text-caption font-weight-bold text-medium-emphasis",
+                            )
+                            html.Div(
+                                "{{ (neutral_pair_barrier_tol * 100).toFixed(2) }}%",
+                                classes="text-caption font-weight-bold text-grey",
+                            )
+
+                        v3.VSlider(
+                            min=0.001,
+                            max=0.05,
+                            step=0.001,
+                            v_model=("neutral_pair_barrier_tol",),
+                            density="compact",
+                            thumb_label=False,
+                            color="grey",
                             classes="mt-1",
                         )
 
@@ -9878,6 +10069,13 @@ def run_sphere_viewer(
                         ):
                             html.Div(
                                 "Corridor fragments bridged: {{ reduction_stats.n_clusters_bridged }}"
+                            )
+                        with html.Div(
+                            v_if="reduction_stats.n_neutral_pairs > 0",
+                            classes="text-caption font-mono mt-1 text-grey",
+                        ):
+                            html.Div(
+                                "Neutral pairs formed: {{ reduction_stats.n_neutral_pairs }}"
                             )
                         with html.Div(
                             v_if="reduction_stats.n_clusters_annihilated > 0",

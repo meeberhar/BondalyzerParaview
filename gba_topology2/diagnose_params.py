@@ -12,6 +12,7 @@ Stages (viewer order, --only stops after the named one, inclusive):
     bridge        bridge_micro_clusters (Step 2 corridor bridging)
     units         build_reduction_units (Step 4 corridor bridging)
     catastrophes  classify_catastrophes (Step 5)
+    neutral_pairs apply_neutral_pairs (Step 4b neutral-pair annihilation)
     ports         profile_boundary_loop (+ perfect/reposition)
     reduction     Step 6 effective-CP reduction + harmonic nudge
     basins        extract_basin_centers
@@ -163,6 +164,7 @@ from gba_topology2.src.morse_detector import (
     MorseDetectionResult,
     compute_discrete_morse_cps,
 )
+from gba_topology2.src.neutral_pair import NeutralPair
 from gba_topology2.src.point_locator import make_kdtree_nearest_finder
 from gba_topology2.src.polarity_detector import (
     classify_cluster_polarity,
@@ -182,6 +184,7 @@ from gba_topology2.src.sphere_viewer import (
     PARAM_FLOAT_KEYS,
     PARAM_STRING_KEYS,
     ReductionUnit,
+    apply_neutral_pairs,
     build_launch_requests,
     build_reduction_units,
     catastrophe_claimed_cluster_ids,
@@ -280,6 +283,7 @@ class RunContext:
     bridge_gate: list[dict[str, Any]] = field(default_factory=list)
     units: list[ReductionUnit] = field(default_factory=list)
     n_bridged: int = 0
+    neutral_pairs: list[NeutralPair] = field(default_factory=list)
     catastrophes: list[EffectiveCatastrophe] = field(default_factory=list)
     catastrophes_ui: list[dict[str, Any]] = field(default_factory=list)
     n_ports_perfected: int = 0
@@ -619,6 +623,47 @@ def stage_catastrophes(ctx: RunContext) -> dict[str, Any]:
     }
 
 
+def stage_neutral_pairs(ctx: RunContext) -> dict[str, Any]:
+    """Pair nearby opposite-index standalone units into neutral chi = 0 units.
+
+    Mirrors the viewer's Step 3b: bridging owns every ``MS`` corridor, and
+    this stage only sees the standalone units bridging left behind.  A pair is
+    formed when two single-origin units have opposite net index, centroids
+    within ``k_pair * delta_theta`` and a scalar range across both units at
+    most ``barrier_tol * field_span``.  The pair carries ``chi = 0`` so Step 6
+    annihilates it through ``effective_reduction_decision``.
+
+    Args:
+        ctx: Run context with the ``units`` and ``catastrophes`` stages run.
+
+    Returns:
+        Summary of the neutral pairs formed.
+    """
+    if not ctx.units:
+        return {"n_neutral_pairs": 0, "pairs": []}
+    if not bool(_p(ctx, "reduce_neutral_pairs")):
+        ctx.neutral_pairs = []
+        return {"n_neutral_pairs": 0, "pairs": []}
+
+    claimed = catastrophe_claimed_cluster_ids(
+        ctx.catastrophes, bool(_p(ctx, "reduce_catastrophes"))
+    )
+    field_span = float(np.ptp(ctx.f_vals)) if len(ctx.f_vals) > 0 else 1.0
+    ctx.units, ctx.neutral_pairs = apply_neutral_pairs(
+        units=ctx.units,
+        delta_theta_mesh_rad=ctx.delta_theta_rad,
+        field_span=field_span,
+        k_pair=float(_p(ctx, "k_pair")),
+        barrier_tol=float(_p(ctx, "neutral_pair_barrier_tol")),
+        excluded_origin_ids=claimed,
+        sphere_radius=ctx.sphere_radius,
+    )
+    return {
+        "n_neutral_pairs": len(ctx.neutral_pairs),
+        "pairs": [pair.to_dict(ctx.center) for pair in ctx.neutral_pairs],
+    }
+
+
 def stage_ports(ctx: RunContext) -> dict[str, Any]:
     """Profile every catastrophe excision boundary and count its ports."""
     do_perfect = bool(_p(ctx, "perfect_port_angles"))
@@ -860,6 +905,7 @@ def stage_reduction(ctx: RunContext) -> dict[str, Any]:
         "n_clusters_annihilated": n_annul,
         "n_clusters_irreducible": n_irred,
         "n_clusters_bridged": ctx.n_bridged,
+        "n_neutral_pairs": len(ctx.neutral_pairs),
         "n_effective_cps": len(effs),
         "n_raw_cps_hidden": len(hidden),
         "n_nudged": len(nudge_degs) if do_nudge else 0,
@@ -1813,6 +1859,7 @@ STAGES: list[tuple[str, Callable[[RunContext], dict[str, Any]]]] = [
     ("bridge", stage_bridge),
     ("units", stage_units),
     ("catastrophes", stage_catastrophes),
+    ("neutral_pairs", stage_neutral_pairs),
     ("ports", stage_ports),
     ("reduction", stage_reduction),
     ("basins", stage_basins),
@@ -2191,6 +2238,7 @@ def dump_results(ctx: RunContext, path: str) -> None:
             for link in ctx.bridge_links
         ],
         "bridge_gate": ctx.bridge_gate,
+        "neutral_pairs": [pair.to_dict(ctx.center) for pair in ctx.neutral_pairs],
         "catastrophes": ctx.catastrophes_ui,
         "effective_cps": ctx.effective_cps,
         "basin_centers": [

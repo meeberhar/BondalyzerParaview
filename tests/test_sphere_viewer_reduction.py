@@ -168,6 +168,8 @@ def test_default_ui_state_values_are_the_documented_baseline() -> None:
     assert DEFAULT_UI_STATE["k_pitch"] == 2.0
     assert DEFAULT_UI_STATE["k_bridge"] == 3.0
     assert DEFAULT_UI_STATE["aggregate_strings"] is False
+    assert DEFAULT_UI_STATE["k_pair"] == 2.5
+    assert DEFAULT_UI_STATE["neutral_pair_barrier_tol"] == 0.005
     assert DEFAULT_UI_STATE["cat_barrier_tol"] == 0.005
     assert DEFAULT_UI_STATE["cat_angular_tol_mult"] == 4.0
     assert DEFAULT_UI_STATE["nudge_max_pitch"] == 1.5
@@ -177,6 +179,7 @@ def test_default_ui_state_values_are_the_documented_baseline() -> None:
     reduction_toggles = (
         "reduce_catastrophes",
         "reduce_multi_clusters",
+        "reduce_neutral_pairs",
         "nudge_cp_positions",
         "perfect_port_angles",
     )

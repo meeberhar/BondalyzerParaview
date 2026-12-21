@@ -415,6 +415,32 @@ def test_a_version_16_snapshot_loads_level_2_as_off() -> None:
     assert "connection_refine_stats" in payload["derived_metrics"]
 
 
+def test_a_version_18_snapshot_loads_neutral_pairing_as_off() -> None:
+    """v19 adds the neutral-pair annihilation stage.
+
+    A v18 file has no ``reduce_neutral_pairs`` key, and the stage did not exist,
+    so nothing was annihilated by it -- filling the switch from the default
+    (off) is the faithful reading. The two tuning controls take their defaults
+    for the same reason.
+    """
+    payload = _export()
+    payload["schema_version"] = 18
+    for key in ("reduce_neutral_pairs", "k_pair", "neutral_pair_barrier_tol"):
+        del payload["params"]["bools" if key == "reduce_neutral_pairs" else "floats"][
+            key
+        ]
+    payload["derived_metrics"]["reduction_stats"].pop("n_neutral_pairs", None)
+
+    params = load_params_from_dict(payload)
+    assert params["reduce_neutral_pairs"] is False
+    assert params["k_pair"] == pytest.approx(DEFAULT_UI_STATE["k_pair"])
+    assert params["neutral_pair_barrier_tol"] == pytest.approx(
+        DEFAULT_UI_STATE["neutral_pair_barrier_tol"]
+    )
+    # The controls that did exist survive untouched.
+    assert params["k_bridge"] == pytest.approx(payload["params"]["floats"]["k_bridge"])
+
+
 def test_legacy_version_loads_with_defaults_for_new_controls() -> None:
     """A version 2 snapshot reproduces: absent controls take their defaults.
 
