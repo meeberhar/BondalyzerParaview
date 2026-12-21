@@ -36,13 +36,17 @@ from gba_topology2.src.sphere_viewer import (
     MIN_BASIN_GATE_DEG,
     MIN_BASIN_RING_COLOR,
     RAYCAST_OCCLUDERS,
+    SELECTION_SCOPED_SWITCHES,
     basin_draw_order,
     basin_ring_color,
     basin_ring_gate_deg,
+    basin_selection_pending,
     basin_stats_template,
     classify_basin_connection,
     is_basin_only_change,
     occludes,
+    selection_pending_message,
+    selection_scoped_pending,
 )
 
 SOURCE = pathlib.Path(sv.__file__)
@@ -1517,10 +1521,14 @@ class TestSelectionScopedSwitches:
         assert len(features["minimum"]) == 3
 
     def test_a_selection_clears_the_pending_state(self) -> None:
-        read = lambda key: True
+        def every_switch_is_on(key: str) -> bool:
+            return True
+
         assert (
             selection_scoped_pending(
-                "E-MAX_MC1", SELECTION_SCOPED_SWITCHES["maximum"], read
+                "E-MAX_MC1",
+                SELECTION_SCOPED_SWITCHES["maximum"],
+                every_switch_is_on,
             )
             == []
         )
@@ -1623,16 +1631,16 @@ class TestSelectionPendingIsWiredUp:
         """The v_if that hid the message: `active_*_basins.length > 0` is false
         in exactly the state that needs the sentence."""
         src = SOURCE.read_text(encoding="utf-8")
-        for pol in ("minimum", "maximum"):
-            assert f"basin_selection_pending['{pol}']" in src
+        # The panel is built in a loop over the two polarities, so the key is
+        # interpolated from the loop variable, not spelled out per polarity.
+        assert "basin_selection_pending['{_pol}']" in src
+        assert src.count("basin_selection_pending['{_pol}']") >= 2
 
     def test_the_step_3_card_shows_the_message_too(self) -> None:
         """The loop switches live in the Step 3 card, and its stats block prints
         `4 / 4` rings next to the empty screen -- the number that makes an empty
         screen look like a bug rather than a missing selection."""
-        src = _body_src("run_sphere_viewer")
+        src = SOURCE.read_text(encoding="utf-8")
         card = src[src.index("Basins: Step 3 Vertex Targets") :]
-        assert (
-            "basin_selection_pending"
-            in card[: card.index("Show Basin Vertex Targets") + 4000]
-        )
+        step4 = card.index("Basins: Step 4")
+        assert "basin_selection_pending" in card[:step4]
