@@ -8277,7 +8277,7 @@ def run_sphere_viewer(
             request_view_update()
             return
         current = _state_dict(state.local_overrides, "local_overrides")
-        combines = list(current.get("combines", []))
+        combines = [s for s in current.get("combines", []) if isinstance(s, dict)]
         next_index = 1
         for spec in combines:
             cid = str(spec.get("id", ""))
