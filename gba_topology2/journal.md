@@ -10285,3 +10285,43 @@ viewer wrapper); `tests/test_diagnose_params.py` stage order and off-by-default;
 `tests/test_sphere_viewer_params_export.py` v18 legacy load;
 `tests/test_sphere_viewer_reduction.py` baseline defaults.  ruff and mypy clean
 on the gated trees.
+
+## 2026-12-21 — neutral pairing is distance-only (schema v20)
+
+The v19 barrier gate made CH3Cl atom 5's MC8 (min_562, sad_561, sad_563; chi -1)
+and MC26 (max_410; chi +1) impossible to pair through the UI: they sit 3.994 deg
+apart (1.79 mesh pitches) but the relative barrier across the pair is 0.1458,
+and the Pair Barrier Tol slider topped out at 0.05.  Lowering `k_pair` could not
+help either — the pair was inside every radius from 1.8 pitches up; only the
+barrier gate rejected it.
+
+The operator's position (2026-12-21): the topology is an approximation and two
+CPs this close on the sphere cannot both be real, so **distance** is the only
+global pairing criterion.  A high-relief extremum sitting beside a saddle is
+exactly the feature the contours show as one; the relief is data, not a gate.
+
+Changes:
+
+- `neutral_pair.find_neutral_pairs` loses the `barrier_tol` parameter and the
+  `rel_barrier > barrier_tol` filter.  Candidates sort by `(sep, unit_a_id,
+  unit_b_id)`; `relative_barrier` is still measured from `field_span` and
+  reported on `NeutralPair` / the dump.
+- `apply_neutral_pairs`, the viewer Step 3b call, and diagnose's
+  `stage_neutral_pairs` lose `barrier_tol`.
+- `DEFAULT_UI_STATE` drops `neutral_pair_barrier_tol`; the viewer's
+  `@state.change` list and the Pair Barrier Tol slider are removed.  Schema
+  bumped 19 -> 20 with 19 added to `PARAM_LEGACY_SCHEMA_VERSIONS`: a v19 file
+  carries the retired float key, and `load_params_from_dict` ignores unknown
+  keys in a section, so the file still loads and replays distance-only.
+- `tests/test_neutral_pair.py`: barrier-gate tests replaced by distance-only
+  and reported-barrier tests; `tests/test_sphere_viewer_reduction.py` pins the
+  key's absence; `tests/test_sphere_viewer_params_export.py` adds a v19
+  legacy-load test.
+- v20 also reserves the optional `local_overrides` snapshot section for the
+  manual combine/move layer that follows; v19 files default to an empty
+  overrides dict.
+
+Effect on CH3Cl `CH3Cl_atom5_20261221T221645Z_params.json` at `k_pair = 5.75`
+(barrier ignored): 3 pairs form — MC8+MC26, MC30+MC39, MC27+MC38 — instead of 2.
+At `k_pair = 2.5`: 2 pairs.  A v19 replay therefore legitimately drifts in
+`reduction_stats.n_neutral_pairs`, which is the intended change.

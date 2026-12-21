@@ -1,17 +1,17 @@
 """Unit tests for the neutral-pair annihilation stage.
 
 A neutral pair is two nearby reduction units whose net Euler indices cancel
-(``chi = +1`` beside ``chi = -1``) and whose combined scalar range is small.
-Their union carries ``chi = 0``, so the existing Step 6 reduction annihilates
-it through ``effective_reduction_decision``.
+(``chi = +1`` beside ``chi = -1``).  Their union carries ``chi = 0``, so the
+existing Step 6 reduction annihilates it through
+``effective_reduction_decision``.
 
 The stage exists because corridor bridging is a *shape* rule: it joins
 collinear elongated fragments and rejects a two-cluster component as
 degenerate for the pooled PCA gate.  A compact extremum beside a compact
-saddle cluster is not a corridor, so it needs a proximity + index + barrier
-rule instead.  These tests pin that separation of concerns:
+saddle cluster is not a corridor, so it needs a proximity + index rule
+instead.  These tests pin that separation of concerns:
 
-* the pairing rule itself (index, separation, barrier, disjointness);
+* the pairing rule itself (index, separation, disjointness);
 * the exclusion of bridged corridors and catastrophe-claimed origins;
 * the viewer wrapper that substitutes a pair for its two units.
 """
@@ -160,7 +160,6 @@ def test_opposite_index_units_within_radius_pair_up() -> None:
         delta_theta_mesh_rad=DELTA_THETA,
         field_span=FIELD_SPAN,
         k_pair=2.5,
-        barrier_tol=0.005,
     )
     assert len(pairs) == 1
     pair = pairs[0]
@@ -205,25 +204,29 @@ def test_separation_gate_rejects_distant_pair() -> None:
     )
 
 
-def test_barrier_gate_rejects_high_relief_pair() -> None:
-    """A genuine extremum beside a saddle is not annihilated on proximity."""
+def test_high_relief_pair_still_pairs_on_distance() -> None:
+    """Distance is the only gate: a high-relief extremum beside a saddle pairs.
+
+    CH3Cl atom 5 MC8 (saddle, chi -1) and MC26 (maximum, chi +1) sit 1.79 mesh
+    pitches apart with a relative barrier of 0.146.  No barrier tolerance the
+    operator could reach would annihilate them; the topology is an
+    approximation, so proximity decides.
+    """
     units = [
         _unit("MC1", (0.0, 0.0, 1.0), "maximum", 0.900, 1),
         _unit("MC2", _offset(1.0 * DELTA_THETA), "saddle", 0.100, 2),
     ]
-    assert (
-        find_neutral_pairs(
-            units=units,
-            delta_theta_mesh_rad=DELTA_THETA,
-            field_span=FIELD_SPAN,
-            barrier_tol=0.005,
-        )
-        == []
+    pairs = find_neutral_pairs(
+        units=units,
+        delta_theta_mesh_rad=DELTA_THETA,
+        field_span=FIELD_SPAN,
     )
+    assert len(pairs) == 1
+    assert pairs[0].relative_barrier == pytest.approx(0.800)
 
 
-def test_barrier_gate_accepts_pair_at_the_tolerance() -> None:
-    """The barrier gate is inclusive at ``barrier_tol * field_span``."""
+def test_relative_barrier_is_reported_not_gated() -> None:
+    """The relief across a pair is still measured and carried on the pair."""
     units = [
         _unit("MC1", (0.0, 0.0, 1.0), "maximum", 0.750, 1),
         _unit("MC2", _offset(1.0 * DELTA_THETA), "saddle", 0.500, 2),
@@ -232,7 +235,6 @@ def test_barrier_gate_accepts_pair_at_the_tolerance() -> None:
         units=units,
         delta_theta_mesh_rad=DELTA_THETA,
         field_span=FIELD_SPAN,
-        barrier_tol=0.25,
     )
     assert len(pairs) == 1
     assert pairs[0].relative_barrier == pytest.approx(0.25)
@@ -384,8 +386,6 @@ def test_invalid_arguments_raise() -> None:
         find_neutral_pairs(units, 0.0, FIELD_SPAN)
     with pytest.raises(ValueError, match="k_pair"):
         find_neutral_pairs(units, DELTA_THETA, FIELD_SPAN, k_pair=0.0)
-    with pytest.raises(ValueError, match="barrier_tol"):
-        find_neutral_pairs(units, DELTA_THETA, FIELD_SPAN, barrier_tol=-0.1)
 
 
 def test_fewer_than_two_eligible_units_returns_empty() -> None:
@@ -411,7 +411,6 @@ def test_apply_neutral_pairs_substitutes_one_unit_for_two() -> None:
         delta_theta_mesh_rad=DELTA_THETA,
         field_span=FIELD_SPAN,
         k_pair=2.5,
-        barrier_tol=0.005,
     )
     assert len(pairs) == 1
     assert len(result) == 2
@@ -428,14 +427,13 @@ def test_apply_neutral_pairs_is_a_no_op_when_nothing_pairs() -> None:
     """With no candidates the unit list is returned unchanged."""
     units = [
         _unit("MC1", (0.0, 0.0, 1.0), "maximum", 0.900, 1),
-        _unit("MC2", _offset(1.0 * DELTA_THETA), "saddle", 0.100, 2),
+        _unit("MC2", _offset(6.0 * DELTA_THETA), "saddle", 0.100, 2),
     ]
     result, pairs = apply_neutral_pairs(
         units=units,
         delta_theta_mesh_rad=DELTA_THETA,
         field_span=FIELD_SPAN,
         k_pair=2.5,
-        barrier_tol=0.005,
     )
     assert pairs == []
     assert [u.unit_id for u in result] == ["MC1", "MC2"]

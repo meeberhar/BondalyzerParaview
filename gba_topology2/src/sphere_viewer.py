@@ -1813,9 +1813,8 @@ def neutral_pair_to_unit(pair: NeutralPair) -> ReductionUnit:
 def apply_neutral_pairs(
     units: list[ReductionUnit],
     delta_theta_mesh_rad: float,
-    field_span: float,
-    k_pair: float,
-    barrier_tol: float,
+    field_span: float = 1.0,
+    k_pair: float = 2.5,
     excluded_origin_ids: Iterable[str] = (),
     sphere_radius: float = 1.0,
 ) -> tuple[list[ReductionUnit], list[NeutralPair]]:
@@ -1823,17 +1822,16 @@ def apply_neutral_pairs(
 
     Bridging runs first and owns every ``MS`` corridor; this stage only sees
     the standalone units bridging left behind.  A pair is formed when two
-    single-origin units have opposite net index, centroids within
-    ``k_pair * delta_theta`` and a scalar range across both units at most
-    ``barrier_tol * field_span``.  The pair carries ``chi = 0`` so Step 6
-    annihilates it through ``effective_reduction_decision``.
+    single-origin units have opposite net index and centroids within
+    ``k_pair * delta_theta`` (distance is the only gate; the scalar range is
+    reported on the pair but does not filter).  The pair carries ``chi = 0``
+    so Step 6 annihilates it through ``effective_reduction_decision``.
 
     Args:
         units: Post-bridge reduction units.
         delta_theta_mesh_rad: Mesh pitch in radians.
-        field_span: Scalar field span ``ptp(f)``.
+        field_span: Scalar field span ``ptp(f)``, for the reported barrier.
         k_pair: Maximum centroid separation in mesh-pitch units.
-        barrier_tol: Maximum relative scalar range across the pair.
         excluded_origin_ids: Cluster IDs owned by another reduction stage.
         sphere_radius: Sphere radius R.
 
@@ -1845,7 +1843,6 @@ def apply_neutral_pairs(
         delta_theta_mesh_rad=delta_theta_mesh_rad,
         field_span=field_span,
         k_pair=k_pair,
-        barrier_tol=barrier_tol,
         excluded_origin_ids=excluded_origin_ids,
         sphere_radius=sphere_radius,
     )
@@ -4002,9 +3999,6 @@ def run_sphere_viewer(
                 delta_theta_mesh_rad=session.delta_theta_rad,
                 field_span=field_span,
                 k_pair=_state_number(state.k_pair, "k_pair"),
-                barrier_tol=_state_number(
-                    state.neutral_pair_barrier_tol, "neutral_pair_barrier_tol"
-                ),
                 excluded_origin_ids=claimed_for_pairs,
                 sphere_radius=session.sphere_radius,
             )
@@ -7172,7 +7166,6 @@ def run_sphere_viewer(
         "k_bridge",
         "reduce_neutral_pairs",
         "k_pair",
-        "neutral_pair_barrier_tol",
         "show_catastrophes",
         "show_ports",
         "cat_barrier_tol",
@@ -9759,9 +9752,9 @@ def run_sphere_viewer(
                             classes="mb-1",
                         )
                         html.Div(
-                            "Pairs nearby opposite-index standalone units whose "
-                            "scalar range is below the barrier tolerance. Bridged "
-                            "corridors are owned by bridging and are never split.",
+                            "Pairs nearby opposite-index standalone units by "
+                            "distance alone (k_pair · δθ). Bridged corridors are "
+                            "owned by bridging and are never split.",
                             classes="text-caption text-medium-emphasis mb-2",
                         )
 
@@ -9782,29 +9775,6 @@ def run_sphere_viewer(
                             max=6.0,
                             step=0.25,
                             v_model=("k_pair",),
-                            density="compact",
-                            thumb_label=False,
-                            color="grey",
-                            classes="mt-1",
-                        )
-
-                        with html.Div(
-                            classes="d-flex justify-space-between align-center mt-1"
-                        ):
-                            html.Div(
-                                "Pair Barrier Tol (Relative)",
-                                classes="text-caption font-weight-bold text-medium-emphasis",
-                            )
-                            html.Div(
-                                "{{ (neutral_pair_barrier_tol * 100).toFixed(2) }}%",
-                                classes="text-caption font-weight-bold text-grey",
-                            )
-
-                        v3.VSlider(
-                            min=0.001,
-                            max=0.05,
-                            step=0.001,
-                            v_model=("neutral_pair_barrier_tol",),
                             density="compact",
                             thumb_label=False,
                             color="grey",

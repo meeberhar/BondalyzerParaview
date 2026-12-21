@@ -12,14 +12,18 @@ rule: it joins collinear, elongated fragments whose uncovered tip-to-tip gap
 is within ``k_bridge`` and whose pooled aspect ratio reaches the corridor
 threshold.  A compact extremum sitting beside a compact saddle cluster is not
 a corridor, and a two-cluster component is degenerate for the pooled PCA gate.
-Neutral pairing is therefore a *proximity + index + barrier* rule, applied
-only to single-cluster units that bridging left standalone.  Bridged ``MS``
-units are never split or consumed by this stage.
+Neutral pairing is therefore a *proximity + index* rule, applied only to
+single-cluster units that bridging left standalone.  Bridged ``MS`` units are
+never split or consumed by this stage.
 
-The barrier gate is what keeps a genuine high-relief extremum from being
-annihilated merely because a saddle happens to sit nearby.  A pair is eligible
-only when the scalar range across both units is at most
-``barrier_tol * ptp(field)``.
+The pairing gate is distance only: two opposite-index standalone units within
+``k_pair * delta_theta`` form a neutral pair.  The scalar range across the
+pair is still measured and reported (``relative_barrier``), but it does not
+gate the pair.  A high-relief extremum beside a saddle is exactly the case
+the operator sees on the contours as a single feature; CH3Cl atom 5 MC8
+(``min_562``, ``sad_561``, ``sad_563``) and MC26 (``max_410``) sit 1.79 mesh
+pitches apart with a relative barrier of 0.146, and the topology is an
+approximation: distance is the criterion.
 """
 
 from __future__ import annotations
@@ -370,28 +374,30 @@ def _build_pair(
 def find_neutral_pairs(
     units: Sequence[NeutralUnit],
     delta_theta_mesh_rad: float,
-    field_span: float,
+    field_span: float = 1.0,
     k_pair: float = 2.5,
-    barrier_tol: float = 0.005,
     excluded_origin_ids: Iterable[str] = (),
     sphere_radius: float = 1.0,
     min_boundary_margin_deg: float = 1.5,
     num_boundary_points: int = 48,
 ) -> list[NeutralPair]:
-    """Find disjoint nearby opposite-index unit pairs with a low barrier.
+    """Find disjoint nearby opposite-index unit pairs (distance gate only).
 
     Only single-cluster units are eligible: a bridged corridor (``is_string``)
     is owned by the bridging stage and is never split or consumed here.  A
     unit whose origin is in ``excluded_origin_ids`` (for example a cluster
     claimed by a fused catastrophe) is also skipped, so the pair cannot be
-    stranded by the Step 6 claim-skip rule.
+    stranded by the Step 6 claim-skip rule.  The separation gate is the only
+    gate: two opposite-index units whose centroids are within
+    ``k_pair * delta_theta`` pair up regardless of the scalar relief between
+    them.  The relief is still measured and reported on ``relative_barrier``.
 
     Args:
         units: Post-bridge reduction units.
         delta_theta_mesh_rad: Mesh pitch in radians.
-        field_span: Scalar field span ``ptp(f)`` used to normalise the barrier.
+        field_span: Scalar field span ``ptp(f)`` used to normalise the
+            reported barrier.
         k_pair: Maximum centroid separation in mesh-pitch units.
-        barrier_tol: Maximum relative scalar range across the pair.
         excluded_origin_ids: Cluster IDs owned by another reduction stage.
         sphere_radius: Sphere radius R.
         min_boundary_margin_deg: Angular margin added to the pair ring.
@@ -401,8 +407,7 @@ def find_neutral_pairs(
         Disjoint neutral pairs, greedily matched by increasing separation.
 
     Raises:
-        ValueError: If ``delta_theta_mesh_rad`` or ``k_pair`` is not positive,
-            or ``barrier_tol`` is negative.
+        ValueError: If ``delta_theta_mesh_rad`` or ``k_pair`` is not positive.
     """
     if delta_theta_mesh_rad <= 0:
         raise ValueError(
@@ -410,8 +415,6 @@ def find_neutral_pairs(
         )
     if k_pair <= 0:
         raise ValueError(f"k_pair must be positive, got {k_pair}")
-    if barrier_tol < 0:
-        raise ValueError(f"barrier_tol must be non-negative, got {barrier_tol}")
 
     excluded = set(excluded_origin_ids)
     eligible = [
@@ -441,8 +444,6 @@ def find_neutral_pairs(
                 continue
             values = [m.value for m in a.members] + [m.value for m in b.members]
             rel_barrier = (max(values) - min(values)) / span
-            if rel_barrier > barrier_tol:
-                continue
             candidates.append((sep, rel_barrier, a.unit_id, b.unit_id, i, j))
 
     candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))

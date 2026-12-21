@@ -94,11 +94,10 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     "aggregate_strings": False,
     "k_bridge": 3.0,
     # Step 4b: Neutral-pair annihilation. Bridging owns elongated corridors;
-    # this stage pairs nearby opposite-index standalone units whose scalar
-    # range is below the barrier tolerance, so Step 6 annihilates them.
+    # this stage pairs nearby opposite-index standalone units by distance alone
+    # (k_pair * delta_theta), so Step 6 annihilates them.
     "reduce_neutral_pairs": False,
     "k_pair": 2.5,
-    "neutral_pair_barrier_tol": 0.005,
     # Step 5: Catastrophes & excision boundary ports
     "show_catastrophes": True,
     "show_ports": True,
@@ -445,14 +444,16 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # The overlay's geometry is deliberately NOT part of the snapshot -- it is a
 # separate artifact with its own schema version, and a params file that copied
 # ring coordinates would let one boundary have two sources of truth.
-PARAMS_SCHEMA_VERSION = 19
+PARAMS_SCHEMA_VERSION = 20
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
+# v20 removes the neutral-pair barrier gate (distance only) and adds the
+# optional ``local_overrides`` section (manual combines and CP position moves).
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.

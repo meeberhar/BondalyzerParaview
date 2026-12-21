@@ -628,10 +628,10 @@ def stage_neutral_pairs(ctx: RunContext) -> dict[str, Any]:
 
     Mirrors the viewer's Step 3b: bridging owns every ``MS`` corridor, and
     this stage only sees the standalone units bridging left behind.  A pair is
-    formed when two single-origin units have opposite net index, centroids
-    within ``k_pair * delta_theta`` and a scalar range across both units at
-    most ``barrier_tol * field_span``.  The pair carries ``chi = 0`` so Step 6
-    annihilates it through ``effective_reduction_decision``.
+    formed when two single-origin units have opposite net index and centroids
+    within ``k_pair * delta_theta`` (distance is the only gate).  The pair
+    carries ``chi = 0`` so Step 6 annihilates it through
+    ``effective_reduction_decision``.
 
     Args:
         ctx: Run context with the ``units`` and ``catastrophes`` stages run.
@@ -654,7 +654,6 @@ def stage_neutral_pairs(ctx: RunContext) -> dict[str, Any]:
         delta_theta_mesh_rad=ctx.delta_theta_rad,
         field_span=field_span,
         k_pair=float(_p(ctx, "k_pair")),
-        barrier_tol=float(_p(ctx, "neutral_pair_barrier_tol")),
         excluded_origin_ids=claimed,
         sphere_radius=ctx.sphere_radius,
     )

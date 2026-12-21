@@ -425,7 +425,7 @@ def test_a_version_18_snapshot_loads_neutral_pairing_as_off() -> None:
     """
     payload = _export()
     payload["schema_version"] = 18
-    for key in ("reduce_neutral_pairs", "k_pair", "neutral_pair_barrier_tol"):
+    for key in ("reduce_neutral_pairs", "k_pair"):
         del payload["params"]["bools" if key == "reduce_neutral_pairs" else "floats"][
             key
         ]
@@ -434,11 +434,24 @@ def test_a_version_18_snapshot_loads_neutral_pairing_as_off() -> None:
     params = load_params_from_dict(payload)
     assert params["reduce_neutral_pairs"] is False
     assert params["k_pair"] == pytest.approx(DEFAULT_UI_STATE["k_pair"])
-    assert params["neutral_pair_barrier_tol"] == pytest.approx(
-        DEFAULT_UI_STATE["neutral_pair_barrier_tol"]
-    )
     # The controls that did exist survive untouched.
     assert params["k_bridge"] == pytest.approx(payload["params"]["floats"]["k_bridge"])
+
+
+def test_a_version_19_snapshot_loads_the_retired_barrier_key_ignored() -> None:
+    """v20 removes ``neutral_pair_barrier_tol``; a v19 file still loads.
+
+    The v19 snapshot has the barrier slider in ``params.floats``.  The key is
+    no longer a control, so the loader ignores it rather than rejecting the
+    file, and the distance-only pairing of v20 applies.
+    """
+    payload = _export()
+    payload["schema_version"] = 19
+    payload["params"]["floats"]["neutral_pair_barrier_tol"] = 0.049
+
+    params = load_params_from_dict(payload)
+    assert "neutral_pair_barrier_tol" not in params
+    assert params["k_pair"] == pytest.approx(payload["params"]["floats"]["k_pair"])
 
 
 def test_legacy_version_loads_with_defaults_for_new_controls() -> None:
