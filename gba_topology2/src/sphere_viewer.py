@@ -14,7 +14,6 @@ or:
 """
 
 import argparse
-import asyncio
 import json
 import math
 import os
@@ -38,10 +37,7 @@ from vtkmodules.vtkFiltersCore import (
     vtkTubeFilter,
 )
 from vtkmodules.vtkFiltersSources import vtkCubeSource, vtkSphereSource
-from vtkmodules.vtkInteractionStyle import (
-    vtkInteractorStyleTrackballCamera,
-    vtkInteractorStyleUser,
-)
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
 from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
 from vtkmodules.vtkRenderingCore import (
@@ -231,21 +227,9 @@ from gba_topology2.src.local_override import (
     apply_effective_cp_moves,
     apply_local_combines,
     apply_raw_cp_moves,
-    catastrophe_boundary_rotation,
-    cluster_boundary_rotation,
-    entity_owner_id,
     local_move_map,
-    raw_cp_id,
-    raw_target_vertex,
     ray_sphere_intersection,
     rescale_to_sphere,
-    rotate_catastrophe_boundary,
-    rotate_cluster_boundary,
-    rotate_disc_geometry,
-    rotate_ring_points,
-    rotate_unit_boundary,
-    sphere_rotation,
-    unit_boundary_rotation,
 )
 from gba_topology2.src.locator_workflow import (
     DEFAULT_MODE as LOCATOR_DEFAULT_MODE,
@@ -2874,14 +2858,8 @@ def run_sphere_viewer(
 
     interactor = vtkRenderWindowInteractor()
     interactor.SetRenderWindow(render_window)
-    trackball_style = vtkInteractorStyleTrackballCamera()
-    interactor.SetInteractorStyle(trackball_style)
+    interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
     interactor.Initialize()
-    # A drag temporarily swaps the trackball style for the passive user style,
-    # which consumes the pointer without rotating the camera (verified 0 deg
-    # camera motion in a headless interaction test).  The style is restored on
-    # release.
-    passive_drag_style = vtkInteractorStyleUser()
 
     # Molecule inset (upper-left): the ball-and-stick reference view.
     # The molecule is a property of the FILE, not the atom, so it is read
@@ -3492,17 +3470,6 @@ def run_sphere_viewer(
         renderer, RIDGE_REFUSE_RGB, radius=0.004
     )
 
-    # Drag preview: one glyph marker at the candidate CP position and one tube
-    # ring for the rotated excision boundary, shown only while the pointer is
-    # down on a CP glyph.  Amber so it reads as "in hand, not yet committed".
-    _drag_marker_poly, drag_marker_actor, drag_marker_src = _make_glyph_actor(
-        renderer, (0.85, 0.50, 0.05), radius=0.060
-    )
-    drag_ring_poly, drag_ring_actor = _make_seed_actor(
-        renderer, (0.85, 0.50, 0.05), opacity=1.0, radius=0.016
-    )
-    drag_ring_actor.SetVisibility(False)
-
     # Frame on the atom, not on the scene. A bare ResetCamera() targets the
     # bounds of every visible prop, which puts the focal point -- and so the
     # trackball's pivot -- wherever the overlays average to.
@@ -3895,13 +3862,9 @@ def run_sphere_viewer(
     state.override_selection = []
     state.move_target_id = ""
     state.override_message = ""
-    state.drag_target_id = ""
 
     # Cached in memory for 3D picking ray-cast
     runtime_cps: list[CriticalPoint] = []
-    runtime_units: list[ReductionUnit] = []
-    drag_state: dict[str, Any] | None = None
-    suppress_scene_click = False
     runtime_clusters: list[MicroCluster] = []
     runtime_catastrophes: list[EffectiveCatastrophe] = []
     runtime_effective_cps: list[dict[str, Any]] = []
@@ -3980,7 +3943,6 @@ def run_sphere_viewer(
     def update_topology() -> None:
         global _minimum_basins_cache, _maximum_basins_cache, _connection_graph
         nonlocal runtime_cps, runtime_clusters, runtime_catastrophes
-        nonlocal runtime_units
         nonlocal runtime_effective_cps, runtime_hidden_vertex_ids
         nonlocal runtime_max_connections
         nonlocal runtime_traced_connections
@@ -4590,8 +4552,6 @@ def run_sphere_viewer(
         # adjusted copies below are what glyphs, basin centers, launch seeds,
         # connection pool and basin boundaries receive.
         local_moves = local_overrides_raw.get("moves", [])
-        disc_by_vertex_moved = False
-        runtime_units = list(units)
         if isinstance(local_moves, list) and local_moves:
             adjusted_raw = apply_raw_cp_moves(
                 morse_res, local_moves, session.sphere_radius
@@ -4607,142 +4567,6 @@ def run_sphere_viewer(
                 session.sphere_radius,
             )
             runtime_cps = all_raw_cps
-            # Drag the excision boundary with the CP: the automatic boundary
-            # (ring, centroid, principal axis, disc geometry) is rotated by the
-            # minimal sphere rotation from the automatic centre to the stored
-            # position; radius and shape are preserved.  The automatic unit and
-            # cluster geometry above never saw the move.
-            moved_units: list[ReductionUnit] = []
-            unit_rotations: dict[str, npt.NDArray[np.float64]] = {}
-            any_unit_moved = False
-            for u in units:
-                u_rot = unit_boundary_rotation(u, local_moves, session.sphere_radius)
-                if u_rot is None:
-                    moved_units.append(u)
-                    continue
-                unit_rotations[u.unit_id] = u_rot
-                moved_units.append(rotate_unit_boundary(u, u_rot))
-                any_unit_moved = True
-            runtime_units = moved_units
-            units = moved_units
-            if any_unit_moved:
-                for entity, geom in list(eff_disc_geometry.items()):
-                    owner = entity
-                    for prefix in ("E-SAD_", "E-MAX_", "E-MIN_"):
-                        if entity.startswith(prefix):
-                            owner = entity[len(prefix) :]
-                            break
-                    rot = unit_rotations.get(owner)
-                    if rot is not None:
-                        eff_disc_geometry[entity] = rotate_disc_geometry(geom, rot)
-                cluster_rotations: dict[str, npt.NDArray[np.float64]] = {}
-                moved_cluster_by_id: dict[str, MicroCluster] = {}
-                for cl in clusters:
-                    c_rot = cluster_boundary_rotation(
-                        cl, local_moves, session.sphere_radius
-                    )
-                    if c_rot is None:
-                        continue
-                    cluster_rotations[cl.cluster_id] = c_rot
-                    moved_cl = rotate_cluster_boundary(cl, c_rot)
-                    moved_cluster_by_id[cl.cluster_id] = moved_cl
-                    moved_row: dict[str, Any] | None = next(
-                        (d for d in clusters_ui if d["id"] == cl.cluster_id), None
-                    )
-                    if moved_row is not None:
-                        moved_row["centroid"] = list(
-                            to_global(moved_cl.centroid, session.center)
-                        )
-                        moved_row["centroid_unit"] = list(moved_cl.centroid_unit)
-                runtime_clusters = [
-                    moved_cluster_by_id.get(cl.cluster_id, cl) for cl in clusters
-                ]
-                disc_by_vertex = {
-                    m.vertex_id: rotate_disc_geometry(
-                        disc_geometry_from_cluster(cl),
-                        cluster_rotations[cl.cluster_id],
-                    )
-                    if cl.cluster_id in cluster_rotations
-                    else disc_geometry_from_cluster(cl)
-                    for cl in clusters
-                    for m in cl.members
-                }
-                disc_by_vertex_moved = True
-            moved_cats: list[EffectiveCatastrophe] = []
-            for cat in catastrophes:
-                cat_rot = catastrophe_boundary_rotation(
-                    cat, local_moves, session.sphere_radius
-                )
-                if cat_rot is None:
-                    moved_cats.append(cat)
-                    continue
-                moved_cat = rotate_catastrophe_boundary(cat, cat_rot)
-                moved_cats.append(moved_cat)
-                cat_dict = next(
-                    (d for d in catastrophes_ui if d["id"] == cat.entity_id),
-                    None,
-                )
-                if cat_dict is not None:
-                    cat_dict["centroid"] = list(
-                        to_global(moved_cat.centroid, session.center)
-                    )
-                    cat_dict["centroid_unit"] = list(moved_cat.centroid_unit)
-                entity = f"E-SAD_{cat.entity_id}"
-                if entity in eff_disc_geometry:
-                    eff_disc_geometry[entity] = rotate_disc_geometry(
-                        eff_disc_geometry[entity], cat_rot
-                    )
-            runtime_catastrophes = moved_cats
-
-            # The visible ring tubes were emitted above from the pre-move
-            # units.  Redraw them from the moved boundaries so the ring on the
-            # sphere follows the dragged CP (annulled rings included).
-            ring_pts = vtkPoints()
-            ring_lines = vtkCellArray()
-            pt_counter = 0
-            for unit in units:
-                if len(unit.members) <= 1:
-                    continue
-                ring = unit.boundary_ring
-                n_r = len(ring)
-                if n_r < 3:
-                    continue
-                for rp in ring:
-                    g = to_global(radial_offset(rp.position, 1.008), session.center)
-                    ring_pts.InsertNextPoint(g[0], g[1], g[2])
-                ring_lines.InsertNextCell(n_r + 1)
-                for k in range(n_r):
-                    ring_lines.InsertCellPoint(pt_counter + k)
-                ring_lines.InsertCellPoint(pt_counter)
-                pt_counter += n_r
-            cluster_rings_poly.SetPoints(ring_pts)
-            cluster_rings_poly.SetLines(ring_lines)
-            cluster_rings_poly.Modified()
-            cluster_rings_actor.SetVisibility(bool(state.show_rings and pt_counter > 0))
-            a_ring_pts = vtkPoints()
-            a_ring_lines = vtkCellArray()
-            a_pt_counter = 0
-            for unit in units:
-                if unit.unit_id not in annihilated_unit_ids:
-                    continue
-                a_ring = unit.boundary_ring
-                n_ar = len(a_ring)
-                if n_ar < 3:
-                    continue
-                for rp in a_ring:
-                    g = to_global(radial_offset(rp.position, 1.014), session.center)
-                    a_ring_pts.InsertNextPoint(g[0], g[1], g[2])
-                a_ring_lines.InsertNextCell(n_ar + 1)
-                for k in range(n_ar):
-                    a_ring_lines.InsertCellPoint(a_pt_counter + k)
-                a_ring_lines.InsertCellPoint(a_pt_counter)
-                a_pt_counter += n_ar
-            annulled_rings_poly.SetPoints(a_ring_pts)
-            annulled_rings_poly.SetLines(a_ring_lines)
-            annulled_rings_poly.Modified()
-            annulled_rings_actor.SetVisibility(
-                bool(state.show_rings and a_pt_counter > 0)
-            )
 
         # 6. Populate CP glyph point sets from the (possibly reduced) CP set.
         maxima_pts.Reset()
@@ -4991,12 +4815,11 @@ def run_sphere_viewer(
         # maximum be captured at its boundary rather than its centre point, and
         # -- because it is an ELLIPSE, not a disc -- what stops a long thin
         # corridor from occluding a ray that passes wide of its minor axis.
-        if not disc_by_vertex_moved:
-            disc_by_vertex = {
-                m.vertex_id: disc_geometry_from_cluster(cl)
-                for cl in clusters
-                for m in cl.members
-            }
+        disc_by_vertex = {
+            m.vertex_id: disc_geometry_from_cluster(cl)
+            for cl in clusters
+            for m in cl.members
+        }
         connection_pool = build_connection_pool(
             basin_centers=basin_centers,
             raw_saddles=morse_res.saddles,
@@ -7207,354 +7030,6 @@ def run_sphere_viewer(
     world_coord = vtkCoordinate()
     world_coord.SetCoordinateSystemToWorld()
 
-    def _sphere_local_hit_from_display(
-        disp_x: float, disp_y: float
-    ) -> tuple[float, float, float] | None:
-        """Intersect a display-space ray with the atom sphere.
-
-        Args:
-            disp_x: Render-window display x coordinate (pixels).
-            disp_y: Render-window display y coordinate (pixels, origin bottom).
-
-        Returns:
-            The centred-frame hit point rescaled to the sphere radius, or None
-            when the ray misses the sphere.
-        """
-        renderer.SetDisplayPoint(disp_x, disp_y, 0.0)
-        renderer.DisplayToWorld()
-        near = renderer.GetWorldPoint()
-        renderer.SetDisplayPoint(disp_x, disp_y, 1.0)
-        renderer.DisplayToWorld()
-        far = renderer.GetWorldPoint()
-        nw = near[3] if near[3] not in (0.0, None) else 1.0
-        fw = far[3] if far[3] not in (0.0, None) else 1.0
-        origin = (near[0] / nw, near[1] / nw, near[2] / nw)
-        far_w = (far[0] / fw, far[1] / fw, far[2] / fw)
-        direction = (
-            far_w[0] - origin[0],
-            far_w[1] - origin[1],
-            far_w[2] - origin[2],
-        )
-        hit = ray_sphere_intersection(
-            origin, direction, session.center, session.sphere_radius
-        )
-        if hit is None:
-            return None
-        return rescale_to_sphere(to_local(hit, session.center), session.sphere_radius)
-
-    def _cp_hit_at_display(disp_x: float, disp_y: float) -> dict[str, Any] | None:
-        """Return the visible CP UI dict nearest a display coordinate.
-
-        Effective CP glyphs are tested first (they sit at set centroids), then
-        raw CPs, with the same thresholds the click picker uses: 0.15 Angstrom
-        in 3-D and a screen-space fallback for effective glyphs (25 px).  Raw
-        glyphs have no separate screen-space fallback today; a 35 px fallback
-        on the raw CP world position lets the drag grab the same glyph the
-        operator sees.
-
-        Args:
-            disp_x: Render-window display x coordinate.
-            disp_y: Render-window display y coordinate.
-
-        Returns:
-            The matching effective or raw CP dict, or None.
-        """
-        picker.Pick(disp_x, disp_y, 0, renderer)
-        if picker.GetActor() is not None:
-            pick_pos = picker.GetPickPosition()
-            pick_local = to_local(pick_pos, session.center)
-            best_eff: dict[str, Any] | None = None
-            min_eff = float("inf")
-            for eff_dict in runtime_effective_cps:
-                p = eff_dict["position"]
-                d = math.sqrt(
-                    (p[0] - pick_pos[0]) ** 2
-                    + (p[1] - pick_pos[1]) ** 2
-                    + (p[2] - pick_pos[2]) ** 2
-                )
-                if d < min_eff:
-                    min_eff = d
-                    best_eff = eff_dict
-            if best_eff is not None and min_eff <= 0.15:
-                return best_eff
-            best_cp: CriticalPoint | None = None
-            min_cp = float("inf")
-            for cp in runtime_cps:
-                if cp.vertex_id in runtime_hidden_vertex_ids:
-                    continue
-                p = cp.position
-                d = math.sqrt(
-                    (p[0] - pick_local[0]) ** 2
-                    + (p[1] - pick_local[1]) ** 2
-                    + (p[2] - pick_local[2]) ** 2
-                )
-                if d < min_cp:
-                    min_cp = d
-                    best_cp = cp
-            if best_cp is not None and min_cp <= 0.15:
-                cp_id = raw_cp_id(best_cp)
-                for cp_dict in _state_list(state.all_cps_list, "all_cps_list"):
-                    if (
-                        not cp_dict.get("is_effective", False)
-                        and cp_dict.get("id_label") == cp_id
-                    ):
-                        return cp_dict
-
-        min_eff_screen = float("inf")
-        eff_screen_dict: dict[str, Any] | None = None
-        for eff_dict in runtime_effective_cps:
-            p = eff_dict["position"]
-            world_coord.SetValue(p[0], p[1], p[2])
-            item_disp = world_coord.GetComputedDisplayValue(renderer)
-            sdx = item_disp[0] - disp_x
-            sdy = item_disp[1] - disp_y
-            dist = math.sqrt(sdx * sdx + sdy * sdy)
-            if dist < min_eff_screen:
-                min_eff_screen = dist
-                eff_screen_dict = eff_dict
-        if eff_screen_dict is not None and min_eff_screen <= 25.0:
-            return eff_screen_dict
-
-        min_cp_screen = float("inf")
-        cp_screen_dict: dict[str, Any] | None = None
-        for cp_dict in _state_list(state.all_cps_list, "all_cps_list"):
-            if cp_dict.get("is_effective", False) or cp_dict.get("is_hidden", False):
-                continue
-            p = cp_dict["position"]
-            world_coord.SetValue(p[0], p[1], p[2])
-            item_disp = world_coord.GetComputedDisplayValue(renderer)
-            sdx = item_disp[0] - disp_x
-            sdy = item_disp[1] - disp_y
-            dist = math.sqrt(sdx * sdx + sdy * sdy)
-            if dist < min_cp_screen:
-                min_cp_screen = dist
-                cp_screen_dict = cp_dict
-        if cp_screen_dict is not None and min_cp_screen <= 30.0:
-            return cp_screen_dict
-        return None
-
-    def _drag_preview_ring(
-        target: dict[str, Any], local_hit: tuple[float, float, float]
-    ) -> list[BoundaryRingPoint]:
-        """Build the preview boundary ring for a dragged CP.
-
-        The ring belongs to the target's owning unit or cluster; it is rotated
-        from the automatic centre to the candidate position so the preview
-        matches what release will commit.
-
-        Args:
-            target: The CP UI dict being dragged.
-            local_hit: Candidate centred-frame position on the sphere.
-
-        Returns:
-            The rotated ring points (possibly empty when the target has no
-            multi-CP boundary).
-        """
-        target_id = str(target.get("id_label", ""))
-        by_owner = entity_owner_id(target_id)
-        vertex = raw_target_vertex(target_id)
-        for unit in runtime_units:
-            if by_owner is not None and unit.unit_id == by_owner:
-                return rotate_ring_points(
-                    unit.boundary_ring,
-                    sphere_rotation(unit.centroid, local_hit, session.sphere_radius),
-                )
-            if vertex is not None and any(m.vertex_id == vertex for m in unit.members):
-                return rotate_ring_points(
-                    unit.boundary_ring,
-                    sphere_rotation(unit.centroid, local_hit, session.sphere_radius),
-                )
-        if by_owner is not None:
-            for cat in runtime_catastrophes:
-                if cat.entity_id == by_owner and cat.boundary_ring:
-                    return rotate_ring_points(
-                        cat.boundary_ring,
-                        sphere_rotation(cat.centroid, local_hit, session.sphere_radius),
-                    )
-        if vertex is not None:
-            for cl in runtime_clusters:
-                if any(m.vertex_id == vertex for m in cl.members) and cl.boundary_ring:
-                    return rotate_ring_points(
-                        cl.boundary_ring,
-                        sphere_rotation(cl.centroid, local_hit, session.sphere_radius),
-                    )
-        return []
-
-    def _show_drag_preview(
-        target: dict[str, Any], local_hit: tuple[float, float, float]
-    ) -> None:
-        """Place the amber preview marker and boundary ring.
-
-        Args:
-            target: The CP UI dict being dragged.
-            local_hit: Candidate centred-frame position on the sphere.
-        """
-        world = to_global(local_hit, session.center)
-        drag_marker_src.SetRadius(
-            0.060 * _state_number(state.cp_glyph_scale, "cp_glyph_scale")
-        )
-        drag_marker_src.Update()
-        marker_pts = vtkPoints()
-        marker_pts.InsertNextPoint(world[0], world[1], world[2])
-        _drag_marker_poly.SetPoints(marker_pts)
-        _drag_marker_poly.Modified()
-        drag_marker_actor.SetVisibility(True)
-        ring = _drag_preview_ring(target, local_hit)
-        pts = vtkPoints()
-        lines = vtkCellArray()
-        n = len(ring)
-        if n >= 3:
-            for rp in ring:
-                g = to_global(radial_offset(rp.position, 1.012), session.center)
-                pts.InsertNextPoint(g[0], g[1], g[2])
-            lines.InsertNextCell(n + 1)
-            for k in range(n):
-                lines.InsertCellPoint(k)
-            lines.InsertCellPoint(0)
-        drag_ring_poly.SetPoints(pts)
-        drag_ring_poly.SetLines(lines)
-        drag_ring_poly.Modified()
-        drag_ring_actor.SetVisibility(n >= 3)
-
-    def _hide_drag_preview() -> None:
-        """Hide the drag preview marker and boundary ring."""
-        drag_marker_actor.SetVisibility(False)
-        drag_ring_actor.SetVisibility(False)
-
-    def _cancel_active_drag() -> None:
-        """Drop any in-progress drag and restore the trackball style."""
-        nonlocal drag_state
-        drag_state = None
-        _hide_drag_preview()
-        interactor.SetInteractorStyle(trackball_style)
-
-    def _commit_local_move(
-        target_id: str, local_hit: tuple[float, float, float]
-    ) -> None:
-        """Store one local move override and rebuild the topology.
-
-        Args:
-            target_id: The raw or effective CP id.
-            local_hit: Centred-frame position on the sphere.
-        """
-        current = _state_dict(state.local_overrides, "local_overrides")
-        moves = [
-            m
-            for m in current.get("moves", [])
-            if isinstance(m, dict) and m.get("target_id") != target_id
-        ]
-        moves.append(
-            {
-                "target_id": target_id,
-                "position": [local_hit[0], local_hit[1], local_hit[2]],
-            }
-        )
-        state.local_overrides = {
-            "combines": list(current.get("combines", [])),
-            "moves": moves,
-        }
-
-    # Drag observers run on the server interactor, whose events trame-vtk
-    # forwards from the canvas (viewport.mouse.interaction).  During a drag the
-    # style is swapped to vtkInteractorStyleUser so the trackball camera does
-    # not rotate.
-    DRAG_START_PIXELS = 4.0
-
-    def _on_interactor_press(_obj: Any, _event: Any) -> None:
-        """Begin a CP drag if the press lands on a visible glyph."""
-        nonlocal drag_state
-        if _state_str(state.move_target_id, "move_target_id"):
-            return
-        try:
-            ex, ey = interactor.GetEventPosition()
-            hit = _cp_hit_at_display(float(ex), float(ey))
-            if hit is None:
-                return
-            target_id = str(hit.get("id_label", ""))
-            if not target_id:
-                return
-            # A single press without movement falls through to the normal
-            # click picker (selection) on the trailing DOM click; the latch is
-            # only set when a real drag commits.
-            drag_state = {
-                "target": dict(hit),
-                "target_id": target_id,
-                "start_xy": (float(ex), float(ey)),
-                "last_local": None,
-                "moved": False,
-            }
-            interactor.SetInteractorStyle(passive_drag_style)
-            state.drag_target_id = target_id
-            state.override_message = f"Dragging {target_id} — release to apply."
-            render_window.Render()
-            request_view_update()
-        except (ValueError, TypeError, RuntimeError) as exc:
-            print(f"[sphere_viewer] drag press error: {exc}")
-
-    def _on_interactor_move(_obj: Any, _event: Any) -> None:
-        """Update the preview while the left button is down on a CP."""
-        nonlocal drag_state
-        if drag_state is None:
-            return
-        try:
-            ex, ey = interactor.GetEventPosition()
-            dx = float(ex) - drag_state["start_xy"][0]
-            dy = float(ey) - drag_state["start_xy"][1]
-            if math.hypot(dx, dy) >= DRAG_START_PIXELS:
-                drag_state["moved"] = True
-            local_hit = _sphere_local_hit_from_display(float(ex), float(ey))
-            if local_hit is None:
-                return
-            drag_state["last_local"] = local_hit
-            _show_drag_preview(drag_state["target"], local_hit)
-            render_window.Render()
-            request_view_update()
-        except (ValueError, TypeError, RuntimeError) as exc:
-            print(f"[sphere_viewer] drag move error: {exc}")
-
-    def _on_interactor_release(_obj: Any, _event: Any) -> None:
-        """Commit the drag on release, restore the trackball style."""
-        nonlocal drag_state, suppress_scene_click
-        interactor.SetInteractorStyle(trackball_style)
-        if drag_state is None:
-            return
-        active = drag_state
-        drag_state = None
-        state.drag_target_id = ""
-        _hide_drag_preview()
-        try:
-            if active["moved"] and active["last_local"] is not None:
-                target_id = active["target_id"]
-                _commit_local_move(target_id, active["last_local"])
-                state.override_message = f"Moved {target_id} locally."
-                suppress_scene_click = True
-
-                # The trailing DOM click fires after this release; clear the
-                # latch shortly after so a later real click is not swallowed
-                # when the browser emits no click (e.g. pointer capture).
-                update_field()
-
-                def _clear_click_suppress() -> None:
-                    nonlocal suppress_scene_click
-                    suppress_scene_click = False
-
-                try:
-                    asyncio.get_event_loop().call_later(0.35, _clear_click_suppress)
-                except Exception:
-                    _clear_click_suppress()
-            else:
-                state.override_message = ""
-                render_window.Render()
-                request_view_update()
-        except (ValueError, TypeError, RuntimeError) as exc:
-            print(f"[sphere_viewer] drag release error: {exc}")
-            render_window.Render()
-            request_view_update()
-
-    interactor.AddObserver(vtkCommand.LeftButtonPressEvent, _on_interactor_press)
-    interactor.AddObserver(vtkCommand.MouseMoveEvent, _on_interactor_move)
-    interactor.AddObserver(vtkCommand.LeftButtonReleaseEvent, _on_interactor_release)
-
     @ctrl.add("on_scene_click")
     def on_scene_click(
         click_x: float | None = None,
@@ -7562,11 +7037,7 @@ def run_sphere_viewer(
         client_w: float | None = None,
         client_h: float | None = None,
     ) -> None:
-        nonlocal suppress_scene_click
         try:
-            if suppress_scene_click:
-                suppress_scene_click = False
-                return
             if click_x is None or click_y is None:
                 return
 
@@ -7580,12 +7051,49 @@ def run_sphere_viewer(
             disp_y = (1.0 - norm_y) * h
 
             # Armed move: place the pending CP on the atom sphere and consume
-            # the click instead of picking.
+            # the click instead of picking.  The ray runs through the click from
+            # the near to the far clip plane and is intersected with the atom
+            # sphere; the centred-frame hit is stored as a local move override.
             move_target = _state_str(state.move_target_id, "move_target_id")
             if move_target:
-                local_hit = _sphere_local_hit_from_display(disp_x, disp_y)
-                if local_hit is not None:
-                    _commit_local_move(move_target, local_hit)
+                renderer.SetDisplayPoint(disp_x, disp_y, 0.0)
+                renderer.DisplayToWorld()
+                near = renderer.GetWorldPoint()
+                renderer.SetDisplayPoint(disp_x, disp_y, 1.0)
+                renderer.DisplayToWorld()
+                far = renderer.GetWorldPoint()
+                nw = near[3] if near[3] not in (0.0, None) else 1.0
+                fw = far[3] if far[3] not in (0.0, None) else 1.0
+                origin = (near[0] / nw, near[1] / nw, near[2] / nw)
+                far_w = (far[0] / fw, far[1] / fw, far[2] / fw)
+                direction = (
+                    far_w[0] - origin[0],
+                    far_w[1] - origin[1],
+                    far_w[2] - origin[2],
+                )
+                hit = ray_sphere_intersection(
+                    origin, direction, session.center, session.sphere_radius
+                )
+                if hit is not None:
+                    local_hit = rescale_to_sphere(
+                        to_local(hit, session.center), session.sphere_radius
+                    )
+                    current = _state_dict(state.local_overrides, "local_overrides")
+                    moves = [
+                        m
+                        for m in current.get("moves", [])
+                        if isinstance(m, dict) and m.get("target_id") != move_target
+                    ]
+                    moves.append(
+                        {
+                            "target_id": move_target,
+                            "position": [local_hit[0], local_hit[1], local_hit[2]],
+                        }
+                    )
+                    state.local_overrides = {
+                        "combines": list(current.get("combines", [])),
+                        "moves": moves,
+                    }
                     state.move_target_id = ""
                     state.override_message = f"Moved {move_target} locally."
                     update_field()
@@ -7655,6 +7163,8 @@ def run_sphere_viewer(
                     best_cluster.spatial_diameter, 0.15
                 ):
                     for cl_dict in _state_list(state.clusters_list, "clusters_list"):
+                        # A bridged corridor row is keyed by its MS id, so match
+                        # the picked raw cluster against the row's origin list.
                         if (
                             cl_dict["id"] == best_cluster.cluster_id
                             or best_cluster.cluster_id in cl_dict.get("origin_ids", [])
@@ -7971,8 +7481,6 @@ def run_sphere_viewer(
         state.override_selection = []
         state.move_target_id = ""
         state.override_message = ""
-        state.drag_target_id = ""
-        _cancel_active_drag()
         highlight_actor.SetVisibility(False)
         basin_center_actor.SetVisibility(False)
         wedge_inner_actor.SetVisibility(False)
@@ -8247,8 +7755,6 @@ def run_sphere_viewer(
         # reload (clear_analysis_visuals dropped the previous session's layer)
         # and before the single rebuild below.
         state.local_overrides = dict(plan.local_overrides)
-        state.drag_target_id = ""
-        _cancel_active_drag()
 
         update_field()
         # The overlay LAST, after the rebuild: the rebuild re-emits the field's
@@ -10644,9 +10150,8 @@ def run_sphere_viewer(
                             "table or the Inspector) and combine them into one "
                             "LC# unit; the result follows the same net-index "
                             "rule as automatic reduction. Non-neutral results "
-                            "are allowed with a warning. Drag a CP glyph on the "
-                            "sphere to move it together with its excision "
-                            "boundary (or use Move selected CP to click-place).",
+                            "are allowed with a warning. Moves place the "
+                            "selected CP on the clicked point of the sphere.",
                             classes="text-caption text-medium-emphasis mb-2",
                         )
                         with html.Div(
