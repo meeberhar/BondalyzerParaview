@@ -151,7 +151,14 @@ from gba_topology2.src.local_override import (
     apply_effective_cp_moves,
     apply_local_combines,
     apply_raw_cp_moves,
+    catastrophe_boundary_rotation,
+    cluster_boundary_rotation,
     local_move_map,
+    rotate_catastrophe_boundary,
+    rotate_cluster_boundary,
+    rotate_disc_geometry,
+    rotate_unit_boundary,
+    unit_boundary_rotation,
 )
 from gba_topology2.src.max_connection import (
     ConnectionTarget,
@@ -1036,6 +1043,66 @@ def stage_local_moves(ctx: RunContext) -> dict[str, Any]:
     ctx.effective_cps = apply_effective_cp_moves(
         ctx.effective_cps, moves, ctx.center, ctx.sphere_radius
     )
+    # Drag the excision boundary with the CP: rotate each moved unit's ring,
+    # centroid and disc geometry by the same minimal sphere rotation the
+    # viewer uses, and reflect the moved centroid in clusters_ui.
+    moved_units = []
+    unit_rotations: dict[str, Any] = {}
+    any_unit_moved = False
+    for unit in ctx.units:
+        rot = unit_boundary_rotation(unit, moves, ctx.sphere_radius)
+        if rot is None:
+            moved_units.append(unit)
+            continue
+        unit_rotations[unit.unit_id] = rot
+        moved_units.append(rotate_unit_boundary(unit, rot))
+        any_unit_moved = True
+    ctx.units = moved_units
+    if any_unit_moved:
+        cluster_rotations = {}
+        for cl in ctx.clusters:
+            c_rot = cluster_boundary_rotation(cl, moves, ctx.sphere_radius)
+            if c_rot is not None:
+                cluster_rotations[cl.cluster_id] = c_rot
+        for row in ctx.clusters_ui:
+            c_rot = cluster_rotations.get(str(row.get("id", "")))
+            if c_rot is None:
+                continue
+            cl_match: MicroCluster | None = next(
+                (c for c in ctx.clusters if c.cluster_id == row["id"]), None
+            )
+            if cl_match is None:
+                continue
+            moved_cl = rotate_cluster_boundary(cl_match, c_rot)
+            row["centroid"] = list(to_global(moved_cl.centroid, ctx.center))
+        for entity, geom in list(ctx.eff_disc_geometry.items()):
+            owner = entity
+            for prefix in ("E-SAD_", "E-MAX_", "E-MIN_"):
+                if entity.startswith(prefix):
+                    owner = entity[len(prefix) :]
+                    break
+            unit_rot = unit_rotations.get(owner)
+            if unit_rot is not None:
+                ctx.eff_disc_geometry[entity] = rotate_disc_geometry(geom, unit_rot)
+                continue
+            cat = next((c for c in ctx.catastrophes if c.entity_id == owner), None)
+            if cat is not None:
+                c_rot = catastrophe_boundary_rotation(cat, moves, ctx.sphere_radius)
+                if c_rot is not None:
+                    ctx.eff_disc_geometry[entity] = rotate_disc_geometry(geom, c_rot)
+    moved_cats = []
+    for cat in ctx.catastrophes:
+        c_rot = catastrophe_boundary_rotation(cat, moves, ctx.sphere_radius)
+        if c_rot is None:
+            moved_cats.append(cat)
+            continue
+        moved_cat = rotate_catastrophe_boundary(cat, c_rot)
+        moved_cats.append(moved_cat)
+        for row in ctx.catastrophes_ui:
+            if row.get("id") == cat.entity_id:
+                row["centroid"] = list(to_global(moved_cat.centroid, ctx.center))
+                row["centroid_unit"] = list(moved_cat.centroid_unit)
+    ctx.catastrophes = moved_cats
     return {"n_local_moves": len(local_move_map(moves))}
 
 

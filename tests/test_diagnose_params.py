@@ -428,7 +428,7 @@ class TestRunStages:
         assert max_zero.position == pytest.approx((0.0, 0.0, 1.0))
 
     def test_local_move_does_not_change_automatic_units(self) -> None:
-        """A move is applied after reduction, so automatic units are untouched."""
+        """The move stage rotates copies, so automatic units stay untouched."""
         ctx = _make_ctx(k_pitch=0.5)
         run_stages(ctx, stop_after="reduction")
         auto_units = [(u.unit_id, u.centroid) for u in ctx.units]
@@ -438,7 +438,7 @@ class TestRunStages:
             "combines": [],
             "moves": [{"target_id": "MAX_0", "position": [0.0, 0.0, 1.0]}],
         }
-        run_stages(ctx2, stop_after="local_moves")
+        run_stages(ctx2, stop_after="reduction")
         assert [(u.unit_id, u.centroid) for u in ctx2.units] == auto_units
 
     def test_local_effective_move_changes_displayed_position(self) -> None:
@@ -457,6 +457,32 @@ class TestRunStages:
         assert by_name["reduction"]["n_local_combines"] == 1
         assert by_name["reduction"]["n_local_moves"] == 1
         assert by_name["local_moves"]["n_local_moves"] == 1
+
+    def test_local_move_drags_the_excision_boundary(self) -> None:
+        """A raw move rotates the owning unit's boundary and centroid."""
+        ctx = _make_ctx(k_pitch=0.5)
+        run_stages(ctx, stop_after="reduction")
+        owner = next(u for u in ctx.units if any(m.vertex_id == 0 for m in u.members))
+        assert owner.centroid == pytest.approx((1.0, 0.0, 0.0))
+        auto_radius = owner.as_cluster.angular_radius_rad
+        auto_ring = [p.position for p in owner.boundary_ring]
+
+        ctx2 = _make_ctx(k_pitch=0.5)
+        ctx2.local_overrides = {
+            "combines": [],
+            "moves": [{"target_id": "MAX_0", "position": [0.0, 0.0, 1.0]}],
+        }
+        by_name = dict(run_stages(ctx2, stop_after="local_moves"))
+        assert by_name["local_moves"]["n_local_moves"] == 1
+        moved = next(u for u in ctx2.units if any(m.vertex_id == 0 for m in u.members))
+        assert moved.centroid == pytest.approx((0.0, 0.0, 1.0), abs=1e-9)
+        assert moved.as_cluster.angular_radius_rad == pytest.approx(auto_radius)
+        assert [p.position for p in moved.boundary_ring] != auto_ring
+        for point in moved.boundary_ring:
+            assert float(np.linalg.norm(point.position)) == pytest.approx(1.0)
+        # The visible cluster row follows the moved boundary too.
+        row = next(r for r in ctx2.clusters_ui if r["id"] == moved.unit_id)
+        assert row["centroid"] == pytest.approx([0.0, 0.0, 1.0])
 
     def test_connect_stage_populates_connection_table(self) -> None:
         """The connect stage runs last and fills the Step 3 context fields.

@@ -33,10 +33,13 @@ from typing import Any, Protocol, TypeVar
 import numpy as np
 import numpy.typing as npt
 
+from gba_topology2.src.catastrophe_classifier import EffectiveCatastrophe
+from gba_topology2.src.max_connection import DiscGeometry
 from gba_topology2.src.micro_cluster import BoundaryRingPoint, MicroCluster
 from gba_topology2.src.morse_detector import CriticalPoint, MorseDetectionResult
 from gba_topology2.src.neutral_pair import union_geometry, union_spatial_diameter
 from gba_topology2.src.sphere_frame import to_global
+from gba_topology2.src.sphere_frame import unit as unit_vector
 
 __all__ = [
     "CombineUnit",
@@ -45,11 +48,23 @@ __all__ = [
     "apply_effective_cp_moves",
     "apply_local_combines",
     "apply_raw_cp_moves",
+    "catastrophe_boundary_rotation",
+    "cluster_boundary_rotation",
     "effective_move_position",
+    "entity_owner_id",
     "local_move_map",
     "raw_cp_id",
+    "raw_target_vertex",
     "ray_sphere_intersection",
     "rescale_to_sphere",
+    "rotate_catastrophe_boundary",
+    "rotate_cluster_boundary",
+    "rotate_disc_geometry",
+    "rotate_ring_points",
+    "rotate_unit_boundary",
+    "rotate_vector",
+    "sphere_rotation",
+    "unit_boundary_rotation",
 ]
 
 
@@ -594,6 +609,413 @@ def apply_effective_cp_moves(
             )
         out.append(item)
     return out
+
+
+def _effective_prefixes() -> tuple[str, ...]:
+    """Return the effective-critical-point id prefixes.
+
+    Returns:
+        The three effective id prefixes in display order.
+    """
+    return ("E-SAD_", "E-MAX_", "E-MIN_")
+
+
+def entity_owner_id(target_id: str) -> str | None:
+    """Return the owning unit or catastrophe id of an effective target id.
+
+    Args:
+        target_id: A move target id such as ``E-SAD_MC8`` or ``E-MAX_LC1``.
+
+    Returns:
+        The suffix after the effective prefix (``MC8``, ``LC1``, ``CAT_1``),
+        or None when ``target_id`` is not an effective id.
+    """
+    for prefix in _effective_prefixes():
+        if target_id.startswith(prefix):
+            return target_id[len(prefix) :]
+    return None
+
+
+def raw_target_vertex(target_id: str) -> int | None:
+    """Return the mesh vertex id of a raw CP target id.
+
+    Args:
+        target_id: A move target id such as ``SAD_561`` or ``MAX_410``.
+
+    Returns:
+        The integer vertex id, or None when ``target_id`` is not a raw id.
+    """
+    for prefix in ("MAX_", "MIN_", "SAD_"):
+        if target_id.startswith(prefix):
+            tail = target_id[len(prefix) :]
+            if tail.lstrip("-").isdigit():
+                return int(tail)
+    return None
+
+
+def sphere_rotation(
+    from_position: npt.ArrayLike,
+    to_position: npt.ArrayLike,
+    sphere_radius: float = 1.0,
+) -> npt.NDArray[np.float64]:
+    """Return the minimal rotation taking one sphere point to another.
+
+    The two positions are reduced to their radial directions, so the angle is
+    the great-circle angle between them and the rotation axis is perpendicular
+    to both.  Coincident directions give the identity; antipodal directions
+    rotate by pi about a deterministic perpendicular axis.
+
+    Args:
+        from_position: Starting point, centred frame.
+        to_position: Target point, centred frame.
+        sphere_radius: Sphere radius (unused beyond API symmetry; directions
+            are normalised).
+
+    Returns:
+        A (3, 3) proper rotation matrix.
+    """
+    a = unit_vector(from_position)
+    b = unit_vector(to_position)
+    if a is None or b is None:
+        return np.eye(3, dtype=np.float64)
+    cross = np.cross(a, b)
+    sin_angle = float(np.linalg.norm(cross))
+    cos_angle = float(np.dot(a, b))
+    if sin_angle < 1e-12:
+        if cos_angle > 0.0:
+            return np.eye(3, dtype=np.float64)
+        # Antipodal: pick a deterministic axis perpendicular to ``a``.
+        helper = (
+            np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        )
+        axis = np.cross(a, helper)
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-12:
+            return np.eye(3, dtype=np.float64)
+        axis = axis / norm
+        angle = math.pi
+    else:
+        axis = cross / sin_angle
+        angle = math.atan2(sin_angle, cos_angle)
+    x, y, z = (float(axis[0]), float(axis[1]), float(axis[2]))
+    skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
+    identity = np.eye(3, dtype=np.float64)
+    return identity + math.sin(angle) * skew + (1.0 - math.cos(angle)) * (skew @ skew)
+
+
+def rotate_vector(
+    vector: npt.ArrayLike, rotation: npt.ArrayLike
+) -> tuple[float, float, float]:
+    """Apply a rotation matrix to a centred-frame vector.
+
+    Args:
+        vector: (3,) vector.
+        rotation: (3, 3) rotation matrix.
+
+    Returns:
+        The rotated vector as a float tuple.
+    """
+    mat = np.asarray(rotation, dtype=np.float64)
+    vec = np.asarray(vector, dtype=np.float64)
+    out = mat @ vec
+    return (float(out[0]), float(out[1]), float(out[2]))
+
+
+def rotate_ring_points(
+    ring: Sequence[BoundaryRingPoint], rotation: npt.ArrayLike
+) -> list[BoundaryRingPoint]:
+    """Rotate every point of a boundary ring, preserving its sample angles.
+
+    Args:
+        ring: Ring points in the centred frame.
+        rotation: (3, 3) rotation matrix (see :func:`sphere_rotation`).
+
+    Returns:
+        New ring points with rotated positions and unchanged ``phi_rad``.
+    """
+    return [
+        BoundaryRingPoint(
+            phi_rad=rp.phi_rad, position=rotate_vector(rp.position, rotation)
+        )
+        for rp in ring
+    ]
+
+
+def rotate_cluster_boundary(
+    cluster: MicroCluster, rotation: npt.ArrayLike
+) -> MicroCluster:
+    """Rotate a micro-cluster boundary rigidly on the sphere.
+
+    The centroid, unit radial, boundary ring and principal axis move; every
+    radius and extent field is unchanged, so the excision boundary keeps its
+    shape and angular size and simply follows the rotated centre.
+
+    Args:
+        cluster: The micro-cluster (or unit's ``as_cluster`` view).
+        rotation: (3, 3) rotation matrix.
+
+    Returns:
+        A new MicroCluster with rotated geometry.
+    """
+    new_centroid = rotate_vector(cluster.centroid, rotation)
+    new_centroid_unit = unit_vector(new_centroid)
+    axis = cluster.principal_axis_unit
+    has_axis = float(np.linalg.norm(np.asarray(axis, dtype=np.float64))) > 1e-12
+    new_axis = rotate_vector(axis, rotation) if has_axis else (0.0, 0.0, 0.0)
+    return replace(
+        cluster,
+        centroid=new_centroid,
+        centroid_unit=(
+            (
+                float(new_centroid_unit[0]),
+                float(new_centroid_unit[1]),
+                float(new_centroid_unit[2]),
+            )
+            if new_centroid_unit is not None
+            else cluster.centroid_unit
+        ),
+        boundary_ring=rotate_ring_points(cluster.boundary_ring, rotation),
+        principal_axis_unit=new_axis,
+    )
+
+
+def rotate_catastrophe_boundary(
+    catastrophe: EffectiveCatastrophe, rotation: npt.ArrayLike
+) -> EffectiveCatastrophe:
+    """Rotate a catastrophe boundary ring rigidly on the sphere.
+
+    Args:
+        catastrophe: The catastrophe constellation.
+        rotation: (3, 3) rotation matrix.
+
+    Returns:
+        A new EffectiveCatastrophe with rotated centroid and ring.
+    """
+    new_centroid = rotate_vector(catastrophe.centroid, rotation)
+    new_unit = unit_vector(new_centroid)
+    return replace(
+        catastrophe,
+        centroid=new_centroid,
+        centroid_unit=(
+            (float(new_unit[0]), float(new_unit[1]), float(new_unit[2]))
+            if new_unit is not None
+            else catastrophe.centroid_unit
+        ),
+        boundary_ring=rotate_ring_points(catastrophe.boundary_ring, rotation),
+    )
+
+
+def rotate_disc_geometry(disc: DiscGeometry, rotation: npt.ArrayLike) -> DiscGeometry:
+    """Rotate the fitted major axis of an excision disc geometry.
+
+    Radii are invariant under the rigid sphere rotation; only the principal
+    axis direction changes.
+
+    Args:
+        disc: The fitted disc geometry.
+        rotation: (3, 3) rotation matrix.
+
+    Returns:
+        A new DiscGeometry with the rotated principal axis.
+    """
+    axis = disc.principal_axis_unit
+    if float(np.linalg.norm(np.asarray(axis, dtype=np.float64))) <= 1e-12:
+        return disc
+    return replace(disc, principal_axis_unit=rotate_vector(axis, rotation))
+
+
+def _compose_rotation(
+    overall: npt.NDArray[np.float64], step: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Compose a step rotation on the left of an accumulated rotation.
+
+    Args:
+        overall: Accumulated rotation matrix.
+        step: Next rotation matrix applied in the parent frame.
+
+    Returns:
+        ``step @ overall``.
+    """
+    return step @ overall
+
+
+def unit_boundary_rotation(
+    unit_obj: CombineUnit,
+    moves: Iterable[Mapping[str, Any]],
+    sphere_radius: float = 1.0,
+) -> npt.NDArray[np.float64] | None:
+    """Compute the boundary rotation a unit's local moves imply.
+
+    A move whose target is the unit's effective id rotates the unit from its
+    centroid to the stored position.  A raw target that is a member of the unit
+    rotates it from that member's automatic position to the stored position.
+    Multiple moves compose in move-list order (last entry per target wins via
+    :func:`local_move_map`).
+
+    Args:
+        unit_obj: The reduction unit (or a local union).
+        moves: Move specs from ``local_overrides.moves``.
+        sphere_radius: Sphere radius R.
+
+    Returns:
+        The composed (3, 3) rotation, or None when the unit is not targeted.
+    """
+    by_id = local_move_map(moves)
+    if not by_id:
+        return None
+    overall = np.eye(3, dtype=np.float64)
+    applied = False
+    members_by_vertex = {m.vertex_id: m for m in unit_obj.members}
+    for target, pos in by_id.items():
+        dest = rescale_to_sphere(pos, sphere_radius)
+        owner = entity_owner_id(target)
+        if owner is not None and owner == unit_obj.unit_id:
+            centre = overall @ np.asarray(
+                unit_obj.as_cluster.centroid, dtype=np.float64
+            )
+            step = sphere_rotation(centre, dest, sphere_radius)
+            overall = _compose_rotation(overall, step)
+            applied = True
+            continue
+        vertex = raw_target_vertex(target)
+        if vertex is not None and vertex in members_by_vertex:
+            member = members_by_vertex[vertex]
+            current = overall @ np.asarray(member.position, dtype=np.float64)
+            step = sphere_rotation(current, dest, sphere_radius)
+            overall = _compose_rotation(overall, step)
+            applied = True
+    return overall if applied else None
+
+
+def rotate_unit_boundary(unit_obj: Any, rotation: npt.ArrayLike) -> Any:
+    """Return a copy of a reduction unit with its boundary rotated.
+
+    The unit's centroid, centroid radial, boundary ring and ``as_cluster`` view
+    rotate rigidly; member CPs and all index counts are untouched.
+
+    Args:
+        unit_obj: A dataclass reduction unit (``ReductionUnit`` / local union).
+        rotation: (3, 3) rotation matrix.
+
+    Returns:
+        A replaced copy of the unit.
+    """
+    mat = np.asarray(rotation, dtype=np.float64)
+    new_centroid = rotate_vector(unit_obj.as_cluster.centroid, mat)
+    new_unit = unit_vector(new_centroid)
+    new_cluster = rotate_cluster_boundary(unit_obj.as_cluster, mat)
+    return replace(
+        unit_obj,
+        centroid=new_centroid,
+        centroid_unit=(
+            (float(new_unit[0]), float(new_unit[1]), float(new_unit[2]))
+            if new_unit is not None
+            else unit_obj.as_cluster.centroid_unit
+        ),
+        boundary_ring=rotate_ring_points(unit_obj.as_cluster.boundary_ring, mat),
+        as_cluster=new_cluster,
+    )
+
+
+def cluster_boundary_rotation(
+    cluster: MicroCluster,
+    moves: Iterable[Mapping[str, Any]],
+    sphere_radius: float = 1.0,
+) -> npt.NDArray[np.float64] | None:
+    """Compute the boundary rotation a micro-cluster's raw moves imply.
+
+    Only raw targets that are members of the cluster rotate it; effective
+    targets belong to the owning reduction unit and are handled by
+    :func:`unit_boundary_rotation`.
+
+    Args:
+        cluster: The micro-cluster.
+        moves: Move specs.
+        sphere_radius: Sphere radius R.
+
+    Returns:
+        The composed (3, 3) rotation, or None when the cluster is not targeted.
+    """
+    return unit_boundary_rotation(_ClusterUnitView(cluster), moves, sphere_radius)
+
+
+class _ClusterUnitView:
+    """Minimal CombineUnit view over a lone micro-cluster for rotation lookup.
+
+    Args:
+        cluster: The cluster to adapt.
+    """
+
+    def __init__(self, cluster: MicroCluster) -> None:
+        self._cluster = cluster
+
+    @property
+    def unit_id(self) -> str:
+        """The cluster id."""
+        return self._cluster.cluster_id
+
+    @property
+    def origin_ids(self) -> tuple[str, ...]:
+        """The single origin id."""
+        return (self._cluster.cluster_id,)
+
+    @property
+    def local_euler_index(self) -> int:
+        """The cluster net index."""
+        return self._cluster.local_euler_index
+
+    @property
+    def members(self) -> list[CriticalPoint]:
+        """The cluster members."""
+        return self._cluster.members
+
+    @property
+    def as_cluster(self) -> MicroCluster:
+        """The underlying cluster."""
+        return self._cluster
+
+
+def catastrophe_boundary_rotation(
+    catastrophe: EffectiveCatastrophe,
+    moves: Iterable[Mapping[str, Any]],
+    sphere_radius: float = 1.0,
+) -> npt.NDArray[np.float64] | None:
+    """Compute the boundary rotation a catastrophe's local moves imply.
+
+    The catastrophe's effective id is ``E-SAD_<entity_id>``; raw members can
+    also be targeted.
+
+    Args:
+        catastrophe: The catastrophe constellation.
+        moves: Move specs.
+        sphere_radius: Sphere radius R.
+
+    Returns:
+        The composed (3, 3) rotation, or None when not targeted.
+    """
+    by_id = local_move_map(moves)
+    if not by_id:
+        return None
+    overall = np.eye(3, dtype=np.float64)
+    applied = False
+    members_by_vertex = {m.vertex_id: m for m in catastrophe.all_members}
+    target_entity = f"E-SAD_{catastrophe.entity_id}"
+    for target, pos in by_id.items():
+        dest = rescale_to_sphere(pos, sphere_radius)
+        if target == target_entity:
+            current = overall @ np.asarray(catastrophe.centroid, dtype=np.float64)
+            step = sphere_rotation(current, dest, sphere_radius)
+            overall = _compose_rotation(overall, step)
+            applied = True
+            continue
+        vertex = raw_target_vertex(target)
+        if vertex is not None and vertex in members_by_vertex:
+            member = members_by_vertex[vertex]
+            current = overall @ np.asarray(member.position, dtype=np.float64)
+            step = sphere_rotation(current, dest, sphere_radius)
+            overall = _compose_rotation(overall, step)
+            applied = True
+    return overall if applied else None
 
 
 def ray_sphere_intersection(

@@ -10379,3 +10379,57 @@ members, raw/effective moves, rescale, ray-sphere hit/miss); diagnose tests
 by a move, raw/effective moves reach basin centers / effective positions); schema
 round-trip and v19 legacy; loader plan passthrough. ruff/mypy clean on the gated
 trees.
+
+### [Entry 10] Point-and-drag CP movement with the excision boundary
+
+**Motivation.** Click-to-place a CP (arm Move, then click) was precise but not
+the natural interaction. The operator asked for point-and-drag of a CP or
+effective CP on the atom sphere, with the excision boundary dragged along with
+it: moving a CP a few mesh pitches should carry its ring/disc rigidly, not clamp
+to the original boundary.
+
+**Feasibility (verified headless).** trame-vtk forwards canvas pointer events to
+the server `vtkRenderWindowInteractor` (`viewport.mouse.interaction`); observers
+on `LeftButtonPressEvent`, `MouseMoveEvent`, `LeftButtonReleaseEvent` receive
+render-window display coordinates via `interactor.GetEventPosition()`. Swapping
+the interactor style to `vtkInteractorStyleUser` on press and back to
+`vtkInteractorStyleTrackballCamera` on release suppresses camera rotation
+(confirmed: 0 deg camera motion across a press-drag-release sequence).
+
+**Boundary geometry (`local_override.py`).** For a moved target (effective
+`E-SAD_MC8` / `E-MAX_MC1`, or raw `SAD_561` / `MAX_410`), the owning unit or
+cluster is rotated by the minimal sphere rotation taking its automatic centroid
+(or member position) to the stored sphere position. `sphere_rotation`,
+`rotate_ring_points`, `rotate_cluster_boundary`, `rotate_catastrophe_boundary`,
+`rotate_unit_boundary` and `rotate_disc_geometry` keep every radius/extent
+field unchanged, so the ring's shape and angular size follow the CP. Targets map
+to owners via `entity_owner_id` / `raw_target_vertex`; multiple moves compose in
+move-list order with last-entry-wins from `local_move_map`.
+
+**Viewer interaction (`sphere_viewer.py`).** Press on a CP glyph starts a drag:
+a hit test mirrors the pick thresholds (0.15 A in 3-D, 25 px effective and
+30 px raw screen fallbacks), the style becomes passive, and an amber preview
+marker plus the rotated ring are drawn on every pointer move without rebuilding
+the topology. Releasing after >= 4 px of pointer travel replaces the target's
+entry in `local_overrides.moves` and runs the normal `update_field()` rebuild;
+the trailing DOM click is suppressed once so it does not clear selection. A
+press without movement still selects the CP as before. Step 5b applies both the
+CP moves and the boundary rotations to copies after automatic reduction, redraws
+the visible ring tubes (annulled rings included) and feeds the rotated discs and
+excision regions to the connection pool, launch seeds and basin-boundary
+returns. `runtime_units`/`runtime_clusters`/`runtime_catastrophes` carry the
+moved boundaries for preview and picking. Armed click-to-place remains available
+and shares the same commit path.
+
+**Headless replay (`diagnose_params.py`).** `stage_local_moves` also rotates the
+unit/cluster/catastrophe boundaries and disc principal axes by the same
+rotation, and updates `clusters_ui` centroids, so `stage_connect`'s
+`excision_regions` and boundary tables reflect the dragged boundary. Automatic
+stages remain untouched (rotation happens only in the copy stage).
+
+**Validation.** `tests/test_local_override.py` adds 8 rotation tests (proper
+rotation, ring shape/angular radius preserved, unit/cluster/catastrophe
+boundary moves, id parsers, disc axes, viewer static drag wiring);
+`tests/test_diagnose_params.py` adds a raw-move boundary-drag test and keeps the
+automatic-units-unchanged guarantee. Full suite passed (1987 tests); ruff/mypy
+clean on `gba_topology2 tests tools`.
