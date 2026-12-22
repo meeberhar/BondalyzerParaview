@@ -1,12 +1,14 @@
-"""Locator Workflow: the two-mode state machine that fronts the basin locator.
+"""Locator Workflow: the three-mode state machine that fronts the sphere viewer.
 
 Why this module exists
 ----------------------
 The sphere viewer grew one long drawer of controls for finding basins on the
-atom sphere. The wedge viewer is the *next* procedure, and it needs the same
-scene: the same ``.plt``, the same atom, the same field, the boundaries that
-were just located. The seam between them is therefore not a file and not a
-subprocess -- it is the viewer's own in-memory topology.
+atom sphere. The workflow now has three stages: assign the critical-point
+topology, discover the basins of that topology, and view the wedges of those
+basins. Each stage needs the same scene -- the same ``.plt``, the same atom,
+the same field, the topology and boundaries just produced -- so the seam
+between them is not a file and not a subprocess; it is the viewer's own
+in-memory state.
 
 So the integration is a mode switch at the top of the drawer, built the way
 ``BondalyzerParaView/trame_viewer.py`` builds its Viewer / SCA Tools / GBA Tools
@@ -19,8 +21,8 @@ state machine runs with no render window, no browser, and no trame state.
 The one rule that matters
 -------------------------
 **Changing mode is a panel-visibility event, never a scene event.** Clicking
-"View wedge" collapses the basin controls and must leave the 3D view exactly as
-the operator left it: same rings, same glyphs, same camera. The wedge panel
+"View Wedges" collapses the topology and basin controls and must leave the 3D
+view exactly as the operator left it: same rings, same glyphs, same camera. The wedge panel
 starts with one control, "Isolate wedge to be viewed", and the scene changes
 only when the operator *uses* it. A mode switch that redrew the scene would
 destroy the image the operator is looking at, which is the image they wanted to
@@ -28,7 +30,7 @@ keep.
 
 The handoff is one-way
 ----------------------
-What "View wedge" receives from the basin locator is the *image*: the sphere
+What "View Wedges" receives from the basin locator is the *image*: the sphere
 with the set of boundaries the locator had on screen. The wedge viewer treats
 that image as its starting point and never writes back into it. Isolation
 rewrites the boundary switches, so the viewer snapshots them at mode entry and
@@ -56,6 +58,7 @@ from typing import Any
 __all__ = [
     "DEFAULT_MODE",
     "ISOLATE_BUTTON_LABEL",
+    "MODE_ASSIGN_TOPOLOGY",
     "MODE_FIND_BASINS",
     "MODE_ICONS",
     "MODE_LABELS",
@@ -73,42 +76,53 @@ __all__ = [
     "basin_panel_v_if",
     "cp_label",
     "is_basin_mode",
+    "is_topology_mode",
     "is_valid_mode",
     "is_wedge_mode",
     "mode_label",
     "normalize_mode",
     "polarity_of",
     "select_wedge_for_viewing",
+    "topology_panel_v_if",
     "wedge_display_for_selection",
     "wedge_panel_v_if",
     "wedge_pin_for_selection",
     "wedge_status_message",
 ]
 
-#: The drawer's first mode: everything the sphere viewer does today.
+#: The drawer's first mode: assign the critical-point topology.
+MODE_ASSIGN_TOPOLOGY = "assign_topology"
+
+#: The second mode: discover the basins of the assigned topology.
 MODE_FIND_BASINS = "find_basins"
 
-#: The second mode: the wedge viewer, which consumes the basins just found.
+#: The third mode: the wedge viewer, which consumes the basins just found.
 MODE_VIEW_WEDGE = "view_wedge"
 
 #: The modes, in tab order.
-WORKFLOW_MODES: tuple[str, ...] = (MODE_FIND_BASINS, MODE_VIEW_WEDGE)
+WORKFLOW_MODES: tuple[str, ...] = (
+    MODE_ASSIGN_TOPOLOGY,
+    MODE_FIND_BASINS,
+    MODE_VIEW_WEDGE,
+)
 
 #: Tab labels, in the operator's words.
 MODE_LABELS: dict[str, str] = {
-    MODE_FIND_BASINS: "Find rho basins",
-    MODE_VIEW_WEDGE: "View wedge",
+    MODE_ASSIGN_TOPOLOGY: "Assign Topology",
+    MODE_FIND_BASINS: "Discover Basins",
+    MODE_VIEW_WEDGE: "View Wedges",
 }
 
 #: Tab icons, matching the viewer's existing ``mdi-*`` vocabulary.
 MODE_ICONS: dict[str, str] = {
+    MODE_ASSIGN_TOPOLOGY: "mdi-sitemap",
     MODE_FIND_BASINS: "mdi-target",
     MODE_VIEW_WEDGE: "mdi-shape-polygon-plus",
 }
 
-#: The mode the drawer opens in. The wedge viewer has nothing to show until a
-#: basin exists, so the basin locator is the only sensible entry point.
-DEFAULT_MODE: str = MODE_FIND_BASINS
+#: The mode the drawer opens in. A basin needs a topology first, so the
+#: topology-assignment stage is the entry point.
+DEFAULT_MODE: str = MODE_ASSIGN_TOPOLOGY
 
 #: The wedge panel's message before a pick has been armed.
 PICK_IDLE_MESSAGE = (
@@ -168,6 +182,18 @@ def normalize_mode(mode: Any) -> str:
     return mode if is_valid_mode(mode) else DEFAULT_MODE
 
 
+def is_topology_mode(mode: Any) -> bool:
+    """Whether topology-assignment controls belong on screen.
+
+    Args:
+        mode: The current mode.
+
+    Returns:
+        ``True`` in :data:`MODE_ASSIGN_TOPOLOGY`.
+    """
+    return normalize_mode(mode) == MODE_ASSIGN_TOPOLOGY
+
+
 def is_basin_mode(mode: Any) -> bool:
     """Whether basin-finding controls belong on screen.
 
@@ -202,6 +228,18 @@ def mode_label(mode: Any) -> str:
         Its label; the entry mode's label for an unknown value.
     """
     return MODE_LABELS[normalize_mode(mode)]
+
+
+def topology_panel_v_if(mode_var: str = "locator_mode") -> str:
+    """The ``v_if`` expression that keeps a topology panel on screen.
+
+    Args:
+        mode_var: Name of the trame state variable holding the mode.
+
+    Returns:
+        A JavaScript expression string for Vuetify's ``v_if``.
+    """
+    return f"{mode_var} === {MODE_ASSIGN_TOPOLOGY!r}"
 
 
 def basin_panel_v_if(mode_var: str = "locator_mode") -> str:

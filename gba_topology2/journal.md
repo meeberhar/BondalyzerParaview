@@ -10379,3 +10379,40 @@ members, raw/effective moves, rescale, ray-sphere hit/miss); diagnose tests
 by a move, raw/effective moves reach basin centers / effective positions); schema
 round-trip and v19 legacy; loader plan passthrough. ruff/mypy clean on the gated
 trees.
+
+
+### [Entry 11] Three-stage drawer: Assign Topology / Discover Basins / View Wedges
+
+**Motivation.** The drawer's two tabs ("Find rho basins" / "View wedge") mixed
+topology assignment and basin discovery in one long panel. The operator asked
+for three explicit stages: **Assign Topology** (the topology tools only),
+**Discover Basins** (the basin tools only), and **View Wedges** (unchanged).
+
+**Changes.**
+- `locator_workflow.py`: added `MODE_ASSIGN_TOPOLOGY = "assign_topology"`,
+  `is_topology_mode`, `topology_panel_v_if`; `WORKFLOW_MODES` is now
+  `(assign_topology, find_basins, view_wedge)`; labels are "Assign Topology",
+  "Discover Basins", "View Wedges"; `DEFAULT_MODE` is `assign_topology`.
+- `sphere_viewer.py`: the tab bar renders all three modes. Topology cards
+  (Atom Under Analysis, Atom & Mesh Geometry, Condensed Field & Mesh, Step 1
+  Morse, Step 2 Micro-Clusters, Selected Micro-Cluster inspector, Step 4
+  Saddle String Aggregation, Local Overrides, Step 5 Catastrophes & Ports,
+  Selected Catastrophe inspector, Step 6 Effective CPs & Harmonic Nudge,
+  Selected Critical Point inspector) are gated on
+  `locator_mode === 'assign_topology'`. Basin cards (Basins Step 1-4, selected
+  basin center inspector) are gated on `locator_mode === 'find_basins'`.
+  In Discover Basins the order is now: Step 1 Centers, Step 2 Launch Seeds,
+  Step 3 Vertex Targets, Step 4 Refine Connections, Basin Integration,
+  Boundary Overlay: Export, then Additional Tools. The former "Basins: Step 4
+  Additional Tools" card is renamed "Additional Tools" and wrapped in a
+  `VExpansionPanels`/`VExpansionPanel` bound to `additional_tools_open` (seeded
+  empty, so collapsed by default; toggle to open). The `@state.change("locator_mode")`
+  decorator on `on_locator_mode_change` was restored (it had been dropped in an
+  earlier merge).
+- Tests: `tests/test_locator_workflow.py` updated for three modes and the new
+  labels/entry mode; `tests/test_sphere_viewer_basin_groups.py` updated for the
+  renamed Additional Tools card.
+
+**Validation.** Full main suite 1977 passed; ruff/mypy clean on
+`gba_topology2 tests tools`; viewer smoke-launched on the committed fixture
+(HTTP 302).

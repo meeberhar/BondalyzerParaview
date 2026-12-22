@@ -878,7 +878,7 @@ class TestConnectionLoopWiring:
             src.index('html.Span("Basins: Step 2 Launch Seeds")'),
             src.index('html.Span("Basins: Step 3 Vertex Targets")'),
             src.index('html.Span("Basins: Step 4 Refine Connections")'),
-            src.index('html.Span("Basins: Step 4 Additional Tools")'),
+            src.index('html.Span("Additional Tools")'),
         ]
         assert order == sorted(order)
         # The loop switches live in the Step 3 card, not a later one.
@@ -1180,7 +1180,7 @@ class TestRefinementWiring:
         src = SOURCE.read_text(encoding="utf-8")
         card = src[
             src.index('html.Span("Basins: Step 4 Refine Connections")') : src.index(
-                'html.Span("Basins: Step 4 Additional Tools")'
+                'html.Span("Additional Tools")'
             )
         ]
         for key in REFINE_KEYS:

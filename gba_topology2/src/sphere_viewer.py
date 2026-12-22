@@ -236,6 +236,7 @@ from gba_topology2.src.locator_workflow import (
 )
 from gba_topology2.src.locator_workflow import (
     ISOLATE_BUTTON_LABEL,
+    MODE_ASSIGN_TOPOLOGY,
     MODE_FIND_BASINS,
     MODE_VIEW_WEDGE,
     PICK_SHOWN_ALL_MESSAGE,
@@ -3539,12 +3540,16 @@ def run_sphere_viewer(
     # by nothing in trame, so the palette is supplied to ``createVuetify()``
     # through ``vuetify_config=`` on the layout below.
     default_field = field_items[0]["value"] if field_items else "Electron Density"
-    # The workflow mode, the very top of the drawer: "Find rho basins" is
-    # everything below, "View wedge" collapses it and shows the wedge panel.
+    # The workflow mode, the very top of the drawer: "Assign Topology" shows
+    # the topology tools, "Discover Basins" shows the basin tools, and
+    # "View Wedges" collapses both and shows the wedge panel.
     # Bound to a Vuetify tab bar exactly as trame_viewer.py binds its Viewer /
     # SCA Tools / GBA Tools selector, and the collapse is a v_if on this one key
     # (see locator_workflow.basin_panel_v_if) so no parameter value is lost.
     state.locator_mode = LOCATOR_DEFAULT_MODE
+    # The Discover Basins "Additional Tools" card is collapsed by default; the
+    # operator toggles it open.  Session-scoped UI state, not a params control.
+    state.additional_tools_open = []
     # The wedge the operator has picked, as a JSON-safe dict for the panel's
     # readouts. The dataclass lives in locator_workflow; trame state carries the
     # dict, because a dataclass is not JSON-safe and the template reads fields
@@ -3586,7 +3591,7 @@ def run_sphere_viewer(
     state.show_molecule_inset = True
     state.molecule_inset_mode = "full"
     # The handoff image: the boundary switches as the basin locator left them,
-    # captured on entering "View wedge". The wedge viewer treats that image as
+    # captured on entering "View Wedges". The wedge viewer treats that image as
     # its input and never writes back into it -- isolation rewrites the
     # switches, and "Show all" (and leaving wedge mode) restores this snapshot.
     # It is a closure variable, not trame state: the front end has no business
@@ -6929,7 +6934,7 @@ def run_sphere_viewer(
     def _snapshot_wedge_handoff() -> dict[str, bool]:
         """Capture the boundary switches as the basin locator left them.
 
-        This snapshot IS the handoff: the image "View wedge" receives is the
+        This snapshot IS the handoff: the image "View Wedges" receives is the
         sphere with exactly these switches on. It is taken on entering wedge
         mode, before the panel has touched anything, so "Show all" can restore
         precisely what the locator handed over.
@@ -6987,10 +6992,12 @@ def run_sphere_viewer(
         elif state.refine_min_boundary and state.selected_minimum_id:
             _run_basin_integration(state.selected_minimum_id, "minimum")
 
+    @state.change("locator_mode")
     def on_locator_mode_change(locator_mode: str | None = None, **kwargs: Any) -> None:
         """Normalise the mode, snapshot the handoff, keep the panel honest.
 
-        The collapse itself is Vue's: every basin card carries
+        The collapse itself is Vue's: topology cards carry
+        ``v_if="locator_mode === 'assign_topology'"``, basin cards carry
         ``v_if="locator_mode === 'find_basins'"`` and the wedge card carries the
         complement, so nothing here draws or hides a panel. What this does is
         refuse a mode the workflow does not know -- a mode that matches no card
@@ -7016,9 +7023,10 @@ def run_sphere_viewer(
             _restore_wedge_handoff()
             wedge_handoff = None
             # The wedge pin is wedge-mode furniture: it rewrites the refined
-            # emit's target, so a selection that survived into basin mode
-            # would keep drawing the wedge's boundary over the locator's own
-            # "show for selected" behaviour. "Show all" clears it the same way.
+            # emit's target, so a selection that survived into basin or
+            # topology mode would keep drawing the wedge's boundary over the
+            # locator's own "show for selected" behaviour. "Show all" clears it
+            # the same way.
             state.wedge_selection = WedgeSelection().to_dict()
         state.wedge_status = wedge_status_message(
             WedgeSelection.from_dict(state.wedge_selection)
@@ -9205,17 +9213,18 @@ def run_sphere_viewer(
             # above), which is the only mechanism that actually applies.
             with v3.VContainer(fluid=True, classes="pa-3"):
                 # -----------------------------------------------------------------
-                # WORKFLOW MODES: Find rho basins | View wedge
+                # WORKFLOW MODES: Assign Topology | Discover Basins | View Wedges
                 #
                 # The same construction trame_viewer.py uses for Viewer / SCA Tools
                 # / GBA Tools: a tab bar bound to one state key. The difference is
                 # what the switch drives. trame_viewer wraps each mode's controls
                 # in a VWindowItem, which here would mean re-indenting the ~2,800
-                # lines of basin controls; so every basin card carries
-                # v_if="locator_mode === 'find_basins'" instead, which collapses
-                # the same way and leaves each widget's state value intact.
-                # Switching mode touches no geometry: the 3D view keeps exactly the
-                # image the operator finished with.
+                # lines of controls; so every topology card carries
+                # v_if="locator_mode === 'assign_topology'" and every basin card
+                # carries v_if="locator_mode === 'find_basins'" instead, which
+                # collapses the same way and leaves each widget's state value
+                # intact. Switching mode touches no geometry: the 3D view keeps
+                # exactly the image the operator finished with.
                 # -----------------------------------------------------------------
                 with v3.VTabs(
                     v_model=("locator_mode", LOCATOR_DEFAULT_MODE),
@@ -9224,7 +9233,11 @@ def run_sphere_viewer(
                     grow=True,
                     classes="mb-3 rounded elevation-1",
                 ):
-                    for _mode in (MODE_FIND_BASINS, MODE_VIEW_WEDGE):
+                    for _mode in (
+                        MODE_ASSIGN_TOPOLOGY,
+                        MODE_FIND_BASINS,
+                        MODE_VIEW_WEDGE,
+                    ):
                         v3.VTab(
                             LOCATOR_MODE_LABELS[_mode],
                             value=_mode,
@@ -9483,7 +9496,7 @@ def run_sphere_viewer(
                 # partially analysed molecule is a subset of the molecule:
                 # arwen.plt has 33 atoms and data for 6.
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -9514,7 +9527,7 @@ def run_sphere_viewer(
 
                 # Atom & Mesh Geometry Card (Step 1 metrics)
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -9594,7 +9607,7 @@ def run_sphere_viewer(
 
                 # Field Controls
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -9666,7 +9679,7 @@ def run_sphere_viewer(
 
                 # Step 1: Discrete Morse Detection
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -9785,7 +9798,7 @@ def run_sphere_viewer(
 
                 # Step 2: Micro-Clustering & Interactive 3D Picking
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -9909,7 +9922,7 @@ def run_sphere_viewer(
 
                 # Inspector Card: Selected Micro-Cluster
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins' && selected_cluster",
+                    v_if="locator_mode === 'assign_topology' && selected_cluster",
                     elevation=3,
                     classes="mb-3 border-warning",
                     color="surface",
@@ -10024,7 +10037,7 @@ def run_sphere_viewer(
 
                 # Step 4: Saddle String / Corridor Aggregation Card
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -10128,7 +10141,7 @@ def run_sphere_viewer(
                 # applied after the automatic stages, so removing them restores
                 # the automatic topology exactly.
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -10245,7 +10258,7 @@ def run_sphere_viewer(
 
                 # Step 5: Catastrophes (Monkey & Octupolar Saddles) & Boundary Ports Card
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -10387,9 +10400,90 @@ def run_sphere_viewer(
                                             else "amber-darken-3",
                                         )
 
+                # Inspector Card: Selected Catastrophe
+                with v3.VCard(
+                    v_if="locator_mode === 'assign_topology' && selected_catastrophe",
+                    elevation=3,
+                    classes="mb-3 border-purple",
+                    color="surface",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-1 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            with html.Div(classes="d-flex align-center"):
+                                v3.VIcon(
+                                    "mdi-atom-variant", classes="mr-2", color="purple"
+                                )
+                                html.Span(
+                                    "{{ selected_catastrophe.id }} ({{ selected_catastrophe.type }})"
+                                )
+                            v3.VBtn(
+                                icon="mdi-close",
+                                variant="text",
+                                density="compact",
+                                click=ctrl.clear_catastrophe_selection,
+                            )
+                        v3.VCardSubtitle(
+                            "Net χ = {{ selected_catastrophe.net_euler_index }} | {{ selected_catastrophe.classification === 'spurious_unfolding' ? 'Spurious Noise (Fused)' : 'Physical Symmetry Breaking (Split)' }}"
+                        )
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2"):
+                        with v3.VRow(dense=True):
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Fold Order / Ports",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "k = {{ selected_catastrophe.fold_order }} ({{ selected_catastrophe.num_valleys }}V + {{ selected_catastrophe.num_ridges }}R)",
+                                    classes="text-body-2 font-weight-bold",
+                                )
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Bifurcation Score",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ (selected_catastrophe.bifurcation_score * 100).toFixed(1) }}%",
+                                    classes="text-body-2 font-weight-bold text-purple",
+                                )
+
+                        with v3.VRow(dense=True, classes="mt-1"):
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Barrier Depth",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ selected_catastrophe.barrier_depth.toFixed(5) }} ({{ (selected_catastrophe.relative_barrier_depth * 100).toFixed(2) }}%)",
+                                    classes="text-caption font-mono font-weight-bold",
+                                )
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Angular Span",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ selected_catastrophe.angular_span_deg.toFixed(1) }}°",
+                                    classes="text-caption font-weight-bold",
+                                )
+
+                        with v3.VRow(dense=True, classes="mt-1"):
+                            with v3.VCol(cols=12):
+                                html.Div(
+                                    "Constituent Clusters",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ selected_catastrophe.constituent_cluster_ids.join(', ') }} ({{ selected_catastrophe.all_member_count }} total CPs)",
+                                    classes="text-caption font-mono",
+                                )
+
                 # Step 6: Effective CP Reduction & Harmonic Nudge Assessment Card
                 with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
+                    v_if="locator_mode === 'assign_topology'",
                     elevation=2,
                     classes="mb-3",
                     color="surface-variant",
@@ -10587,6 +10681,125 @@ def run_sphere_viewer(
                                             "{{ ecp.nudge ? ecp.nudge.displacement_ang_deg.toFixed(2) + '°' : '-' }}",
                                             classes="text-right text-caption font-mono",
                                         )
+
+                # Inspector Card: Selected Critical Point
+                with v3.VCard(
+                    v_if="locator_mode === 'assign_topology' && selected_cp",
+                    elevation=3,
+                    classes="mb-3 border-primary",
+                    color="surface",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-1 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            with html.Div(classes="d-flex align-center"):
+                                v3.VIcon(
+                                    "mdi-crosshairs-gps",
+                                    classes="mr-2",
+                                    color="amber-darken-2",
+                                )
+                                html.Span("{{ selected_cp.id_label }}")
+                            v3.VBtn(
+                                icon="mdi-close",
+                                variant="text",
+                                density="compact",
+                                click=ctrl.clear_cp_selection,
+                            )
+                        v3.VCardSubtitle(
+                            "Vertex Index: {{ selected_cp.vertex_id }}",
+                            v_if="!selected_cp.is_effective",
+                        )
+                        v3.VCardSubtitle(
+                            "Reduced from {{ selected_cp.origin_label }} {{ selected_cp.origin_id }} ({{ selected_cp.member_count }} CPs) | Net χ = {{ selected_cp.net_index }}",
+                            v_if="!!selected_cp.is_effective",
+                        )
+
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2"):
+                        with v3.VRow(dense=True):
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Type", classes="text-caption text-medium-emphasis"
+                                )
+                                v3.VChip(
+                                    "{{ selected_cp.type_title }}",
+                                    size="x-small",
+                                    color=("selected_cp.badge_color",),
+                                )
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Scalar Value",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ selected_cp.value.toFixed(6) }}",
+                                    classes="text-body-2 font-weight-bold",
+                                )
+
+                        with v3.VRow(dense=True, classes="mt-1"):
+                            with v3.VCol(cols=12):
+                                html.Div(
+                                    "Coordinates (X, Y, Z) — molecular frame",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "({{ selected_cp.position[0].toFixed(4) }}, {{ selected_cp.position[1].toFixed(4) }}, {{ selected_cp.position[2].toFixed(4) }})",
+                                    classes="text-body-2 font-mono",
+                                )
+
+                        with html.Div(
+                            v_if="!!selected_cp.nudge",
+                            classes="mt-2 pa-2 rounded surface",
+                        ):
+                            html.Div(
+                                "Harmonic Nudge (k = {{ selected_cp.fold_order }})",
+                                classes="text-caption font-weight-bold text-teal",
+                            )
+                            html.Div(
+                                "Displacement: {{ selected_cp.nudge.displacement_ang_deg.toFixed(3) }}° in {{ selected_cp.nudge.iterations }} iters",
+                                classes="text-caption font-mono",
+                            )
+                            html.Div(
+                                "Symmetry energy: {{ selected_cp.nudge.initial_energy.toFixed(6) }} → {{ selected_cp.nudge.final_energy.toFixed(6) }} (Δ = {{ selected_cp.nudge.energy_drop.toFixed(6) }})",
+                                classes="text-caption font-mono",
+                            )
+                            html.Div(
+                                "Pre-nudge center: ({{ selected_cp.nudge.initial_position[0].toFixed(4) }}, {{ selected_cp.nudge.initial_position[1].toFixed(4) }}, {{ selected_cp.nudge.initial_position[2].toFixed(4) }})",
+                                classes="text-caption font-mono text-medium-emphasis",
+                            )
+
+                        with html.Div(classes="d-flex align-center ga-2 mt-2"):
+                            v3.VBtn(
+                                "Move {{ selected_cp.id_label }} (click sphere)",
+                                size="small",
+                                variant="tonal",
+                                color="amber-darken-2",
+                                click=ctrl.arm_move_selected_cp,
+                            )
+                            v3.VChip(
+                                "Moved locally",
+                                size="x-small",
+                                color="purple",
+                                v_if="selected_cp.moved_locally",
+                            )
+                        with html.Div(
+                            v_if="move_target_id",
+                            classes="text-caption text-amber-darken-2 mt-1",
+                        ):
+                            html.Span("Armed: {{ move_target_id }} — click the sphere")
+                        with html.Div(v_if="!!selected_cp.members", classes="mt-2"):
+                            html.Div(
+                                "Constituent Critical Points",
+                                classes="text-caption font-weight-bold text-medium-emphasis mb-1",
+                            )
+                            with html.Div(
+                                v_for="mem in selected_cp.members",
+                                key="mem.id_label",
+                                classes="text-caption font-mono d-flex justify-space-between",
+                            ):
+                                html.Span("{{ mem.id_label }}")
+                                html.Span("{{ mem.value.toFixed(6) }}")
 
                 # Step 7: Basin Center Selection Card
                 with v3.VCard(
@@ -11585,559 +11798,72 @@ def run_sphere_viewer(
                                 "A leg starts on the CP's excision boundary, never at its centre: inside that boundary the field is the degenerate core the reduction exists to remove, and a leg started there has no gradient to follow. A leg succeeds by ARRIVING inside the target's excision boundary, not by aiming at it -- on the Pd test dataset the aim test fires 36° short of the minimum. Max gap is the closing great circle; max ratio is the traced length over the straight arc, so 1.00 means the straight connector was right."
                             )
 
-                # Basin Locator Step 4: Boundary Refinement (Additional Tools) Card
+                # Basin Integration Card
                 with v3.VCard(
                     v_if="locator_mode === 'find_basins'",
-                    elevation=2,
-                    classes="mb-3",
-                    color="surface-variant",
+                    elevation=3,
+                    classes="mb-3 border-teal",
+                    color="surface",
                 ):
                     with v3.VCardItem():
                         with v3.VCardTitle(
-                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
+                            classes="text-subtitle-1 font-weight-bold d-flex align-center"
                         ):
-                            with html.Div(classes="d-flex align-center"):
-                                v3.VIcon(
-                                    "mdi-connection", classes="mr-2", color="amber"
-                                )
-                                html.Span("Basins: Step 4 Additional Tools")
-                            v3.VChip(
-                                "{{ connection_stats.n_connected }}/{{ connection_stats.n_branches }} connect",
-                                size="x-small",
-                                color="amber-darken-2",
+                            v3.VIcon(
+                                "mdi-math-integral-box", classes="mr-2", color="teal"
                             )
-
-                    v3.VDivider()
-                    with v3.VCardText(classes="pt-2 pb-2"):
+                            html.Span("Basin Integration")
+                    with v3.VCardText(classes="py-2"):
+                        # Toggle
                         v3.VSwitch(
-                            label="Show Arcs From Selected Maximum",
-                            v_model=("show_max_saddle_arcs",),
+                            label="Integrate Fields For Selected Basin",
+                            v_model="integrate_basins_enabled",
                             density="compact",
-                            color="amber",
+                            color="teal",
                             hide_details=True,
-                            classes="mb-1",
+                            classes="mb-2",
                         )
-                        # Step 6. The cyan connectors are gradient ascents, which
-                        # chatter across the crest in flat ground: a sawtooth whose
-                        # teeth are one mesh pitch long. This replaces each chatter
-                        # run with one smooth spherical curve, pinning the endpoints,
-                        # the transited excision centres and the detected corners so a
-                        # real sharp bend stays sharp. Gold geodesic arcs are never
-                        # touched, and the traced path is kept for comparison.
-                        v3.VSwitch(
-                            label="Smooth Sawtooth Chatter",
-                            v_model=("refine_ridge_paths",),
+                        # Export button: writes the full-sphere totals plus every
+                        # maximum and minimum basin to a CSV beside the .plt.
+                        # Independent of the toggle above (and of the Refine
+                        # toggles): the export always covers the whole sphere.
+                        v3.VBtn(
+                            "Export Integration Data",
+                            prepend_icon="mdi-file-delimited-outline",
+                            click=ctrl.export_basin_integrations,
+                            variant="tonal",
                             density="compact",
-                            color="cyan",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        # The coarse rendering. Where the switch above preserves the
-                        # ascent and removes only mesh-scale chatter, this replaces it
-                        # with ONE curve through a handful of structural nodes, spaced
-                        # NODE_PITCH mesh pitches apart. The spacing is a low-pass
-                        # filter's cutoff: on a connector that spirals inside an
-                        # excision region, fine spacing reproduces the winding and
-                        # coarse spacing filters it out. This is the line the 3D
-                        # representation wants; the ascent is what it wants to show.
-                        v3.VSwitch(
-                            label="Coarse Structural Curves",
-                            v_model=("coarse_ridge_curves",),
-                            density="compact",
-                            color="cyan",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        # The probe draws, it does not move: black circles at the
-                        # sharp continuous bends, white circles at the ridge the
-                        # field puts beside the traced path. Judge the criterion
-                        # here before the refinement is rebuilt on it.
-                        v3.VSwitch(
-                            label="Probe Ridge Points (Diagnostic)",
-                            v_model=("probe_ridge_points",),
-                            density="compact",
-                            color="grey",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        # Step 3, GRADIENT TRACING -- the primary connector. The
-                        # straight great-circle arc is the RAY's answer about an
-                        # endpoint: a hypothesis that a ridge/valley exists between
-                        # these two critical points. On a field whose crests curve
-                        # it cuts across the contours, which is not what a basin
-                        # boundary is. This casts the same ray (so the candidate
-                        # terminus is still found the straight way), then walks the
-                        # field uphill from the saddle's port -- downhill for a
-                        # descent -- and DRAWS that path. The ray's verdict survives
-                        # as ``ray_predicted_id``: a trace that arrives there
-                        # vindicates it, one that arrives elsewhere MOVES the
-                        # association, one that arrives nowhere leaves the ray's
-                        # verdict standing with the traced stub drawn beside the dim
-                        # straight connector. Off by default because it can change
-                        # the basin ADJACENCY, which is a claim about the field and
-                        # not a rendering choice; independent of gradify below, since
-                        # a traced path is already a gradient path.
-                        v3.VSwitch(
-                            label="Gradient Path Connectors",
-                            v_model=("trace_connectors",),
-                            density="compact",
-                            color="cyan",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        # The traced/arrived/stalled readout, and the one number that
-                        # matters: how often the field disagreed with the ray. A
-                        # disagreement is a renamed association, not a cosmetic
-                        # change, so it is shown beside the switch rather than buried
-                        # in a JSON export. Bound to the TOP-LEVEL
-                        # ``trace_connector_stats`` metric, not through
-                        # ``connection_stats``: a template reads one state attribute as
-                        # its root, and the nested copy under connection_stats exists
-                        # for the export/replay path, which is a different reader. The
-                        # key is seeded at startup, so flipping the switch cannot paint
-                        # a card whose readout dereferences ``undefined`` -- which is
-                        # what killed this card's whole body once. When tracing is off
-                        # every count is 0 and this line says so, not a stale number.
-                        html.Div(
-                            "Traced {{ trace_connector_stats.n_traced }} / {{ trace_connector_stats.n_branches }} · arrived {{ trace_connector_stats.n_trace_arrived }} · stalled {{ trace_connector_stats.n_trace_stalled }} · ray disagreed {{ trace_connector_stats.n_ray_disagrees }}",
-                            v_if="trace_connectors",
-                            classes="text-caption text-cyan mt-1 mb-2",
-                        )
-                        # Arc gradification -- the ALTERNATIVE to tracing above, kept
-                        # because the two make different claims. This keeps the
-                        # straight arc's own geometry and endpoint identity and moves
-                        # its free nodes SIDEWAYS onto the crest with the probe's
-                        # criterion, so the connector crosses the contours
-                        # perpendicular to them. Ends never move, so no adjacency is
-                        # touched: where tracing can rename which maximum a saddle
-                        # feeds, gradifying only ever reshapes a line between two
-                        # fixed critical points. The two are independent, and on a
-                        # traced path this one has nothing to bend.
-                        v3.VSwitch(
-                            label="Gradify Arcs Into Gradient Paths",
-                            v_model=("gradify_arcs",),
-                            density="compact",
-                            color="amber",
-                            hide_details=True,
-                            classes="mb-1",
+                            color="teal",
+                            classes="mb-2",
+                            tooltip=(
+                                "Write the full-sphere totals and every maximum and "
+                                "minimum basin to <stem>_Basin_Integrations.csv beside "
+                                "the .plt (appended; a different field set starts a "
+                                "_2 file)"
+                            ),
                         )
                         with html.Div(
-                            v_if="gradify_arcs",
-                            classes="d-flex justify-space-between align-center mt-1",
+                            v_if="basin_integration_export_path",
+                            classes="text-caption text-teal mb-2",
                         ):
-                            html.Div(
-                                "Free Nodes Per Arc",
-                                classes="text-caption font-weight-bold text-medium-emphasis",
+                            html.Span(
+                                "Last export: {{ basin_integration_export_path }}"
                             )
-                            html.Div(
-                                "{{ Number(arc_gradify_nodes).toFixed(0) }}",
-                                classes="text-caption font-weight-bold text-amber",
-                            )
-                        v3.VSlider(
-                            v_if="gradify_arcs",
-                            min=5.0,
-                            max=40.0,
-                            step=1.0,
-                            v_model=("arc_gradify_nodes",),
-                            density="compact",
-                            thumb_label=False,
-                            color="amber",
-                            classes="mt-1",
-                        )
-                        # Minimum basin boundaries: closed cycles enclosing each
-                        # minimum CP. Show individual minimum or all at once.
-                        v3.VSwitch(
-                            label="Show Basin Boundary For Selected Minimum",
-                            v_model=("show_basin_for_selected_minimum",),
-                            density="compact",
-                            color="green",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        v3.VSwitch(
-                            label="Show All Minimum Basin Boundaries",
-                            v_model=("show_all_minimum_basins",),
-                            density="compact",
-                            color="green",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        # Maximum basin boundaries (basin v11): the same rule read
-                        # from the other end. A hill's ring is made of the VALLEY
-                        # floors that surround it, so a maximum is bounded exactly
-                        # as a minimum is -- by connectivity, and drawn in purple,
-                        # the colour of the centre it bounds.
-                        v3.VSwitch(
-                            label="Show Basin Boundary For Selected Maximum",
-                            v_model=("show_basin_for_selected_maximum",),
-                            density="compact",
-                            color="purple",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        v3.VSwitch(
-                            label="Show All Maximum Basin Boundaries",
-                            v_model=("show_all_maximum_basins",),
-                            density="compact",
-                            color="purple",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        # One summary per polarity, rendered from the SAME function
-                        # that gated the drawing, so the drawer can never
-                        # contradict the screen. A minimum's basin carries no ring
-                        # gate (v10 parity, gate = None); a maximum's is closed by
-                        # 0.5° rings -- the asymmetry is stated on the panel, not
-                        # hidden in a default. Each line is one preformatted
-                        # `summary` string plus the gate's warnings verbatim.
-                        for _basin in (
-                            ("minimum", "active_min_basins", "amber"),
-                            ("maximum", "active_max_basins", "purple"),
+                        with html.Div(
+                            v_if="basin_integration_export_error",
+                            classes="text-caption text-error mb-2",
                         ):
-                            _pol, _ids_key, _color = _basin
-                            # Opens for a drawn group, and for a group whose
-                            # "for selected" switch is on with nothing selected:
-                            # that is the one case where the drawer must speak
-                            # up, because the switch is lit, the screen is bare,
-                            # and the reason is visible nowhere else.
-                            with html.Div(
-                                v_if=f"{_ids_key}.length > 0"
-                                f" || basin_selection_pending['{_pol}']",
-                                classes="mt-1 pa-2 rounded surface text-caption",
-                            ):
-                                html.Div(
-                                    basin_stats_template(_pol),
-                                    classes=f"text-{_color}-accent-text",
-                                )
-                                # The "select a centre first" sentence, above the
-                                # warnings: it names the switches the operator
-                                # just clicked.
-                                html.Div(
-                                    "{{ basin_selection_pending['" + _pol + "'] }}",
-                                    v_if=f"basin_selection_pending['{_pol}']",
-                                    classes="text-warning text-caption",
-                                )
-                                with html.Div(
-                                    v_for=f"(w, i) in basin_group_stats['{_pol}']['warnings']",
-                                    key="i",
-                                    classes="text-warning text-caption",
-                                ):
-                                    html.Div("{{ w }}")
-
-                        with html.Div(v_if="show_max_saddle_arcs"):
-                            with html.Div(classes="mt-2 pa-2 rounded surface"):
-                                with v3.VRow(
-                                    dense=True, classes="text-caption text-center"
-                                ):
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "Saddles", classes="text-medium-emphasis"
-                                        )
-                                        html.Div(
-                                            "{{ connection_stats.n_saddles_connected }}",
-                                            classes="text-subtitle-2 font-weight-bold text-amber",
-                                        )
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "Maxima", classes="text-medium-emphasis"
-                                        )
-                                        html.Div(
-                                            "{{ connection_stats.n_maxima_connected }}",
-                                            classes="text-subtitle-2 font-weight-bold text-amber",
-                                        )
-                                    with v3.VCol(cols=4):
-                                        html.Div(
-                                            "Mutual", classes="text-medium-emphasis"
-                                        )
-                                        html.Div(
-                                            "{{ connection_stats.n_mutual }}",
-                                            classes="text-subtitle-2 font-weight-bold text-amber",
-                                        )
-                                html.Div(
-                                    "Mean cross-track {{ Number(connection_stats.mean_cross_track_deg).toFixed(2) }}° (max {{ Number(connection_stats.max_cross_track_deg).toFixed(2) }}°), mean separation {{ Number(connection_stats.mean_separation_deg).toFixed(1) }}°",
-                                    classes="text-caption text-medium-emphasis mt-1",
-                                )
-                                # Occlusion is the finding, not a failure: a
-                                # branch blocked by a minimum means the ray
-                                # crosses a basin on the way, so the straight-line
-                                # connector cannot reach the maximum behind it.
-                                with html.Div(v_if="connection_stats.n_occluded > 0"):
-                                    html.Div(
-                                        "{{ connection_stats.n_occluded }} occluded ({{ connection_stats.n_blocked_by_minimum }} by a minimum, {{ connection_stats.n_blocked_by_saddle }} by a saddle) · {{ connection_stats.n_no_target }} no target",
-                                        classes="text-caption text-deep-orange mt-1",
-                                    )
-                                # The two-stage split. Gradient connectors are the
-                                # branches the straight ray could not resolve (the
-                                # maximum lay behind the port, off the cone) and the
-                                # field climb finished -- cyan in the scene.
-                                with html.Div(v_if="connection_stats.n_gradient > 0"):
-                                    html.Div(
-                                        "{{ connection_stats.n_gradient }} by gradient ascent (cyan), {{ connection_stats.n_geodesic }} by great circle (gold)",
-                                        classes="text-caption text-cyan mt-1",
-                                    )
-                                # Transit accounting: a branch carried across an
-                                # excision region terminated in noise, and the
-                                # ascent was resumed at that boundary's field
-                                # maximum and climbed on.
-                                with html.Div(v_if="connection_stats.n_transited > 0"):
-                                    html.Div(
-                                        "{{ connection_stats.n_transited }} carried across an excision region ({{ connection_stats.transited_regions.join(', ') }})",
-                                        classes="text-caption text-orange mt-1",
-                                    )
-                                # Completion accounting: a climb that converged on a
-                                # maximum but stepped past it (a sharp peak makes a
-                                # one-pitch integrator overshoot and orbit just
-                                # outside the disc) is finished with a straight leg
-                                # onto the centre, so the path terminates AT the
-                                # maximum. The leg is a completion, not a measurement.
-                                with html.Div(v_if="connection_stats.n_completed > 0"):
-                                    html.Div(
-                                        "{{ connection_stats.n_completed }} completed onto its maximum (last leg drawn, not measured; longest {{ Number(connection_stats.max_completed_leg_deg).toFixed(1) }}°)",
-                                        classes="text-caption text-info mt-1",
-                                    )
-                                # Smoothing accounting. The drawn line is an
-                                # INTERPRETATION of the ascent, so its cost is shown
-                                # next to the record it interprets: how many
-                                # connectors were touched, what the operation
-                                # removed, and how many corners survived as corners.
-                                # The two modes report different quantities, so the
-                                # line is per-mode: runs for the fidelity smoother,
-                                # nodes for the coarse curve.
-                                with html.Div(
-                                    v_if="refine_ridge_paths && !coarse_ridge_curves"
-                                ):
-                                    html.Div(
-                                        "{{ connection_stats.n_refined }} cyan ridges smoothed ({{ connection_stats.n_refined_runs }} sawtooth runs removed; {{ connection_stats.n_refined_corners }} corners kept sharp; total turning {{ Number(connection_stats.total_turn_before_deg).toFixed(0) }}° → {{ Number(connection_stats.total_turn_after_deg).toFixed(0) }}°; max deviation from traced {{ Number(connection_stats.max_refine_shift_deg).toFixed(2) }}°)",
-                                        classes="text-caption text-cyan mt-1",
-                                    )
-                                    # The descent side of the same switch, in the
-                                    # same words: a traced valley chatters exactly
-                                    # like an ascent chatters, and the basin boundary
-                                    # is drawn from THESE polylines, so the operator
-                                    # has to be able to see that the rule reached them
-                                    # too. Guarded on a comparison, not a dereference:
-                                    # before the first topology run the metric is {}
-                                    # and `undefined > 0` is simply false.
-                                    html.Div(
-                                        "descent (saddle→min, basin arcs): {{ descent_connection_stats.n_refined }}/{{ descent_connection_stats.n_gradient }} valleys smoothed ({{ descent_connection_stats.n_refined_runs }} runs removed; {{ descent_connection_stats.n_refined_corners }} corners kept sharp; max deviation from traced {{ Number(descent_connection_stats.max_refine_shift_deg).toFixed(2) }}°)",
-                                        v_if="descent_connection_stats.n_refined > 0",
-                                        classes="text-caption text-grey mt-1",
-                                    )
-                                with html.Div(v_if="coarse_ridge_curves"):
-                                    html.Div(
-                                        "{{ connection_stats.n_refined }} cyan ridges drawn as coarse curves ({{ connection_stats.n_curve_nodes }} structural nodes; {{ connection_stats.n_refined_corners }} corners kept sharp; total turning {{ Number(connection_stats.total_turn_before_deg).toFixed(0) }}° → {{ Number(connection_stats.total_turn_after_deg).toFixed(0) }}°; max deviation from traced {{ Number(connection_stats.max_refine_shift_deg).toFixed(2) }}°)",
-                                        classes="text-caption text-cyan mt-1",
-                                    )
-                                    html.Div(
-                                        "descent (saddle→min, basin arcs): {{ descent_connection_stats.n_refined }}/{{ descent_connection_stats.n_gradient }} valleys drawn as coarse curves ({{ descent_connection_stats.n_curve_nodes }} structural nodes; {{ descent_connection_stats.n_refined_corners }} corners kept sharp; total turning {{ Number(descent_connection_stats.total_turn_before_deg).toFixed(0) }}° → {{ Number(descent_connection_stats.total_turn_after_deg).toFixed(0) }}°)",
-                                        v_if="descent_connection_stats.n_refined > 0",
-                                        classes="text-caption text-grey mt-1",
-                                    )
-                                # Gradification accounting. The straight arc is the
-                                # ray's answer about an ENDPOINT; the gradified arc is
-                                # a statement about the FIELD, so the card says what
-                                # the field answered: how many arcs it let the rule
-                                # bend, how many nodes were measured ("moved") versus
-                                # inherited ("carried"), how far the steps were, and
-                                # the RESIDUAL -- the same criterion asked again at the
-                                # bent positions, i.e. the arc's error as a gradient
-                                # path. Off/zero arcs are named, not hidden.
-                                with html.Div(v_if="arc_gradify_stats.on"):
-                                    html.Div(
-                                        "gradify: {{ arc_gradify_stats.n_gradified }}/{{ arc_gradify_stats.n_arcs }} gold arcs bent onto the crest"
-                                        + " ({{ arc_gradify_stats.n_nodes }} nodes: {{ arc_gradify_stats.n_moved }} measured, {{ arc_gradify_stats.n_carried }} carried, {{ arc_gradify_stats.n_pinned_nodes }} pinned)"
-                                        + " · step {{ (arc_gradify_stats.median_offset_pitch * 100).toFixed(0) }}% of a pitch (max {{ (arc_gradify_stats.max_offset_pitch * 100).toFixed(0) }}%)"
-                                        + " · residual {{ (arc_gradify_stats.residual_median_pitch * 100).toFixed(0) }}%",
-                                        classes="text-caption text-amber mt-1",
-                                    )
-                                    html.Div(
-                                        "{{ arc_gradify_stats.n_all_refused }} arc{{ arc_gradify_stats.n_all_refused === 1 ? '' : 's' }} the field refused everywhere: left straight",
-                                        v_if="arc_gradify_stats.n_all_refused > 0",
-                                        classes="text-caption text-orange mt-1",
-                                    )
-                                    html.Div(
-                                        "descent (basin arcs): {{ arc_gradify_stats.descent.n_gradified }}/{{ arc_gradify_stats.descent.n_arcs }} bent, residual {{ (arc_gradify_stats.descent.residual_median_pitch * 100).toFixed(0) }}% of a pitch",
-                                        v_if="arc_gradify_stats.descent && arc_gradify_stats.descent.on",
-                                        classes="text-caption text-grey mt-1",
-                                    )
-                                # The probe's numbers, so "did it find the ridge?"
-                                # is answered by the tool. Median offset is the
-                                # honest size of the correction: Entry 058 reported
-                                # a max and the max was the knot.
-                                with html.Div(v_if="ridge_probe_stats.on"):
-                                    html.Div(
-                                        "probe: {{ ridge_probe_stats.n_points }} ridge points (white, ticked to the path), {{ ridge_probe_stats.n_knots }} knots; median offset {{ (ridge_probe_stats.median_offset_pitch * 100).toFixed(0) }}% of a pitch",
-                                        classes="text-caption text-grey mt-1",
-                                    )
-                                    # The scope, named. These counters describe the
-                                    # connectors on screen, not the run, and the
-                                    # saved snapshot says the same thing -- so the
-                                    # operator can tell "4 of one basin" from "4 of
-                                    # 928" without recomputing anything.
-                                    html.Div(
-                                        "{{ ridge_probe_stats.n_connections }} probed connector{{ ridge_probe_stats.n_connections === 1 ? '' : 's' }}"
-                                        + " · on screen: {{ ridge_probe_stats.scope_basin_id || ridge_probe_stats.scope_saddle_id || 'all (full field)' }}",
-                                        classes="text-caption text-grey",
-                                    )
-                                    # Refusals named, so a bare stretch of cyan is
-                                    # readable as "the field is flat here" rather
-                                    # than as a broken probe. Measured on ethene3:
-                                    # every refused step lands at the path's own
-                                    # field value to 4 decimals -- 0 of 22
-                                    # out_of_reach steps would have gained
-                                    # anything. The ridge is developed near the
-                                    # maxima; along the legs f is 0.4-1.3% of span.
-                                    html.Div(
-                                        "{{ ridge_probe_stats.n_refused }} samples refused (grey): the field defines no ridge within reach there",
-                                        classes="text-caption text-grey mt-1",
-                                    )
-                                # The commitment audit. Every ascent branch must be
-                                # claimed, occluded, or unresolved WITH A GATE, and
-                                # no two branches may draw the same line. A non-zero
-                                # count is a bug, not a finding, so it is shown in
-                                # red and only when it fires.
-                                with html.Div(
-                                    v_if="connection_stats.n_uncommitted > 0 || connection_stats.n_degenerate_arcs > 0 || connection_stats.n_gradient_uncommitted > 0"
-                                ):
-                                    html.Div(
-                                        "AUDIT FAIL: {{ connection_stats.n_uncommitted }} uncommitted, {{ connection_stats.n_gradient_uncommitted }} gradient paths uncommitted ({{ connection_stats.uncommitted_branches.join(', ') }}), {{ connection_stats.n_degenerate_arcs }} degenerate arcs ({{ connection_stats.degenerate_arcs.join(', ') }})",
-                                        classes="text-caption text-red font-weight-bold mt-1",
-                                    )
-
-                            with html.Div(
-                                v_if="!selected_basin_center && !selected_saddle_id"
-                            ):
-                                html.Div(
-                                    "Select a maximum (arcs arriving) or a saddle (arcs leaving) to draw its connectors.",
-                                    classes="text-caption text-medium-emphasis mt-2 font-italic",
-                                )
-                            with html.Div(
-                                v_if="selected_basin_center && selected_basin_center.polarity === 'minimum'"
-                            ):
-                                html.Div(
-                                    "Minima have no ascent connections; select a maximum.",
-                                    classes="text-caption text-medium-emphasis mt-2 font-italic",
-                                )
-
-                            with html.Div(
-                                v_if="(selected_basin_center && selected_basin_center.polarity === 'maximum') || selected_saddle_id"
-                            ):
-                                with html.Div(v_if="selected_saddle_id"):
-                                    html.Div(
-                                        "Ascent branches leaving {{ selected_saddle_id }}. A cyan path that ends in mid-sphere is a gradient climb that reached its highest point on ground the topology does not call a maximum.",
-                                        classes="text-caption text-cyan mt-1 font-italic",
-                                    )
-                                with v3.VTable(classes="text-caption"):
-                                    with html.Thead():
-                                        with html.Tr():
-                                            html.Th("Saddle")
-                                            html.Th("Target")
-                                            html.Th("Along", classes="text-center")
-                                            html.Th("Cross", classes="text-center")
-                                            html.Th("Sep", classes="text-center")
-                                    with html.Tbody():
-                                        with html.Tr(
-                                            v_for="a in max_arcs_list",
-                                            key="a.saddle_id + '-' + a.branch_index",
-                                        ):
-                                            with html.Td(
-                                                classes="font-mono font-weight-bold"
-                                            ):
-                                                html.Span("{{ a.saddle_id }}")
-                                                html.Span(
-                                                    "/{{ a.branch_index }}",
-                                                    classes="text-medium-emphasis",
-                                                )
-                                                v3.VChip(
-                                                    "grad",
-                                                    size="x-small",
-                                                    color="cyan",
-                                                    classes="ml-1",
-                                                    v_if="a.method === 'gradient'",
-                                                )
-                                                v3.VChip(
-                                                    "transit",
-                                                    size="x-small",
-                                                    color="orange",
-                                                    classes="ml-1",
-                                                    v_if="a.transited_ids.length > 0",
-                                                )
-                                                v3.VChip(
-                                                    "complete",
-                                                    size="x-small",
-                                                    color="info",
-                                                    classes="ml-1",
-                                                    v_if="a.completed_leg_deg != null",
-                                                )
-                                                # The line drawn is the REFINED
-                                                # ridge, not the raw ascent: the
-                                                # chip says so, so the overlay is
-                                                # never mistaken for a measurement.
-                                                v3.VChip(
-                                                    "refined",
-                                                    size="x-small",
-                                                    color="success",
-                                                    classes="ml-1",
-                                                    v_if="a.refined",
-                                                )
-                                                v3.VChip(
-                                                    "M",
-                                                    size="x-small",
-                                                    color="teal",
-                                                    classes="ml-1",
-                                                    v_if="a.mutual",
-                                                )
-                                                v3.VChip(
-                                                    "prov",
-                                                    size="x-small",
-                                                    color="grey",
-                                                    v_if="!a.verified",
-                                                    classes="ml-1",
-                                                )
-                                            # The far end of the connector: the
-                                            # maximum it claims, or "stall" for a
-                                            # climb that topped out on ground the
-                                            # topology does not call a maximum.
-                                            with html.Td(
-                                                classes="font-mono text-caption"
-                                            ):
-                                                html.Span(
-                                                    "{{ a.max_id }}",
-                                                    v_if="a.max_id",
-                                                )
-                                                v3.VChip(
-                                                    "stall",
-                                                    size="x-small",
-                                                    color="deep-orange",
-                                                    v_if="!a.max_id && a.stall_point",
-                                                )
-                                                html.Span(
-                                                    "—",
-                                                    classes="text-medium-emphasis",
-                                                    v_if="!a.max_id && !a.stall_point",
-                                                )
-                                            # A gradient connector has no cross-track
-                                            # (it is not a ray), so the cells must
-                                            # tolerate null -- .toFixed on null throws.
-                                            html.Td(
-                                                "{{ a.along_track_deg != null ? a.along_track_deg.toFixed(1) : '-' }}°",
-                                                classes="text-center font-mono",
-                                            )
-                                            html.Td(
-                                                "{{ a.cross_track_deg != null ? a.cross_track_deg.toFixed(2) : '-' }}°",
-                                                classes="text-center font-mono",
-                                            )
-                                            html.Td(
-                                                "{{ a.separation_deg != null ? a.separation_deg.toFixed(1) : '-' }}°",
-                                                classes="text-center font-mono",
-                                            )
-
-                            with html.Div(
-                                classes="text-caption text-medium-emphasis mt-1 font-italic",
-                            ):
-                                html.Div(
-                                    "Each ascent branch launches from its port on the saddle's excision boundary and walks outward, connecting to the FIRST maximum in its forward sector; a minimum or saddle whose excision disc the ray enters occludes it. The connector drawn is the single great circle from saddle centre to maximum centre. Along = arc-length to the basin boundary (the ranking key), Cross = perpendicular deviation, Sep = centre-to-centre angle."
-                                )
+                            html.Span("{{ basin_integration_export_error }}")
+                        # Hint shown while no results are ready
+                        with html.Div(
+                            v_if="!integrate_basins_enabled || !basin_integration_rows || basin_integration_rows.length === 0",
+                            classes="text-caption text-medium-emphasis",
+                        ):
+                            html.Span(
+                                "Click a maximum or minimum basin with the corresponding "
+                                "Refined Boundaries toggle enabled to integrate. "
+                                "Results appear as an overlay in the 3-D view."
+                            )
 
                 # Boundary Overlay Card: the basin boundaries and critical points
                 # on screen, written out as a layer that can be drawn on ANOTHER
@@ -12410,272 +12136,567 @@ def run_sphere_viewer(
                             ):
                                 pass
 
-                # Inspector Card: Selected Catastrophe
-                with v3.VCard(
-                    v_if="locator_mode === 'find_basins' && selected_catastrophe",
-                    elevation=3,
-                    classes="mb-3 border-purple",
-                    color="surface",
+                # Additional Tools Card (collapsed by default; toggle to open)
+                with v3.VExpansionPanels(
+                    v_if="locator_mode === 'find_basins'",
+                    v_model=("additional_tools_open", []),
+                    multiple=True,
+                    flat=True,
+                    classes="mb-3",
                 ):
-                    with v3.VCardItem():
-                        with v3.VCardTitle(
-                            classes="text-subtitle-1 font-weight-bold d-flex align-center justify-space-between"
+                    with v3.VExpansionPanel(value="additional_tools"):
+                        with v3.VExpansionPanelTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
                         ):
                             with html.Div(classes="d-flex align-center"):
                                 v3.VIcon(
-                                    "mdi-atom-variant", classes="mr-2", color="purple"
+                                    "mdi-connection", classes="mr-2", color="amber"
                                 )
-                                html.Span(
-                                    "{{ selected_catastrophe.id }} ({{ selected_catastrophe.type }})"
-                                )
-                            v3.VBtn(
-                                icon="mdi-close",
-                                variant="text",
-                                density="compact",
-                                click=ctrl.clear_catastrophe_selection,
-                            )
-                        v3.VCardSubtitle(
-                            "Net χ = {{ selected_catastrophe.net_euler_index }} | {{ selected_catastrophe.classification === 'spurious_unfolding' ? 'Spurious Noise (Fused)' : 'Physical Symmetry Breaking (Split)' }}"
-                        )
-
-                    v3.VDivider()
-                    with v3.VCardText(classes="pt-2"):
-                        with v3.VRow(dense=True):
-                            with v3.VCol(cols=6):
-                                html.Div(
-                                    "Fold Order / Ports",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "k = {{ selected_catastrophe.fold_order }} ({{ selected_catastrophe.num_valleys }}V + {{ selected_catastrophe.num_ridges }}R)",
-                                    classes="text-body-2 font-weight-bold",
-                                )
-                            with v3.VCol(cols=6):
-                                html.Div(
-                                    "Bifurcation Score",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "{{ (selected_catastrophe.bifurcation_score * 100).toFixed(1) }}%",
-                                    classes="text-body-2 font-weight-bold text-purple",
-                                )
-
-                        with v3.VRow(dense=True, classes="mt-1"):
-                            with v3.VCol(cols=6):
-                                html.Div(
-                                    "Barrier Depth",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "{{ selected_catastrophe.barrier_depth.toFixed(5) }} ({{ (selected_catastrophe.relative_barrier_depth * 100).toFixed(2) }}%)",
-                                    classes="text-caption font-mono font-weight-bold",
-                                )
-                            with v3.VCol(cols=6):
-                                html.Div(
-                                    "Angular Span",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "{{ selected_catastrophe.angular_span_deg.toFixed(1) }}°",
-                                    classes="text-caption font-weight-bold",
-                                )
-
-                        with v3.VRow(dense=True, classes="mt-1"):
-                            with v3.VCol(cols=12):
-                                html.Div(
-                                    "Constituent Clusters",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "{{ selected_catastrophe.constituent_cluster_ids.join(', ') }} ({{ selected_catastrophe.all_member_count }} total CPs)",
-                                    classes="text-caption font-mono",
-                                )
-
-                # Inspector Card: Selected Critical Point
-                with v3.VCard(
-                    v_if="locator_mode === 'find_basins' && selected_cp",
-                    elevation=3,
-                    classes="mb-3 border-primary",
-                    color="surface",
-                ):
-                    with v3.VCardItem():
-                        with v3.VCardTitle(
-                            classes="text-subtitle-1 font-weight-bold d-flex align-center justify-space-between"
-                        ):
-                            with html.Div(classes="d-flex align-center"):
-                                v3.VIcon(
-                                    "mdi-crosshairs-gps",
-                                    classes="mr-2",
-                                    color="amber-darken-2",
-                                )
-                                html.Span("{{ selected_cp.id_label }}")
-                            v3.VBtn(
-                                icon="mdi-close",
-                                variant="text",
-                                density="compact",
-                                click=ctrl.clear_cp_selection,
-                            )
-                        v3.VCardSubtitle(
-                            "Vertex Index: {{ selected_cp.vertex_id }}",
-                            v_if="!selected_cp.is_effective",
-                        )
-                        v3.VCardSubtitle(
-                            "Reduced from {{ selected_cp.origin_label }} {{ selected_cp.origin_id }} ({{ selected_cp.member_count }} CPs) | Net χ = {{ selected_cp.net_index }}",
-                            v_if="!!selected_cp.is_effective",
-                        )
-
-                    v3.VDivider()
-                    with v3.VCardText(classes="pt-2"):
-                        with v3.VRow(dense=True):
-                            with v3.VCol(cols=6):
-                                html.Div(
-                                    "Type", classes="text-caption text-medium-emphasis"
-                                )
-                                v3.VChip(
-                                    "{{ selected_cp.type_title }}",
-                                    size="x-small",
-                                    color=("selected_cp.badge_color",),
-                                )
-                            with v3.VCol(cols=6):
-                                html.Div(
-                                    "Scalar Value",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "{{ selected_cp.value.toFixed(6) }}",
-                                    classes="text-body-2 font-weight-bold",
-                                )
-
-                        with v3.VRow(dense=True, classes="mt-1"):
-                            with v3.VCol(cols=12):
-                                html.Div(
-                                    "Coordinates (X, Y, Z) — molecular frame",
-                                    classes="text-caption text-medium-emphasis",
-                                )
-                                html.Div(
-                                    "({{ selected_cp.position[0].toFixed(4) }}, {{ selected_cp.position[1].toFixed(4) }}, {{ selected_cp.position[2].toFixed(4) }})",
-                                    classes="text-body-2 font-mono",
-                                )
-
-                        with html.Div(
-                            v_if="!!selected_cp.nudge",
-                            classes="mt-2 pa-2 rounded surface",
-                        ):
-                            html.Div(
-                                "Harmonic Nudge (k = {{ selected_cp.fold_order }})",
-                                classes="text-caption font-weight-bold text-teal",
-                            )
-                            html.Div(
-                                "Displacement: {{ selected_cp.nudge.displacement_ang_deg.toFixed(3) }}° in {{ selected_cp.nudge.iterations }} iters",
-                                classes="text-caption font-mono",
-                            )
-                            html.Div(
-                                "Symmetry energy: {{ selected_cp.nudge.initial_energy.toFixed(6) }} → {{ selected_cp.nudge.final_energy.toFixed(6) }} (Δ = {{ selected_cp.nudge.energy_drop.toFixed(6) }})",
-                                classes="text-caption font-mono",
-                            )
-                            html.Div(
-                                "Pre-nudge center: ({{ selected_cp.nudge.initial_position[0].toFixed(4) }}, {{ selected_cp.nudge.initial_position[1].toFixed(4) }}, {{ selected_cp.nudge.initial_position[2].toFixed(4) }})",
-                                classes="text-caption font-mono text-medium-emphasis",
-                            )
-
-                        with html.Div(classes="d-flex align-center ga-2 mt-2"):
-                            v3.VBtn(
-                                "Move {{ selected_cp.id_label }} (click sphere)",
-                                size="small",
-                                variant="tonal",
-                                color="amber-darken-2",
-                                click=ctrl.arm_move_selected_cp,
-                            )
+                                html.Span("Additional Tools")
                             v3.VChip(
-                                "Moved locally",
+                                "{{ connection_stats.n_connected }}/{{ connection_stats.n_branches }} connect",
                                 size="x-small",
-                                color="purple",
-                                v_if="selected_cp.moved_locally",
+                                color="amber-darken-2",
                             )
-                        with html.Div(
-                            v_if="move_target_id",
-                            classes="text-caption text-amber-darken-2 mt-1",
-                        ):
-                            html.Span("Armed: {{ move_target_id }} — click the sphere")
-                        with html.Div(v_if="!!selected_cp.members", classes="mt-2"):
+                        with v3.VExpansionPanelText(classes="pt-2 pb-2"):
+                            v3.VSwitch(
+                                label="Show Arcs From Selected Maximum",
+                                v_model=("show_max_saddle_arcs",),
+                                density="compact",
+                                color="amber",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # Step 6. The cyan connectors are gradient ascents, which
+                            # chatter across the crest in flat ground: a sawtooth whose
+                            # teeth are one mesh pitch long. This replaces each chatter
+                            # run with one smooth spherical curve, pinning the endpoints,
+                            # the transited excision centres and the detected corners so a
+                            # real sharp bend stays sharp. Gold geodesic arcs are never
+                            # touched, and the traced path is kept for comparison.
+                            v3.VSwitch(
+                                label="Smooth Sawtooth Chatter",
+                                v_model=("refine_ridge_paths",),
+                                density="compact",
+                                color="cyan",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # The coarse rendering. Where the switch above preserves the
+                            # ascent and removes only mesh-scale chatter, this replaces it
+                            # with ONE curve through a handful of structural nodes, spaced
+                            # NODE_PITCH mesh pitches apart. The spacing is a low-pass
+                            # filter's cutoff: on a connector that spirals inside an
+                            # excision region, fine spacing reproduces the winding and
+                            # coarse spacing filters it out. This is the line the 3D
+                            # representation wants; the ascent is what it wants to show.
+                            v3.VSwitch(
+                                label="Coarse Structural Curves",
+                                v_model=("coarse_ridge_curves",),
+                                density="compact",
+                                color="cyan",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # The probe draws, it does not move: black circles at the
+                            # sharp continuous bends, white circles at the ridge the
+                            # field puts beside the traced path. Judge the criterion
+                            # here before the refinement is rebuilt on it.
+                            v3.VSwitch(
+                                label="Probe Ridge Points (Diagnostic)",
+                                v_model=("probe_ridge_points",),
+                                density="compact",
+                                color="grey",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # Step 3, GRADIENT TRACING -- the primary connector. The
+                            # straight great-circle arc is the RAY's answer about an
+                            # endpoint: a hypothesis that a ridge/valley exists between
+                            # these two critical points. On a field whose crests curve
+                            # it cuts across the contours, which is not what a basin
+                            # boundary is. This casts the same ray (so the candidate
+                            # terminus is still found the straight way), then walks the
+                            # field uphill from the saddle's port -- downhill for a
+                            # descent -- and DRAWS that path. The ray's verdict survives
+                            # as ``ray_predicted_id``: a trace that arrives there
+                            # vindicates it, one that arrives elsewhere MOVES the
+                            # association, one that arrives nowhere leaves the ray's
+                            # verdict standing with the traced stub drawn beside the dim
+                            # straight connector. Off by default because it can change
+                            # the basin ADJACENCY, which is a claim about the field and
+                            # not a rendering choice; independent of gradify below, since
+                            # a traced path is already a gradient path.
+                            v3.VSwitch(
+                                label="Gradient Path Connectors",
+                                v_model=("trace_connectors",),
+                                density="compact",
+                                color="cyan",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # The traced/arrived/stalled readout, and the one number that
+                            # matters: how often the field disagreed with the ray. A
+                            # disagreement is a renamed association, not a cosmetic
+                            # change, so it is shown beside the switch rather than buried
+                            # in a JSON export. Bound to the TOP-LEVEL
+                            # ``trace_connector_stats`` metric, not through
+                            # ``connection_stats``: a template reads one state attribute as
+                            # its root, and the nested copy under connection_stats exists
+                            # for the export/replay path, which is a different reader. The
+                            # key is seeded at startup, so flipping the switch cannot paint
+                            # a card whose readout dereferences ``undefined`` -- which is
+                            # what killed this card's whole body once. When tracing is off
+                            # every count is 0 and this line says so, not a stale number.
                             html.Div(
-                                "Constituent Critical Points",
-                                classes="text-caption font-weight-bold text-medium-emphasis mb-1",
+                                "Traced {{ trace_connector_stats.n_traced }} / {{ trace_connector_stats.n_branches }} · arrived {{ trace_connector_stats.n_trace_arrived }} · stalled {{ trace_connector_stats.n_trace_stalled }} · ray disagreed {{ trace_connector_stats.n_ray_disagrees }}",
+                                v_if="trace_connectors",
+                                classes="text-caption text-cyan mt-1 mb-2",
+                            )
+                            # Arc gradification -- the ALTERNATIVE to tracing above, kept
+                            # because the two make different claims. This keeps the
+                            # straight arc's own geometry and endpoint identity and moves
+                            # its free nodes SIDEWAYS onto the crest with the probe's
+                            # criterion, so the connector crosses the contours
+                            # perpendicular to them. Ends never move, so no adjacency is
+                            # touched: where tracing can rename which maximum a saddle
+                            # feeds, gradifying only ever reshapes a line between two
+                            # fixed critical points. The two are independent, and on a
+                            # traced path this one has nothing to bend.
+                            v3.VSwitch(
+                                label="Gradify Arcs Into Gradient Paths",
+                                v_model=("gradify_arcs",),
+                                density="compact",
+                                color="amber",
+                                hide_details=True,
+                                classes="mb-1",
                             )
                             with html.Div(
-                                v_for="mem in selected_cp.members",
-                                key="mem.id_label",
-                                classes="text-caption font-mono d-flex justify-space-between",
+                                v_if="gradify_arcs",
+                                classes="d-flex justify-space-between align-center mt-1",
                             ):
-                                html.Span("{{ mem.id_label }}")
-                                html.Span("{{ mem.value.toFixed(6) }}")
+                                html.Div(
+                                    "Free Nodes Per Arc",
+                                    classes="text-caption font-weight-bold text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ Number(arc_gradify_nodes).toFixed(0) }}",
+                                    classes="text-caption font-weight-bold text-amber",
+                                )
+                            v3.VSlider(
+                                v_if="gradify_arcs",
+                                min=5.0,
+                                max=40.0,
+                                step=1.0,
+                                v_model=("arc_gradify_nodes",),
+                                density="compact",
+                                thumb_label=False,
+                                color="amber",
+                                classes="mt-1",
+                            )
+                            # Minimum basin boundaries: closed cycles enclosing each
+                            # minimum CP. Show individual minimum or all at once.
+                            v3.VSwitch(
+                                label="Show Basin Boundary For Selected Minimum",
+                                v_model=("show_basin_for_selected_minimum",),
+                                density="compact",
+                                color="green",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            v3.VSwitch(
+                                label="Show All Minimum Basin Boundaries",
+                                v_model=("show_all_minimum_basins",),
+                                density="compact",
+                                color="green",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # Maximum basin boundaries (basin v11): the same rule read
+                            # from the other end. A hill's ring is made of the VALLEY
+                            # floors that surround it, so a maximum is bounded exactly
+                            # as a minimum is -- by connectivity, and drawn in purple,
+                            # the colour of the centre it bounds.
+                            v3.VSwitch(
+                                label="Show Basin Boundary For Selected Maximum",
+                                v_model=("show_basin_for_selected_maximum",),
+                                density="compact",
+                                color="purple",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            v3.VSwitch(
+                                label="Show All Maximum Basin Boundaries",
+                                v_model=("show_all_maximum_basins",),
+                                density="compact",
+                                color="purple",
+                                hide_details=True,
+                                classes="mb-1",
+                            )
+                            # One summary per polarity, rendered from the SAME function
+                            # that gated the drawing, so the drawer can never
+                            # contradict the screen. A minimum's basin carries no ring
+                            # gate (v10 parity, gate = None); a maximum's is closed by
+                            # 0.5° rings -- the asymmetry is stated on the panel, not
+                            # hidden in a default. Each line is one preformatted
+                            # `summary` string plus the gate's warnings verbatim.
+                            for _basin in (
+                                ("minimum", "active_min_basins", "amber"),
+                                ("maximum", "active_max_basins", "purple"),
+                            ):
+                                _pol, _ids_key, _color = _basin
+                                # Opens for a drawn group, and for a group whose
+                                # "for selected" switch is on with nothing selected:
+                                # that is the one case where the drawer must speak
+                                # up, because the switch is lit, the screen is bare,
+                                # and the reason is visible nowhere else.
+                                with html.Div(
+                                    v_if=f"{_ids_key}.length > 0"
+                                    f" || basin_selection_pending['{_pol}']",
+                                    classes="mt-1 pa-2 rounded surface text-caption",
+                                ):
+                                    html.Div(
+                                        basin_stats_template(_pol),
+                                        classes=f"text-{_color}-accent-text",
+                                    )
+                                    # The "select a centre first" sentence, above the
+                                    # warnings: it names the switches the operator
+                                    # just clicked.
+                                    html.Div(
+                                        "{{ basin_selection_pending['" + _pol + "'] }}",
+                                        v_if=f"basin_selection_pending['{_pol}']",
+                                        classes="text-warning text-caption",
+                                    )
+                                    with html.Div(
+                                        v_for=f"(w, i) in basin_group_stats['{_pol}']['warnings']",
+                                        key="i",
+                                        classes="text-warning text-caption",
+                                    ):
+                                        html.Div("{{ w }}")
 
-                # Basin Integration Card
-                with v3.VCard(
-                    v_if="locator_mode === 'find_basins'",
-                    elevation=3,
-                    classes="mb-3 border-teal",
-                    color="surface",
-                ):
-                    with v3.VCardItem():
-                        with v3.VCardTitle(
-                            classes="text-subtitle-1 font-weight-bold d-flex align-center"
-                        ):
-                            v3.VIcon(
-                                "mdi-math-integral-box", classes="mr-2", color="teal"
-                            )
-                            html.Span("Basin Integration")
-                    with v3.VCardText(classes="py-2"):
-                        # Toggle
-                        v3.VSwitch(
-                            label="Integrate Fields For Selected Basin",
-                            v_model="integrate_basins_enabled",
-                            density="compact",
-                            color="teal",
-                            hide_details=True,
-                            classes="mb-2",
-                        )
-                        # Export button: writes the full-sphere totals plus every
-                        # maximum and minimum basin to a CSV beside the .plt.
-                        # Independent of the toggle above (and of the Refine
-                        # toggles): the export always covers the whole sphere.
-                        v3.VBtn(
-                            "Export Integration Data",
-                            prepend_icon="mdi-file-delimited-outline",
-                            click=ctrl.export_basin_integrations,
-                            variant="tonal",
-                            density="compact",
-                            color="teal",
-                            classes="mb-2",
-                            tooltip=(
-                                "Write the full-sphere totals and every maximum and "
-                                "minimum basin to <stem>_Basin_Integrations.csv beside "
-                                "the .plt (appended; a different field set starts a "
-                                "_2 file)"
-                            ),
-                        )
-                        with html.Div(
-                            v_if="basin_integration_export_path",
-                            classes="text-caption text-teal mb-2",
-                        ):
-                            html.Span(
-                                "Last export: {{ basin_integration_export_path }}"
-                            )
-                        with html.Div(
-                            v_if="basin_integration_export_error",
-                            classes="text-caption text-error mb-2",
-                        ):
-                            html.Span("{{ basin_integration_export_error }}")
-                        # Hint shown while no results are ready
-                        with html.Div(
-                            v_if="!integrate_basins_enabled || !basin_integration_rows || basin_integration_rows.length === 0",
-                            classes="text-caption text-medium-emphasis",
-                        ):
-                            html.Span(
-                                "Click a maximum or minimum basin with the corresponding "
-                                "Refined Boundaries toggle enabled to integrate. "
-                                "Results appear as an overlay in the 3-D view."
-                            )
+                            with html.Div(v_if="show_max_saddle_arcs"):
+                                with html.Div(classes="mt-2 pa-2 rounded surface"):
+                                    with v3.VRow(
+                                        dense=True, classes="text-caption text-center"
+                                    ):
+                                        with v3.VCol(cols=4):
+                                            html.Div(
+                                                "Saddles",
+                                                classes="text-medium-emphasis",
+                                            )
+                                            html.Div(
+                                                "{{ connection_stats.n_saddles_connected }}",
+                                                classes="text-subtitle-2 font-weight-bold text-amber",
+                                            )
+                                        with v3.VCol(cols=4):
+                                            html.Div(
+                                                "Maxima", classes="text-medium-emphasis"
+                                            )
+                                            html.Div(
+                                                "{{ connection_stats.n_maxima_connected }}",
+                                                classes="text-subtitle-2 font-weight-bold text-amber",
+                                            )
+                                        with v3.VCol(cols=4):
+                                            html.Div(
+                                                "Mutual", classes="text-medium-emphasis"
+                                            )
+                                            html.Div(
+                                                "{{ connection_stats.n_mutual }}",
+                                                classes="text-subtitle-2 font-weight-bold text-amber",
+                                            )
+                                    html.Div(
+                                        "Mean cross-track {{ Number(connection_stats.mean_cross_track_deg).toFixed(2) }}° (max {{ Number(connection_stats.max_cross_track_deg).toFixed(2) }}°), mean separation {{ Number(connection_stats.mean_separation_deg).toFixed(1) }}°",
+                                        classes="text-caption text-medium-emphasis mt-1",
+                                    )
+                                    # Occlusion is the finding, not a failure: a
+                                    # branch blocked by a minimum means the ray
+                                    # crosses a basin on the way, so the straight-line
+                                    # connector cannot reach the maximum behind it.
+                                    with html.Div(
+                                        v_if="connection_stats.n_occluded > 0"
+                                    ):
+                                        html.Div(
+                                            "{{ connection_stats.n_occluded }} occluded ({{ connection_stats.n_blocked_by_minimum }} by a minimum, {{ connection_stats.n_blocked_by_saddle }} by a saddle) · {{ connection_stats.n_no_target }} no target",
+                                            classes="text-caption text-deep-orange mt-1",
+                                        )
+                                    # The two-stage split. Gradient connectors are the
+                                    # branches the straight ray could not resolve (the
+                                    # maximum lay behind the port, off the cone) and the
+                                    # field climb finished -- cyan in the scene.
+                                    with html.Div(
+                                        v_if="connection_stats.n_gradient > 0"
+                                    ):
+                                        html.Div(
+                                            "{{ connection_stats.n_gradient }} by gradient ascent (cyan), {{ connection_stats.n_geodesic }} by great circle (gold)",
+                                            classes="text-caption text-cyan mt-1",
+                                        )
+                                    # Transit accounting: a branch carried across an
+                                    # excision region terminated in noise, and the
+                                    # ascent was resumed at that boundary's field
+                                    # maximum and climbed on.
+                                    with html.Div(
+                                        v_if="connection_stats.n_transited > 0"
+                                    ):
+                                        html.Div(
+                                            "{{ connection_stats.n_transited }} carried across an excision region ({{ connection_stats.transited_regions.join(', ') }})",
+                                            classes="text-caption text-orange mt-1",
+                                        )
+                                    # Completion accounting: a climb that converged on a
+                                    # maximum but stepped past it (a sharp peak makes a
+                                    # one-pitch integrator overshoot and orbit just
+                                    # outside the disc) is finished with a straight leg
+                                    # onto the centre, so the path terminates AT the
+                                    # maximum. The leg is a completion, not a measurement.
+                                    with html.Div(
+                                        v_if="connection_stats.n_completed > 0"
+                                    ):
+                                        html.Div(
+                                            "{{ connection_stats.n_completed }} completed onto its maximum (last leg drawn, not measured; longest {{ Number(connection_stats.max_completed_leg_deg).toFixed(1) }}°)",
+                                            classes="text-caption text-info mt-1",
+                                        )
+                                    # Smoothing accounting. The drawn line is an
+                                    # INTERPRETATION of the ascent, so its cost is shown
+                                    # next to the record it interprets: how many
+                                    # connectors were touched, what the operation
+                                    # removed, and how many corners survived as corners.
+                                    # The two modes report different quantities, so the
+                                    # line is per-mode: runs for the fidelity smoother,
+                                    # nodes for the coarse curve.
+                                    with html.Div(
+                                        v_if="refine_ridge_paths && !coarse_ridge_curves"
+                                    ):
+                                        html.Div(
+                                            "{{ connection_stats.n_refined }} cyan ridges smoothed ({{ connection_stats.n_refined_runs }} sawtooth runs removed; {{ connection_stats.n_refined_corners }} corners kept sharp; total turning {{ Number(connection_stats.total_turn_before_deg).toFixed(0) }}° → {{ Number(connection_stats.total_turn_after_deg).toFixed(0) }}°; max deviation from traced {{ Number(connection_stats.max_refine_shift_deg).toFixed(2) }}°)",
+                                            classes="text-caption text-cyan mt-1",
+                                        )
+                                        # The descent side of the same switch, in the
+                                        # same words: a traced valley chatters exactly
+                                        # like an ascent chatters, and the basin boundary
+                                        # is drawn from THESE polylines, so the operator
+                                        # has to be able to see that the rule reached them
+                                        # too. Guarded on a comparison, not a dereference:
+                                        # before the first topology run the metric is {}
+                                        # and `undefined > 0` is simply false.
+                                        html.Div(
+                                            "descent (saddle→min, basin arcs): {{ descent_connection_stats.n_refined }}/{{ descent_connection_stats.n_gradient }} valleys smoothed ({{ descent_connection_stats.n_refined_runs }} runs removed; {{ descent_connection_stats.n_refined_corners }} corners kept sharp; max deviation from traced {{ Number(descent_connection_stats.max_refine_shift_deg).toFixed(2) }}°)",
+                                            v_if="descent_connection_stats.n_refined > 0",
+                                            classes="text-caption text-grey mt-1",
+                                        )
+                                    with html.Div(v_if="coarse_ridge_curves"):
+                                        html.Div(
+                                            "{{ connection_stats.n_refined }} cyan ridges drawn as coarse curves ({{ connection_stats.n_curve_nodes }} structural nodes; {{ connection_stats.n_refined_corners }} corners kept sharp; total turning {{ Number(connection_stats.total_turn_before_deg).toFixed(0) }}° → {{ Number(connection_stats.total_turn_after_deg).toFixed(0) }}°; max deviation from traced {{ Number(connection_stats.max_refine_shift_deg).toFixed(2) }}°)",
+                                            classes="text-caption text-cyan mt-1",
+                                        )
+                                        html.Div(
+                                            "descent (saddle→min, basin arcs): {{ descent_connection_stats.n_refined }}/{{ descent_connection_stats.n_gradient }} valleys drawn as coarse curves ({{ descent_connection_stats.n_curve_nodes }} structural nodes; {{ descent_connection_stats.n_refined_corners }} corners kept sharp; total turning {{ Number(descent_connection_stats.total_turn_before_deg).toFixed(0) }}° → {{ Number(descent_connection_stats.total_turn_after_deg).toFixed(0) }}°)",
+                                            v_if="descent_connection_stats.n_refined > 0",
+                                            classes="text-caption text-grey mt-1",
+                                        )
+                                    # Gradification accounting. The straight arc is the
+                                    # ray's answer about an ENDPOINT; the gradified arc is
+                                    # a statement about the FIELD, so the card says what
+                                    # the field answered: how many arcs it let the rule
+                                    # bend, how many nodes were measured ("moved") versus
+                                    # inherited ("carried"), how far the steps were, and
+                                    # the RESIDUAL -- the same criterion asked again at the
+                                    # bent positions, i.e. the arc's error as a gradient
+                                    # path. Off/zero arcs are named, not hidden.
+                                    with html.Div(v_if="arc_gradify_stats.on"):
+                                        html.Div(
+                                            "gradify: {{ arc_gradify_stats.n_gradified }}/{{ arc_gradify_stats.n_arcs }} gold arcs bent onto the crest"
+                                            + " ({{ arc_gradify_stats.n_nodes }} nodes: {{ arc_gradify_stats.n_moved }} measured, {{ arc_gradify_stats.n_carried }} carried, {{ arc_gradify_stats.n_pinned_nodes }} pinned)"
+                                            + " · step {{ (arc_gradify_stats.median_offset_pitch * 100).toFixed(0) }}% of a pitch (max {{ (arc_gradify_stats.max_offset_pitch * 100).toFixed(0) }}%)"
+                                            + " · residual {{ (arc_gradify_stats.residual_median_pitch * 100).toFixed(0) }}%",
+                                            classes="text-caption text-amber mt-1",
+                                        )
+                                        html.Div(
+                                            "{{ arc_gradify_stats.n_all_refused }} arc{{ arc_gradify_stats.n_all_refused === 1 ? '' : 's' }} the field refused everywhere: left straight",
+                                            v_if="arc_gradify_stats.n_all_refused > 0",
+                                            classes="text-caption text-orange mt-1",
+                                        )
+                                        html.Div(
+                                            "descent (basin arcs): {{ arc_gradify_stats.descent.n_gradified }}/{{ arc_gradify_stats.descent.n_arcs }} bent, residual {{ (arc_gradify_stats.descent.residual_median_pitch * 100).toFixed(0) }}% of a pitch",
+                                            v_if="arc_gradify_stats.descent && arc_gradify_stats.descent.on",
+                                            classes="text-caption text-grey mt-1",
+                                        )
+                                    # The probe's numbers, so "did it find the ridge?"
+                                    # is answered by the tool. Median offset is the
+                                    # honest size of the correction: Entry 058 reported
+                                    # a max and the max was the knot.
+                                    with html.Div(v_if="ridge_probe_stats.on"):
+                                        html.Div(
+                                            "probe: {{ ridge_probe_stats.n_points }} ridge points (white, ticked to the path), {{ ridge_probe_stats.n_knots }} knots; median offset {{ (ridge_probe_stats.median_offset_pitch * 100).toFixed(0) }}% of a pitch",
+                                            classes="text-caption text-grey mt-1",
+                                        )
+                                        # The scope, named. These counters describe the
+                                        # connectors on screen, not the run, and the
+                                        # saved snapshot says the same thing -- so the
+                                        # operator can tell "4 of one basin" from "4 of
+                                        # 928" without recomputing anything.
+                                        html.Div(
+                                            "{{ ridge_probe_stats.n_connections }} probed connector{{ ridge_probe_stats.n_connections === 1 ? '' : 's' }}"
+                                            + " · on screen: {{ ridge_probe_stats.scope_basin_id || ridge_probe_stats.scope_saddle_id || 'all (full field)' }}",
+                                            classes="text-caption text-grey",
+                                        )
+                                        # Refusals named, so a bare stretch of cyan is
+                                        # readable as "the field is flat here" rather
+                                        # than as a broken probe. Measured on ethene3:
+                                        # every refused step lands at the path's own
+                                        # field value to 4 decimals -- 0 of 22
+                                        # out_of_reach steps would have gained
+                                        # anything. The ridge is developed near the
+                                        # maxima; along the legs f is 0.4-1.3% of span.
+                                        html.Div(
+                                            "{{ ridge_probe_stats.n_refused }} samples refused (grey): the field defines no ridge within reach there",
+                                            classes="text-caption text-grey mt-1",
+                                        )
+                                    # The commitment audit. Every ascent branch must be
+                                    # claimed, occluded, or unresolved WITH A GATE, and
+                                    # no two branches may draw the same line. A non-zero
+                                    # count is a bug, not a finding, so it is shown in
+                                    # red and only when it fires.
+                                    with html.Div(
+                                        v_if="connection_stats.n_uncommitted > 0 || connection_stats.n_degenerate_arcs > 0 || connection_stats.n_gradient_uncommitted > 0"
+                                    ):
+                                        html.Div(
+                                            "AUDIT FAIL: {{ connection_stats.n_uncommitted }} uncommitted, {{ connection_stats.n_gradient_uncommitted }} gradient paths uncommitted ({{ connection_stats.uncommitted_branches.join(', ') }}), {{ connection_stats.n_degenerate_arcs }} degenerate arcs ({{ connection_stats.degenerate_arcs.join(', ') }})",
+                                            classes="text-caption text-red font-weight-bold mt-1",
+                                        )
+
+                                with html.Div(
+                                    v_if="!selected_basin_center && !selected_saddle_id"
+                                ):
+                                    html.Div(
+                                        "Select a maximum (arcs arriving) or a saddle (arcs leaving) to draw its connectors.",
+                                        classes="text-caption text-medium-emphasis mt-2 font-italic",
+                                    )
+                                with html.Div(
+                                    v_if="selected_basin_center && selected_basin_center.polarity === 'minimum'"
+                                ):
+                                    html.Div(
+                                        "Minima have no ascent connections; select a maximum.",
+                                        classes="text-caption text-medium-emphasis mt-2 font-italic",
+                                    )
+
+                                with html.Div(
+                                    v_if="(selected_basin_center && selected_basin_center.polarity === 'maximum') || selected_saddle_id"
+                                ):
+                                    with html.Div(v_if="selected_saddle_id"):
+                                        html.Div(
+                                            "Ascent branches leaving {{ selected_saddle_id }}. A cyan path that ends in mid-sphere is a gradient climb that reached its highest point on ground the topology does not call a maximum.",
+                                            classes="text-caption text-cyan mt-1 font-italic",
+                                        )
+                                    with v3.VTable(classes="text-caption"):
+                                        with html.Thead():
+                                            with html.Tr():
+                                                html.Th("Saddle")
+                                                html.Th("Target")
+                                                html.Th("Along", classes="text-center")
+                                                html.Th("Cross", classes="text-center")
+                                                html.Th("Sep", classes="text-center")
+                                        with html.Tbody():
+                                            with html.Tr(
+                                                v_for="a in max_arcs_list",
+                                                key="a.saddle_id + '-' + a.branch_index",
+                                            ):
+                                                with html.Td(
+                                                    classes="font-mono font-weight-bold"
+                                                ):
+                                                    html.Span("{{ a.saddle_id }}")
+                                                    html.Span(
+                                                        "/{{ a.branch_index }}",
+                                                        classes="text-medium-emphasis",
+                                                    )
+                                                    v3.VChip(
+                                                        "grad",
+                                                        size="x-small",
+                                                        color="cyan",
+                                                        classes="ml-1",
+                                                        v_if="a.method === 'gradient'",
+                                                    )
+                                                    v3.VChip(
+                                                        "transit",
+                                                        size="x-small",
+                                                        color="orange",
+                                                        classes="ml-1",
+                                                        v_if="a.transited_ids.length > 0",
+                                                    )
+                                                    v3.VChip(
+                                                        "complete",
+                                                        size="x-small",
+                                                        color="info",
+                                                        classes="ml-1",
+                                                        v_if="a.completed_leg_deg != null",
+                                                    )
+                                                    # The line drawn is the REFINED
+                                                    # ridge, not the raw ascent: the
+                                                    # chip says so, so the overlay is
+                                                    # never mistaken for a measurement.
+                                                    v3.VChip(
+                                                        "refined",
+                                                        size="x-small",
+                                                        color="success",
+                                                        classes="ml-1",
+                                                        v_if="a.refined",
+                                                    )
+                                                    v3.VChip(
+                                                        "M",
+                                                        size="x-small",
+                                                        color="teal",
+                                                        classes="ml-1",
+                                                        v_if="a.mutual",
+                                                    )
+                                                    v3.VChip(
+                                                        "prov",
+                                                        size="x-small",
+                                                        color="grey",
+                                                        v_if="!a.verified",
+                                                        classes="ml-1",
+                                                    )
+                                                # The far end of the connector: the
+                                                # maximum it claims, or "stall" for a
+                                                # climb that topped out on ground the
+                                                # topology does not call a maximum.
+                                                with html.Td(
+                                                    classes="font-mono text-caption"
+                                                ):
+                                                    html.Span(
+                                                        "{{ a.max_id }}",
+                                                        v_if="a.max_id",
+                                                    )
+                                                    v3.VChip(
+                                                        "stall",
+                                                        size="x-small",
+                                                        color="deep-orange",
+                                                        v_if="!a.max_id && a.stall_point",
+                                                    )
+                                                    html.Span(
+                                                        "—",
+                                                        classes="text-medium-emphasis",
+                                                        v_if="!a.max_id && !a.stall_point",
+                                                    )
+                                                # A gradient connector has no cross-track
+                                                # (it is not a ray), so the cells must
+                                                # tolerate null -- .toFixed on null throws.
+                                                html.Td(
+                                                    "{{ a.along_track_deg != null ? a.along_track_deg.toFixed(1) : '-' }}°",
+                                                    classes="text-center font-mono",
+                                                )
+                                                html.Td(
+                                                    "{{ a.cross_track_deg != null ? a.cross_track_deg.toFixed(2) : '-' }}°",
+                                                    classes="text-center font-mono",
+                                                )
+                                                html.Td(
+                                                    "{{ a.separation_deg != null ? a.separation_deg.toFixed(1) : '-' }}°",
+                                                    classes="text-center font-mono",
+                                                )
+
+                                with html.Div(
+                                    classes="text-caption text-medium-emphasis mt-1 font-italic",
+                                ):
+                                    html.Div(
+                                        "Each ascent branch launches from its port on the saddle's excision boundary and walks outward, connecting to the FIRST maximum in its forward sector; a minimum or saddle whose excision disc the ray enters occludes it. The connector drawn is the single great circle from saddle centre to maximum centre. Along = arc-length to the basin boundary (the ranking key), Cross = perpendicular deviation, Sep = centre-to-centre angle."
+                                    )
 
         # Toolbar
         with layout.toolbar:

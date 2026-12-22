@@ -29,6 +29,7 @@ import pytest
 from gba_topology2.src.locator_workflow import (
     DEFAULT_MODE,
     ISOLATE_BUTTON_LABEL,
+    MODE_ASSIGN_TOPOLOGY,
     MODE_FIND_BASINS,
     MODE_ICONS,
     MODE_LABELS,
@@ -46,12 +47,14 @@ from gba_topology2.src.locator_workflow import (
     basin_panel_v_if,
     cp_label,
     is_basin_mode,
+    is_topology_mode,
     is_valid_mode,
     is_wedge_mode,
     mode_label,
     normalize_mode,
     polarity_of,
     select_wedge_for_viewing,
+    topology_panel_v_if,
     wedge_display_for_selection,
     wedge_panel_v_if,
     wedge_pin_for_selection,
@@ -96,18 +99,24 @@ def _basin_row(center_id: str, polarity: str) -> dict[str, Any]:
 # --- mode identity -----------------------------------------------------------
 
 
-def test_the_two_modes_are_the_operators_two_words() -> None:
+def test_the_three_modes_are_the_operators_three_words() -> None:
     """The tab labels are the operator's own phrasing, in tab order."""
-    assert WORKFLOW_MODES == (MODE_FIND_BASINS, MODE_VIEW_WEDGE)
-    assert MODE_LABELS[MODE_FIND_BASINS] == "Find rho basins"
-    assert MODE_LABELS[MODE_VIEW_WEDGE] == "View wedge"
+    assert WORKFLOW_MODES == (
+        MODE_ASSIGN_TOPOLOGY,
+        MODE_FIND_BASINS,
+        MODE_VIEW_WEDGE,
+    )
+    assert MODE_LABELS[MODE_ASSIGN_TOPOLOGY] == "Assign Topology"
+    assert MODE_LABELS[MODE_FIND_BASINS] == "Discover Basins"
+    assert MODE_LABELS[MODE_VIEW_WEDGE] == "View Wedges"
     assert set(MODE_ICONS) == set(WORKFLOW_MODES)
 
 
-def test_the_drawer_opens_in_the_basin_locator() -> None:
-    """A wedge needs a basin, so the locator is the entry mode."""
-    assert DEFAULT_MODE == MODE_FIND_BASINS
-    assert is_basin_mode(DEFAULT_MODE)
+def test_the_drawer_opens_in_the_topology_stage() -> None:
+    """A basin needs a topology first, so topology assignment is the entry mode."""
+    assert DEFAULT_MODE == MODE_ASSIGN_TOPOLOGY
+    assert is_topology_mode(DEFAULT_MODE)
+    assert not is_basin_mode(DEFAULT_MODE)
     assert not is_wedge_mode(DEFAULT_MODE)
 
 
@@ -122,19 +131,27 @@ def test_an_unknown_mode_degrades_to_the_entry_mode(raw: Any) -> None:
     like a crash to the operator.
     """
     assert normalize_mode(raw) == DEFAULT_MODE
-    assert is_basin_mode(raw)
+    assert is_topology_mode(raw)
+    assert not is_basin_mode(raw)
     assert not is_wedge_mode(raw)
     assert mode_label(raw) == MODE_LABELS[DEFAULT_MODE]
 
 
-def test_the_two_modes_are_exclusive_and_exhaustive() -> None:
-    """Every mode is exactly one of the two, so exactly one panel set shows."""
+def test_the_three_modes_are_exclusive_and_exhaustive() -> None:
+    """Every mode is exactly one of the three, so exactly one panel set shows."""
     for mode in WORKFLOW_MODES:
         assert is_valid_mode(mode)
-        assert is_basin_mode(mode) != is_wedge_mode(mode)
+        flags = (is_topology_mode(mode), is_basin_mode(mode), is_wedge_mode(mode))
+        assert sum(flags) == 1
 
 
 # --- the collapse ------------------------------------------------------------
+
+
+def test_topology_panels_are_bound_to_the_topology_mode() -> None:
+    """The collapse is a ``v_if`` on the mode variable, per panel."""
+    assert topology_panel_v_if() == "locator_mode === 'assign_topology'"
+    assert topology_panel_v_if("my_mode") == "my_mode === 'assign_topology'"
 
 
 def test_basin_panels_are_bound_to_the_basin_mode() -> None:
@@ -152,9 +169,11 @@ def test_wedge_panels_are_bound_to_the_wedge_mode() -> None:
 def test_the_two_v_if_expressions_are_never_both_true() -> None:
     """The expressions are evaluated by Vue in the browser, so the strings
     themselves must be disjoint: one mode variable, two distinct literals."""
+    topology = topology_panel_v_if()
     basin = basin_panel_v_if()
     wedge = wedge_panel_v_if()
-    assert basin != wedge
+    assert len({topology, basin, wedge}) == 3
+    assert MODE_ASSIGN_TOPOLOGY in topology and MODE_ASSIGN_TOPOLOGY not in basin
     assert MODE_FIND_BASINS in basin and MODE_FIND_BASINS not in wedge
     assert MODE_VIEW_WEDGE in wedge and MODE_VIEW_WEDGE not in basin
 
