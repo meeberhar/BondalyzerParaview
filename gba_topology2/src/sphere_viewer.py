@@ -313,10 +313,13 @@ from gba_topology2.src.separatrix_tracer import excision_regions
 from gba_topology2.src.sphere_frame import (
     compute_atom_frame,
     radial_offset,
+    rotate_towards,
+    tangent_project,
     to_global,
     to_global_array,
     to_local,
 )
+from gba_topology2.src.sphere_frame import unit as unit_vector
 from gba_topology2.src.string_aggregator import (
     MacroString,
     aggregate_cluster_strings,
@@ -349,6 +352,7 @@ __all__ = [
     "default_params_path",
     "extract_atom_sphere_mesh",
     "fusable_catastrophes",
+    "launch_seed_stub_endpoint",
     "load_params_from_dict",
     "macro_string_to_cluster",
     "resolve_atom_number",
@@ -2554,6 +2558,11 @@ ASCENT_RGB = (1.0, 0.35, 0.10)
 DESCENT_RGB = (0.10, 0.75, 1.0)
 UNVERIFIED_OPACITY = 0.45
 
+# Launch seed stub length, degrees of arc from the saddle centre. Fixed, not a
+# control: the stub is a direction indicator, and its length must not vary with
+# the excision ring radius the ring search happened to accept for each saddle.
+LAUNCH_SEED_LENGTH_DEG = 5.0
+
 # Step 3 connection arcs: gold, the same hue as the basin-center halo, at a
 # slight transparency so overlapping arcs through a dense seed field stay
 # separable and the sphere beneath them is not hidden.
@@ -2724,6 +2733,53 @@ def _append_lifted_arc(
     cells.InsertNextCell(len(points))
     for k in range(len(points)):
         cells.InsertCellPoint(base + k)
+
+
+def launch_seed_stub_endpoint(
+    saddle_position: npt.ArrayLike,
+    launch_position: npt.ArrayLike,
+    sphere_radius: float,
+    length_deg: float = LAUNCH_SEED_LENGTH_DEG,
+) -> tuple[float, float, float]:
+    """Endpoint of a fixed-length launch-seed stub, in the centred atom frame.
+
+    The seed stub is a direction indicator: it leaves the saddle centre along
+    the branch's launch direction. Its length is a fixed angular arc rather than
+    the distance to ``launch_position``, because that distance is the excision
+    ring radius the ring search accepted for this saddle, which varies with the
+    field. A fixed arc keeps every stub the same length on screen.
+
+    Args:
+        saddle_position: Saddle centre in the centred atom frame.
+        launch_position: The branch's launch port in the centred atom frame;
+            only its direction from the saddle is used.
+        sphere_radius: Atom sphere radius R.
+        length_deg: Stub length in degrees of arc from the saddle centre.
+
+    Returns:
+        The stub endpoint in the centred atom frame, at ``sphere_radius`` from
+        the nucleus. Degenerate inputs (a saddle at the centre, or a port
+        coincident with the saddle) return the saddle position unchanged.
+    """
+    saddle = np.asarray(saddle_position, dtype=np.float64)
+    saddle_unit = unit_vector(saddle)
+    if saddle_unit is None:
+        return (
+            float(saddle[0]),
+            float(saddle[1]),
+            float(saddle[2]),
+        )
+    port = np.asarray(launch_position, dtype=np.float64)
+    direction = unit_vector(tangent_project(port, saddle_unit))
+    if direction is None:
+        return (
+            float(saddle[0]),
+            float(saddle[1]),
+            float(saddle[2]),
+        )
+    return rotate_towards(
+        saddle_unit, direction, math.radians(float(length_deg)), sphere_radius
+    )
 
 
 def _make_seed_actor(
@@ -4740,7 +4796,12 @@ def run_sphere_viewer(
         ) -> None:
             base = pts_acc.GetNumberOfPoints()
             s0 = to_global(radial_offset(seed.saddle_position, 1.016), session.center)
-            s1 = to_global(radial_offset(branch.launch_position, 1.016), session.center)
+            stub_end = launch_seed_stub_endpoint(
+                seed.saddle_position,
+                branch.launch_position,
+                session.sphere_radius,
+            )
+            s1 = to_global(radial_offset(stub_end, 1.016), session.center)
             pts_acc.InsertNextPoint(s0[0], s0[1], s0[2])
             pts_acc.InsertNextPoint(s1[0], s1[1], s1[2])
             lines.InsertNextCell(2)
@@ -11093,7 +11154,7 @@ def run_sphere_viewer(
                                 classes="text-caption text-medium-emphasis mt-1 font-italic",
                             ):
                                 html.Div(
-                                    "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. k=2 simple, k=3 monkey, k=4 octupolar."
+                                    "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. k=2 simple, k=3 monkey, k=4 octupolar. Stubs are a fixed 5° from the saddle centre."
                                 )
 
                 # Basin Locator Step 3: Basin Vertex Targets & Connection Loops Card

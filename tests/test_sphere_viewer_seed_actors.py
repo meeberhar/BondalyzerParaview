@@ -9,14 +9,20 @@ is opacity.
 Headless: builds a real vtkRenderer and inspects the actors, no render window.
 """
 
+import math
+
+import numpy as np
 import pytest
 from vtkmodules.vtkRenderingCore import vtkRenderer
 
+from gba_topology2.src.sphere_frame import angular_distance
 from gba_topology2.src.sphere_viewer import (
     ASCENT_RGB,
     DESCENT_RGB,
+    LAUNCH_SEED_LENGTH_DEG,
     UNVERIFIED_OPACITY,
     _make_seed_actor,
+    launch_seed_stub_endpoint,
 )
 
 
@@ -70,6 +76,56 @@ def test_each_call_returns_an_independent_pipeline() -> None:
     assert poly_a is not poly_b
     assert actor_a is not actor_b
     assert renderer.GetActors().GetNumberOfItems() == 2
+
+
+def test_launch_seed_stub_length_is_fixed_five_degrees() -> None:
+    """The stub is a fixed 5 deg arc from the saddle, not the ring radius."""
+    assert LAUNCH_SEED_LENGTH_DEG == pytest.approx(5.0)
+    radius = 0.4127
+    saddle = np.array([0.0, 0.0, radius])
+    # Two ports at very different ring radii, same direction: the stub endpoint
+    # must be the same point, 5 deg from the saddle.
+    near = np.array([0.0, math.sin(math.radians(2.0)), math.cos(math.radians(2.0))])
+    far = np.array([0.0, math.sin(math.radians(20.0)), math.cos(math.radians(20.0))])
+    end_near = np.array(
+        launch_seed_stub_endpoint(saddle, near * radius, radius), dtype=np.float64
+    )
+    end_far = np.array(
+        launch_seed_stub_endpoint(saddle, far * radius, radius), dtype=np.float64
+    )
+    assert np.allclose(end_near, end_far, atol=1e-12)
+    assert angular_distance(end_near, saddle) == pytest.approx(
+        math.radians(5.0), abs=1e-9
+    )
+    assert np.linalg.norm(end_near) == pytest.approx(radius, rel=1e-12)
+
+
+def test_launch_seed_stub_follows_the_branch_direction() -> None:
+    """The stub points along the port's tangent direction from the saddle."""
+    radius = 1.0
+    saddle = np.array([0.0, 0.0, radius])
+    port = np.array([math.sin(math.radians(15.0)), 0.0, math.cos(math.radians(15.0))])
+    end = np.array(
+        launch_seed_stub_endpoint(saddle, port * radius, radius), dtype=np.float64
+    )
+    # The endpoint lies in the x-z plane on the +x side of the saddle.
+    assert end[1] == pytest.approx(0.0, abs=1e-12)
+    assert end[0] > 0.0
+    assert angular_distance(end, saddle) == pytest.approx(
+        math.radians(LAUNCH_SEED_LENGTH_DEG), abs=1e-9
+    )
+
+
+def test_launch_seed_stub_degenerate_inputs_return_saddle() -> None:
+    """A saddle at the centre or a port coincident with it is a no-op."""
+    radius = 1.0
+    saddle = np.array([0.0, 0.0, radius])
+    assert launch_seed_stub_endpoint(
+        (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), radius
+    ) == pytest.approx((0.0, 0.0, 0.0))
+    assert launch_seed_stub_endpoint(saddle, saddle, radius) == pytest.approx(
+        tuple(saddle)
+    )
 
 
 def test_chain_refined_boundary_walks_ring_order() -> None:

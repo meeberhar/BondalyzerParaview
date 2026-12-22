@@ -10416,3 +10416,31 @@ for three explicit stages: **Assign Topology** (the topology tools only),
 **Validation.** Full main suite 1977 passed; ruff/mypy clean on
 `gba_topology2 tests tools`; viewer smoke-launched on the committed fixture
 (HTTP 302).
+
+### [Entry 12] Fixed-length launch seed stubs (5 deg)
+
+**Motivation.** The launch seed stubs drawn in Step 9 ran from the saddle centre
+to `branch.launch_position`, which is the port on the saddle's excision ring.
+That ring radius is chosen per saddle by the ring search and varies with the
+field, so the displayed stub length varied from saddle to saddle. The operator
+asked for a standard length, fixed at 5 degrees, with no slider.
+
+**Changes.**
+- `sphere_viewer.LAUNCH_SEED_LENGTH_DEG = 5.0` (module constant, not a control).
+- `sphere_viewer.launch_seed_stub_endpoint(saddle_position, launch_position,
+  sphere_radius, length_deg=LAUNCH_SEED_LENGTH_DEG)` (new, pure): returns the
+  stub endpoint in the centred atom frame, 5 deg of arc from the saddle centre
+  along the port's tangent direction, using `sphere_frame.rotate_towards`.
+  Degenerate inputs (saddle at the centre, port coincident with the saddle)
+  return the saddle position unchanged.
+- `_emit_branch` now draws the stub to that fixed endpoint instead of to
+  `branch.launch_position`. The underlying `LaunchBranch.launch_position` is
+  unchanged -- it is still the port Step 3/4/5 consume.
+- Sidebar caption notes the fixed 5 deg stub.
+- `tests/test_sphere_viewer_seed_actors.py`: 3 new tests -- stub length is a
+  fixed 5 deg independent of ring radius, stub follows the branch direction,
+  degenerate inputs return the saddle.
+
+**Validation.** `uv run pytest tests` 1950 passed (the full-repo run segfaults
+in `test_arc_crossings.py` at baseline too, unrelated); ruff/mypy clean on
+`gba_topology2 tests tools`.
