@@ -563,8 +563,8 @@ def test_raw_saddles_precede_effective_ones() -> None:
     assert [r.saddle_id for r in reqs] == ["SAD_7", "E-SAD_CAT_1"]
 
 
-def test_raw_saddles_request_the_second_balanced_ring() -> None:
-    """Raw saddles keep expanding past the first balanced ring; effective do not."""
+def test_all_saddles_request_the_second_balanced_ring() -> None:
+    """Raw and effective saddles both keep expanding past the first balanced ring."""
     reqs = sv.build_launch_requests(
         saddles=[_raw_saddle(7)],
         effective_cps=[_eff_sad("E-SAD_CAT_1", 3)],
@@ -576,4 +576,4 @@ def test_raw_saddles_request_the_second_balanced_ring() -> None:
     )
     by_id = {r.saddle_id: r for r in reqs}
     assert by_id["SAD_7"].required_balanced == 2
-    assert by_id["E-SAD_CAT_1"].required_balanced == 1
+    assert by_id["E-SAD_CAT_1"].required_balanced == 2

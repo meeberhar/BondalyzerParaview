@@ -10475,3 +10475,24 @@ saddles keep the first-balanced rule.
 **Measured on CH3Cl_Oh_5K atom 5.** Raw saddles move from 2.66 deg to 4.32 deg
 (SAD_1775 from 4.32 deg to 5.99 deg); effective saddles are unchanged. Launch
 stats: 8 second-balanced, 3 converged at a0, 1 expanded, 12 saddles seeded.
+
+### [Entry 14] Second balanced ring extended to effective saddles
+
+**Motivation.** The second-balanced-ring rule improved raw-saddle launch-seed
+directions. The operator asked for the same methodology on effective saddles
+with excision boundaries.
+
+**Changes.**
+- Renamed `RAW_SADDLE_BALANCED_RINGS` to `SADDLE_BALANCED_RINGS` (shared by raw
+  and effective saddles).
+- `sphere_viewer.build_launch_requests` sets `required_balanced = 2` on
+  effective-saddle requests as well as raw saddles.
+- Launch-seeds caption now says all saddles take the second balanced ring.
+- Tests: effective-saddle second-balanced acceptance and ceiling fallback in
+  `tests/test_excision_launch_seeds.py`; raw-vs-effective assertion updated in
+  `tests/test_sphere_viewer_reduction.py`.
+
+**Measured on CH3Cl_Oh_5K atom 5.** Effective saddles move to the next balanced
+ring: E-SAD_MC3 6.66 -> 8.32 deg, E-SAD_MC8 5.79 -> 7.45 deg, E-SAD_MC10
+4.98 -> 6.64 deg, E-SAD_MC11 5.72 -> 7.38 deg. All 12 saddles now report
+`second_balanced`.

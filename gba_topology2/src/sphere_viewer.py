@@ -202,7 +202,7 @@ from gba_topology2.src.excision_boundary import (
     profile_boundary_loop,
 )
 from gba_topology2.src.excision_launch_seeds import (
-    RAW_SADDLE_BALANCED_RINGS,
+    SADDLE_BALANCED_RINGS,
     SeedRequest,
     expand_excision_seed,
     summarize_outcomes,
@@ -2097,9 +2097,9 @@ def build_launch_requests(
 
     Returns:
         One :class:`SeedRequest` per visible saddle, raw first then effective,
-        each carrying the fold order the reduction reports for it. Raw saddles
-        request the second balanced ring (:data:`RAW_SADDLE_BALANCED_RINGS`);
-        effective saddles keep the first-balanced rule.
+        each carrying the fold order the reduction reports for it. Both raw and
+        effective saddles request the second balanced ring
+        (:data:`SADDLE_BALANCED_RINGS`).
     """
     # The excision-radius rule for a lone critical point: the boundary margin, or
     # half the clustering threshold, whichever is larger.
@@ -2118,7 +2118,7 @@ def build_launch_requests(
                 a0_rad=lone_a0,
                 vertex_id=sd.vertex_id,
                 multiplicity=int(sd.multiplicity),
-                required_balanced=RAW_SADDLE_BALANCED_RINGS,
+                required_balanced=SADDLE_BALANCED_RINGS,
             )
         )
 
@@ -2138,6 +2138,7 @@ def build_launch_requests(
                 a0_rad=eff_ring_radius.get(str(eff["id_label"]), lone_a0),
                 vertex_id=-1,
                 multiplicity=0,
+                required_balanced=SADDLE_BALANCED_RINGS,
             )
         )
     return requests
@@ -11221,7 +11222,7 @@ def run_sphere_viewer(
                                 classes="text-caption text-medium-emphasis mt-1 font-italic",
                             ):
                                 html.Div(
-                                    "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. Raw saddles take the second balanced ring; effective saddles take the first. k=2 simple, k=3 monkey, k=4 octupolar. Stubs are a fixed 5° from the saddle centre."
+                                    "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. Saddles take the second balanced ring. k=2 simple, k=3 monkey, k=4 octupolar. Stubs are a fixed 5° from the saddle centre."
                                 )
 
                 # Basin Locator Step 3: Basin Vertex Targets & Connection Loops Card

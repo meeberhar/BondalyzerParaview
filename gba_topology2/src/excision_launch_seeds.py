@@ -45,14 +45,14 @@ index mismatch, which is a finding about the Morse detector; a ring that never
 balanced at all is a degenerate-core problem. Those are different diagnoses and
 they get different counters.
 
-Why raw saddles take the second balanced ring
----------------------------------------------
+Why saddles take the second balanced ring
+-----------------------------------------
 The first ring that balances at ``expected_k`` can still sit close to the
 degenerate core, where the port directions are dominated by interpolation noise.
-Raw saddles therefore keep expanding past that first balanced ring and accept the
-next one (``RAW_SADDLE_BALANCED_RINGS = 2``). If the ceiling is reached before a
+Saddles therefore keep expanding past that first balanced ring and accept the
+next one (``SADDLE_BALANCED_RINGS = 2``). If the ceiling is reached before a
 second balanced ring appears, the first balanced ring is used as a fallback.
-Effective saddles keep the first-balanced rule.
+This applies to raw and effective saddles alike.
 
 Frame contract: centred atom frame throughout, matching ``excision_launch``.
 """
@@ -75,8 +75,8 @@ from gba_topology2.src.saddle_launch import SaddleLaunchSeed
 __all__ = [
     "EXPAND_PITCH",
     "MAX_RADIUS_PITCH",
-    "RAW_SADDLE_BALANCED_RINGS",
     "RING_SAMPLES",
+    "SADDLE_BALANCED_RINGS",
     "ExpansionOutcome",
     "SeedRequest",
     "expand_excision_seed",
@@ -86,12 +86,12 @@ __all__ = [
 # A ring around an extremum balances at 1 + 1; it is never a saddle signature.
 _MIN_SADDLE_K = 2
 
-# Raw saddles accept the SECOND ring that balances at the expected fold order.
+# Saddles accept the SECOND ring that balances at the expected fold order.
 # The first balanced ring can still sit close to the degenerate core, where the
 # port directions are dominated by interpolation noise; the next balanced ring
-# is a more stable reading of the same saddle. Effective saddles keep the
-# first-balanced rule.
-RAW_SADDLE_BALANCED_RINGS = 2
+# is a more stable reading of the same saddle. Applies to raw and effective
+# saddles alike.
+SADDLE_BALANCED_RINGS = 2
 
 # Ring search geometry, fixed so the topology found does not depend on operator
 # tuning. The predecessor (gba_topology.topology_engine
@@ -133,7 +133,7 @@ class SeedRequest:
             already right so the common case costs one profile.
         required_balanced: Number of rings balanced at ``expected_k`` to collect
             before accepting. ``1`` is the historical first-balanced rule;
-            raw saddles use :data:`RAW_SADDLE_BALANCED_RINGS`.
+            saddles use :data:`SADDLE_BALANCED_RINGS`.
     """
 
     saddle_id: str
@@ -248,7 +248,7 @@ def expand_excision_seed(
     ``expected_k``, and has ``k >= 2`` -- unless ``request.required_balanced``
     asks for more, in which case the search keeps expanding and accepts the
     ``required_balanced``-th such ring. Raw saddles use
-    :data:`RAW_SADDLE_BALANCED_RINGS` (2) so the launch seeds come from a ring
+    :data:`SADDLE_BALANCED_RINGS` (2) so the launch seeds come from a ring
     one step further out than the first balanced reading. If the ceiling is
     reached before that many balanced rings are seen, the first balanced ring is
     used as a fallback. The sweep has no early exit: every radius down the

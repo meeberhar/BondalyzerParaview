@@ -800,3 +800,56 @@ def test_summarize_counts_second_balanced_separately() -> None:
     assert stats["n_rings_second_balanced"] == 1
     assert stats["n_rings_converged_at_a0"] == 1
     assert stats["n_saddles_seeded"] == 2
+
+
+def test_effective_saddle_accepts_the_second_balanced_ring() -> None:
+    """An effective saddle (vertex_id=-1) follows the same second-balanced rule."""
+    a0 = math.radians(20.0)
+    req = SeedRequest(
+        saddle_id="E-SAD_MC1",
+        centre=CENTRE,
+        saddle_value=0.0,
+        expected_k=3,
+        a0_rad=a0,
+        vertex_id=-1,
+        multiplicity=0,
+        ring_points=generate_boundary_ring(CENTRE, 1.0, a0, 48),
+        required_balanced=2,
+    )
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.status == "second_balanced"
+    assert out.converged
+    assert out.radii_tried == 2
+    assert out.n_balanced_rings == 2
+    assert out.seed.fold_order == 3
+
+
+def test_effective_saddle_falls_back_to_first_balanced_at_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An effective saddle with only one balanced ring before the ceiling uses it."""
+    _scripted_seed(
+        monkeypatch,
+        lambda r: 3.0 if math.radians(19.5) <= r < math.radians(21.5) else 4.0,
+    )
+    a0 = math.radians(20.0)
+    req = SeedRequest(
+        saddle_id="E-SAD_MC1",
+        centre=CENTRE,
+        saddle_value=0.0,
+        expected_k=3,
+        a0_rad=a0,
+        vertex_id=-1,
+        multiplicity=0,
+        ring_points=generate_boundary_ring(CENTRE, 1.0, a0, 48),
+        required_balanced=2,
+    )
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.converged
+    assert out.status == "converged_at_a0"
+    assert out.n_balanced_rings == 1
+    assert out.seed.fold_order == 3
