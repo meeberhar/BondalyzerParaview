@@ -680,3 +680,123 @@ def test_renderable_failures_are_listed_first() -> None:
     assert len(stats["failures"]) == 2
     assert stats["failures"][0]["renderable"] is True
     assert stats["failures"][1]["renderable"] is False
+
+
+# ---------------------------------------------------------------------------
+# Second balanced ring: raw saddles keep expanding past the first balanced ring
+# and accept the next one. Effective saddles keep the first-balanced rule.
+# ---------------------------------------------------------------------------
+
+
+def _request_with_required(
+    expected_k: int,
+    a0_deg: float,
+    required_balanced: int,
+) -> SeedRequest:
+    """A saddle request that asks for ``required_balanced`` balanced rings."""
+    a0 = math.radians(a0_deg)
+    return SeedRequest(
+        saddle_id=f"SAD_{expected_k}_{a0_deg}_{required_balanced}",
+        centre=CENTRE,
+        saddle_value=0.0,
+        expected_k=expected_k,
+        a0_rad=a0,
+        vertex_id=42,
+        multiplicity=expected_k - 1,
+        ring_points=generate_boundary_ring(CENTRE, 1.0, a0, 48),
+        required_balanced=required_balanced,
+    )
+
+
+def test_second_balanced_ring_is_accepted_at_the_next_rung() -> None:
+    """A field matching at every radius accepts the second rung, not the first."""
+    req = _request_with_required(3, 20.0, 2)
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.status == "second_balanced"
+    assert out.converged
+    assert out.radii_tried == 2
+    assert out.n_balanced_rings == 2
+    assert out.seed.fold_order == 3
+    assert math.degrees(out.a_final_rad) > 20.0
+
+
+def test_second_balanced_ring_skips_non_matching_rungs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second match is accepted even when it is several rungs later."""
+    # k = 3 only near 20 deg and 23 deg; the rungs between are k = 4.
+    _scripted_seed(
+        monkeypatch,
+        lambda r: (
+            3.0
+            if math.radians(19.5) <= r < math.radians(21.5)
+            or math.radians(22.5) <= r < math.radians(24.5)
+            else 4.0
+        ),
+    )
+    req = _request_with_required(3, 20.0, 2)
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.status == "second_balanced"
+    assert out.n_balanced_rings == 2
+    assert out.seed.fold_order == 3
+    assert math.degrees(out.a_final_rad) == pytest.approx(23.212, abs=1e-3)
+
+
+def test_second_balanced_falls_back_to_first_when_ceiling_is_reached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only one balanced ring before the ceiling: use it rather than lose the saddle."""
+    _scripted_seed(
+        monkeypatch,
+        lambda r: 3.0 if math.radians(19.5) <= r < math.radians(21.5) else 4.0,
+    )
+    req = _request_with_required(3, 20.0, 2)
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.converged
+    assert out.status == "converged_at_a0"
+    assert out.n_balanced_rings == 1
+    assert out.seed.fold_order == 3
+    assert math.degrees(out.a_final_rad) == pytest.approx(20.0, abs=1e-6)
+
+
+def test_second_balanced_with_no_match_keeps_failure_taxonomy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No balanced ring at all still reports k_mismatch, not a fallback."""
+    _scripted_seed(monkeypatch, lambda r: 4.0)
+    req = _request_with_required(3, 20.0, 2)
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.status == "k_mismatch"
+    assert not out.converged
+    assert out.n_balanced_rings == 0
+
+
+def test_required_balanced_one_is_the_historical_rule() -> None:
+    """The default request still accepts the first balanced ring."""
+    req = _request_with_required(3, 20.0, 1)
+    out = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    assert out.status == "converged_at_a0"
+    assert out.radii_tried == 1
+    assert out.n_balanced_rings == 1
+
+
+def test_summarize_counts_second_balanced_separately() -> None:
+    """The sidebar can distinguish second-balanced acceptance from a0/expanded."""
+    req = _request_with_required(3, 20.0, 2)
+    second = expand_excision_seed(
+        req, PTS, MONKEY, 1.0, DTH, expand_pitch=1.0, max_radius_pitch=20.0
+    )
+    stats = summarize_outcomes([second, _expand(3, 20.0, MONKEY)])
+    assert stats["n_rings_second_balanced"] == 1
+    assert stats["n_rings_converged_at_a0"] == 1
+    assert stats["n_saddles_seeded"] == 2

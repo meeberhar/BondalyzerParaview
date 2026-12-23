@@ -202,6 +202,7 @@ from gba_topology2.src.excision_boundary import (
     profile_boundary_loop,
 )
 from gba_topology2.src.excision_launch_seeds import (
+    RAW_SADDLE_BALANCED_RINGS,
     SeedRequest,
     expand_excision_seed,
     summarize_outcomes,
@@ -2096,7 +2097,9 @@ def build_launch_requests(
 
     Returns:
         One :class:`SeedRequest` per visible saddle, raw first then effective,
-        each carrying the fold order the reduction reports for it.
+        each carrying the fold order the reduction reports for it. Raw saddles
+        request the second balanced ring (:data:`RAW_SADDLE_BALANCED_RINGS`);
+        effective saddles keep the first-balanced rule.
     """
     # The excision-radius rule for a lone critical point: the boundary margin, or
     # half the clustering threshold, whichever is larger.
@@ -2115,6 +2118,7 @@ def build_launch_requests(
                 a0_rad=lone_a0,
                 vertex_id=sd.vertex_id,
                 multiplicity=int(sd.multiplicity),
+                required_balanced=RAW_SADDLE_BALANCED_RINGS,
             )
         )
 
@@ -9263,7 +9267,7 @@ def run_sphere_viewer(
 
     # UI Layout
     with SinglePageWithDrawerLayout(server, vuetify_config=VUE3_THEME_CONFIG) as layout:
-        layout.title.set_text(f"gba_topology2: Atom Sphere ({atom_info['atom_name']})")
+        layout.title.set_text("gba_topology2: Atom Sphere ({{ atom_info.atom_name }})")
         layout.drawer.width = 400
 
         with layout.drawer:
@@ -9331,6 +9335,60 @@ def run_sphere_viewer(
                         color="error",
                         classes="font-mono",
                     )
+
+                # Read-only analysis identity: which file, atom and field the
+                # current topology and basins belong to. The selectors live in
+                # Assign Topology; the downstream tabs only report the choice so
+                # the operator always knows what the picture is of.
+                with v3.VCard(
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center"
+                        ):
+                            v3.VIcon(
+                                "mdi-information-outline",
+                                classes="mr-2",
+                                color="info",
+                            )
+                            html.Span("Current Analysis")
+                        v3.VCardSubtitle(
+                            "Read-only; change the atom or field in Assign Topology"
+                        )
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        with v3.VRow(dense=True):
+                            with v3.VCol(cols=12):
+                                html.Div(
+                                    "File",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ plt_file }}",
+                                    classes="text-body-2 font-weight-bold",
+                                )
+                        with v3.VRow(dense=True, classes="mt-1"):
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Atom",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ atom_info.atom_name }}",
+                                    classes="text-body-2 font-weight-bold",
+                                )
+                            with v3.VCol(cols=6):
+                                html.Div(
+                                    "Field",
+                                    classes="text-caption text-medium-emphasis",
+                                )
+                                html.Div(
+                                    "{{ field_items.find(f => f.value === selected_field)?.title || selected_field }}",
+                                    classes="text-body-2 font-weight-bold",
+                                )
 
                 # -----------------------------------------------------------------
                 # VIEW WEDGE -- the wedge panel, and for now its ONLY control.
@@ -9598,8 +9656,8 @@ def run_sphere_viewer(
                             classes="text-subtitle-1 font-weight-bold d-flex align-center"
                         ):
                             v3.VIcon("mdi-atom", classes="mr-2", color="success")
-                            html.Span(f"Atom: {atom_info['atom_name']}")
-                        v3.VCardSubtitle(f"File: {state.plt_file}")
+                            html.Span("Atom: {{ atom_info.atom_name }}")
+                        v3.VCardSubtitle("File: {{ plt_file }}")
 
                     v3.VDivider()
                     with v3.VCardText(classes="pt-2 pb-2"):
@@ -11073,7 +11131,7 @@ def run_sphere_viewer(
                                 with v3.VRow(
                                     dense=True, classes="text-caption text-center"
                                 ):
-                                    with v3.VCol(cols=6):
+                                    with v3.VCol(cols=4):
                                         html.Div(
                                             "Ring @ a0", classes="text-medium-emphasis"
                                         )
@@ -11081,13 +11139,22 @@ def run_sphere_viewer(
                                             "{{ launch_stats.n_rings_converged_at_a0 }}",
                                             classes="text-subtitle-2 font-weight-bold text-success",
                                         )
-                                    with v3.VCol(cols=6):
+                                    with v3.VCol(cols=4):
                                         html.Div(
                                             "Expanded", classes="text-medium-emphasis"
                                         )
                                         html.Div(
                                             "{{ launch_stats.n_rings_expanded }}",
                                             classes="text-subtitle-2 font-weight-bold text-warning",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "2nd balanced",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ launch_stats.n_rings_second_balanced }}",
+                                            classes="text-subtitle-2 font-weight-bold text-info",
                                         )
                                 html.Div(
                                     "Mean {{ Number(launch_stats.mean_radii_tried).toFixed(2) }} radii profiled (max {{ launch_stats.max_radii_tried }})",
@@ -11154,7 +11221,7 @@ def run_sphere_viewer(
                                 classes="text-caption text-medium-emphasis mt-1 font-italic",
                             ):
                                 html.Div(
-                                    "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. k=2 simple, k=3 monkey, k=4 octupolar. Stubs are a fixed 5° from the saddle centre."
+                                    "Seeds launch from each saddle's excision boundary, expanded until the port signature is pure. Raw saddles take the second balanced ring; effective saddles take the first. k=2 simple, k=3 monkey, k=4 octupolar. Stubs are a fixed 5° from the saddle centre."
                                 )
 
                 # Basin Locator Step 3: Basin Vertex Targets & Connection Loops Card

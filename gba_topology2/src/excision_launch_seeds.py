@@ -45,6 +45,15 @@ index mismatch, which is a finding about the Morse detector; a ring that never
 balanced at all is a degenerate-core problem. Those are different diagnoses and
 they get different counters.
 
+Why raw saddles take the second balanced ring
+---------------------------------------------
+The first ring that balances at ``expected_k`` can still sit close to the
+degenerate core, where the port directions are dominated by interpolation noise.
+Raw saddles therefore keep expanding past that first balanced ring and accept the
+next one (``RAW_SADDLE_BALANCED_RINGS = 2``). If the ceiling is reached before a
+second balanced ring appears, the first balanced ring is used as a fallback.
+Effective saddles keep the first-balanced rule.
+
 Frame contract: centred atom frame throughout, matching ``excision_launch``.
 """
 
@@ -66,6 +75,7 @@ from gba_topology2.src.saddle_launch import SaddleLaunchSeed
 __all__ = [
     "EXPAND_PITCH",
     "MAX_RADIUS_PITCH",
+    "RAW_SADDLE_BALANCED_RINGS",
     "RING_SAMPLES",
     "ExpansionOutcome",
     "SeedRequest",
@@ -75,6 +85,13 @@ __all__ = [
 
 # A ring around an extremum balances at 1 + 1; it is never a saddle signature.
 _MIN_SADDLE_K = 2
+
+# Raw saddles accept the SECOND ring that balances at the expected fold order.
+# The first balanced ring can still sit close to the degenerate core, where the
+# port directions are dominated by interpolation noise; the next balanced ring
+# is a more stable reading of the same saddle. Effective saddles keep the
+# first-balanced rule.
+RAW_SADDLE_BALANCED_RINGS = 2
 
 # Ring search geometry, fixed so the topology found does not depend on operator
 # tuning. The predecessor (gba_topology.topology_engine
@@ -114,6 +131,9 @@ class SeedRequest:
         multiplicity: Morse detector multiplicity, 0 for an effective CP.
         ring_points: Pre-generated ring at ``a0_rad``, reused when the rule is
             already right so the common case costs one profile.
+        required_balanced: Number of rings balanced at ``expected_k`` to collect
+            before accepting. ``1`` is the historical first-balanced rule;
+            raw saddles use :data:`RAW_SADDLE_BALANCED_RINGS`.
     """
 
     saddle_id: str
@@ -124,6 +144,7 @@ class SeedRequest:
     vertex_id: int = -1
     multiplicity: int = 0
     ring_points: list[BoundaryRingPoint] = field(default_factory=list)
+    required_balanced: int = 1
 
 
 @dataclass(frozen=True)
@@ -134,8 +155,8 @@ class ExpansionOutcome:
         seed: The converged seed. On failure, the seed from the tightest radius
             whose ring balanced (so its branch count matches ``observed_k``), or
             the last seed attempted if none balanced.
-        status: ``"converged_at_a0"``, ``"expanded"``, ``"unbalanced"``,
-            ``"k_mismatch"`` or ``"no_ring"``.
+        status: ``"converged_at_a0"``, ``"expanded"``, ``"second_balanced"``,
+            ``"unbalanced"``, ``"k_mismatch"`` or ``"no_ring"``.
         radii_tried: Number of ring radii profiled.
         a_final_rad: Radius the search stopped at.
         observed_k: Fold order measured at the tightest balanced radius, 0 if the
@@ -144,6 +165,10 @@ class ExpansionOutcome:
         expected_k: The fold order the search was looking for.
         observed_radius_rad: Radius the ``observed_k`` measurement was taken at,
             0.0 if the loop never balanced.
+        n_balanced_rings: Number of rings balanced at ``expected_k`` that were
+            seen before the search stopped. A value below
+            ``required_balanced`` means the fallback to the first balanced ring
+            was used.
     """
 
     seed: SaddleLaunchSeed
@@ -153,11 +178,12 @@ class ExpansionOutcome:
     observed_k: int
     expected_k: int
     observed_radius_rad: float = 0.0
+    n_balanced_rings: int = 0
 
     @property
     def converged(self) -> bool:
         """Whether the ring's fold order matched the index the reduction reports."""
-        return self.status in ("converged_at_a0", "expanded")
+        return self.status in ("converged_at_a0", "expanded", "second_balanced")
 
     @property
     def renderable(self) -> bool:
@@ -218,9 +244,15 @@ def expand_excision_seed(
 ) -> ExpansionOutcome:
     """Expand a saddle's excision ring until its port signature is pure.
 
-    Accepts at the first radius that is balanced, has fold order equal to
-    ``expected_k``, and has ``k >= 2``. The sweep has no early exit: every radius
-    down the ladder is profiled until one succeeds, so the expand step is a pure
+    Accepts the first radius that is balanced, has fold order equal to
+    ``expected_k``, and has ``k >= 2`` -- unless ``request.required_balanced``
+    asks for more, in which case the search keeps expanding and accepts the
+    ``required_balanced``-th such ring. Raw saddles use
+    :data:`RAW_SADDLE_BALANCED_RINGS` (2) so the launch seeds come from a ring
+    one step further out than the first balanced reading. If the ceiling is
+    reached before that many balanced rings are seen, the first balanced ring is
+    used as a fallback. The sweep has no early exit: every radius down the
+    ladder is profiled until one succeeds, so the expand step is a pure
     resolution knob that cannot change which saddles seed (see the module
     docstring for why an earlier version's stability exit was unsound). The
     step, ceiling and sample count default to module constants -- the viewer
@@ -281,6 +313,11 @@ def expand_excision_seed(
     best_radius = 0.0
     last_seed: SaddleLaunchSeed | None = None
     last_radius = a0
+    required_balanced = max(int(request.required_balanced), 1)
+    matched_count = 0
+    first_match_seed: SaddleLaunchSeed | None = None
+    first_match_radius = 0.0
+    first_match_tried = 0
 
     for i, radius in enumerate(radii):
         ring = _ring_at(request, radius, sphere_radius, num_samples, a0)
@@ -320,16 +357,45 @@ def expand_excision_seed(
 
         measured = seed.fold_order
         if measured == request.expected_k:
-            status = "converged_at_a0" if tried == 1 else "expanded"
-            return ExpansionOutcome(
-                seed, status, tried, radius, measured, request.expected_k
-            )
+            matched_count += 1
+            if first_match_seed is None:
+                first_match_seed = seed
+                first_match_radius = radius
+                first_match_tried = tried
+            if matched_count >= required_balanced:
+                if required_balanced > 1:
+                    status = "second_balanced"
+                else:
+                    status = "converged_at_a0" if tried == 1 else "expanded"
+                return ExpansionOutcome(
+                    seed,
+                    status,
+                    tried,
+                    radius,
+                    measured,
+                    request.expected_k,
+                    n_balanced_rings=matched_count,
+                )
 
         # Any other reading keeps expanding. There is deliberately no early
         # exit: the sweep IS the search, and terminating on a "stable" inflated
         # count made the outcome depend on the step size, because IDW noise is
         # spatially correlated and two closely spaced radii agree almost by
         # construction. See the module docstring.
+
+    if first_match_seed is not None:
+        # The ceiling arrived before the requested number of balanced rings.
+        # Fall back to the first balanced ring rather than losing the saddle.
+        status = "converged_at_a0" if first_match_tried == 1 else "expanded"
+        return ExpansionOutcome(
+            first_match_seed,
+            status,
+            len(radii),
+            first_match_radius,
+            first_match_seed.fold_order,
+            request.expected_k,
+            n_balanced_rings=matched_count,
+        )
 
     observed = best_k_at_balance
     status = "k_mismatch" if observed > 0 else "unbalanced"
@@ -393,6 +459,7 @@ def summarize_outcomes(outcomes: list[ExpansionOutcome]) -> dict[str, Any]:
         "max_fold_order": max((s.fold_order for s in (*seeds, *unverified)), default=0),
         "n_rings_converged_at_a0": 0,
         "n_rings_expanded": 0,
+        "n_rings_second_balanced": 0,
         "n_rings_unbalanced": 0,
         "n_rings_k_mismatch": 0,
         "n_rings_no_ring": 0,
@@ -406,6 +473,8 @@ def summarize_outcomes(outcomes: list[ExpansionOutcome]) -> dict[str, Any]:
             counts["n_rings_converged_at_a0"] += 1
         elif o.status == "expanded":
             counts["n_rings_expanded"] += 1
+        elif o.status == "second_balanced":
+            counts["n_rings_second_balanced"] += 1
         elif o.status == "unbalanced":
             counts["n_rings_unbalanced"] += 1
         elif o.status == "k_mismatch":

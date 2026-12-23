@@ -10444,3 +10444,34 @@ asked for a standard length, fixed at 5 degrees, with no slider.
 **Validation.** `uv run pytest tests` 1950 passed (the full-repo run segfaults
 in `test_arc_crossings.py` at baseline too, unrelated); ruff/mypy clean on
 `gba_topology2 tests tools`.
+
+### [Entry 13] Raw saddles accept the second balanced excision ring
+
+**Motivation.** The first ring that balances at `expected_k` can still sit close
+to the degenerate core, where the port directions are dominated by interpolation
+noise. The operator asked for raw saddles to keep expanding past the first
+balanced ring and take the launch seeds from the second balanced ring. Effective
+saddles keep the first-balanced rule.
+
+**Changes.**
+- `excision_launch_seeds.RAW_SADDLE_BALANCED_RINGS = 2` (module constant).
+- `SeedRequest.required_balanced: int = 1` -- number of rings balanced at
+  `expected_k` to collect before accepting.
+- `ExpansionOutcome.n_balanced_rings: int = 0` -- how many balanced-at-`expected_k`
+  rings were seen; a value below `required_balanced` means the fallback was used.
+- `ExpansionOutcome.converged` now includes the new `"second_balanced"` status.
+- `expand_excision_seed` counts matches at `expected_k`; accepts the
+  `required_balanced`-th match, or falls back to the first match if the ceiling
+  is reached first. `required_balanced = 1` reproduces the historical rule.
+- `sphere_viewer.build_launch_requests` sets `required_balanced = 2` on raw
+  saddles only.
+- `summarize_outcomes` adds `n_rings_second_balanced`; the launch-seeds card
+  shows it and the caption notes the raw/effective split.
+- Tests: `tests/test_excision_launch_seeds.py` (second-balanced acceptance,
+  skipping non-matching rungs, ceiling fallback, failure taxonomy, default rule,
+  stats) and `tests/test_sphere_viewer_reduction.py` (raw vs effective
+  `required_balanced`).
+
+**Measured on CH3Cl_Oh_5K atom 5.** Raw saddles move from 2.66 deg to 4.32 deg
+(SAD_1775 from 4.32 deg to 5.99 deg); effective saddles are unchanged. Launch
+stats: 8 second-balanced, 3 converged at a0, 1 expanded, 12 saddles seeded.
