@@ -783,26 +783,25 @@ class TestConnectionLoopWiring:
         ):
             assert forbidden not in body, forbidden
 
-    def test_a_crossed_matrix_still_draws(self) -> None:
-        """A crossed matrix draws the connections and the chaining; the gate stays.
+    def test_the_rings_are_the_preliminary_assembly(self) -> None:
+        """The Step 3 rings are ASSEMBLED, not chained by the old Eulerian search.
 
-        The old contract -- draw `report.loops.loops`, which is None when the
-        crossing check gated discovery -- meant one 47-degree polyline meeting
-        switched off every ring on the sphere, and the operator saw an empty
-        screen with no evidence to judge. The viewer now draws
-        ``report.drawable`` (the chaining, without the tiling claim) and the
-        connections themselves, while ``report.loops`` stays None so the export
-        and the count check keep the gate.
+        The operator's rule is that a connection has a saddle at one end, and a
+        ring is what those connections make around an extremum. The old chaining
+        walked a mixed saddle/extremum graph and its trails read as min-min
+        connections, so the emitter must read the bridging assembly and never
+        ``report.drawable`` or a completion chord.
         """
         src = SOURCE.read_text(encoding="utf-8")
         body = src[
             src.index("def _emit_connection_loops") : src.index("def _branch_count")
         ]
-        assert "report.drawable" in body
+        assert "_preliminary_loops(kind)" in body
         assert "_all_connection_arcs(kind)" in body
-        assert "loops.completions" in body
-        # The gate is not bypassed by reading the gated field directly.
-        assert "report.loops" not in body
+        assert "assembly.loops" in body
+        assert "assembly.open_walks" in body
+        for forbidden in ("report.drawable", "loops.completions", "report.loops"):
+            assert forbidden not in body, forbidden
 
     def test_show_all_draws_every_connection_of_the_polarity(self) -> None:
         """The show-all switch is a question about the target table, not the tiling.
@@ -844,12 +843,13 @@ class TestConnectionLoopWiring:
         assert "LOOP_DONE_MAX_RGB" in src
         assert "LOOP_DONE_MIN_RGB" in src
 
-    def test_step4_boundary_of_a_completed_ring_is_refinable(self) -> None:
-        """Step 4's "show for selected" must cover a completed ring's connections.
+    def test_step4_boundary_reads_the_preliminary_ring(self) -> None:
+        """Step 4's "show for selected" must cover the ring's connections.
 
         The ring around the selected CP is the definition of "its boundary", so
-        the completion's real edges belong to the set; the synthetic chord has no
-        edge id and is simply not refinable.
+        its edge ids are what the refinement is scoped to. The ring is the
+        preliminary assembly now, so the boundary reads that and never the old
+        chaining or a completion chord.
         """
         src = SOURCE.read_text(encoding="utf-8")
         body = src[
@@ -857,13 +857,37 @@ class TestConnectionLoopWiring:
                 "def _emit_refined_connections"
             )
         ]
-        assert "report.drawable" in body
-        assert "loops.completions" in body
+        assert "_preliminary_loops(kind)" in body
+        assert "assembly.loops" in body
+        for forbidden in ("report.drawable", "loops.completions"):
+            assert forbidden not in body, forbidden
 
     def test_the_loop_stats_metric_is_exported(self) -> None:
         from gba_topology2.src.params_schema import PARAM_METRIC_KEYS
 
         assert "connection_loop_stats" in PARAM_METRIC_KEYS
+        assert "preliminary_loop_stats" in PARAM_METRIC_KEYS
+
+    def test_the_preliminary_assembly_is_cached_and_cleared(self) -> None:
+        """The assembly is an overlay on the vertex table, so it is cached.
+
+        A cached ring set from the previous parameter set is a lie, so the site
+        that rebuilds the vertex table must clear it, exactly as the old
+        chaining's cache is cleared.
+        """
+        src = SOURCE.read_text(encoding="utf-8")
+        assert "runtime_preliminary_loops: dict[str, LoopAssembly] = {}" in src
+        site = src.index("runtime_vertex_targets = designate_basin_vertices")
+        window = src[site : site + 2500]
+        assert "runtime_preliminary_loops.clear()" in window
+        assert (
+            'state.preliminary_loop_stats = {"descent": None, "ascent": None}' in window
+        )
+
+    def test_the_preliminary_stats_are_reassigned_not_mutated(self) -> None:
+        """``state.preliminary_loop_stats[kind] = ...`` does not reach the browser."""
+        assert "preliminary_loop_stats" in _assigns_in("_preliminary_loops")
+        assert "state.preliminary_loop_stats[" not in _body_src("_preliminary_loops")
 
     def test_the_cards_are_in_the_workflows_order(self) -> None:
         """Vertex targets and their loops are Step 3; the refinement tools are Step 4.

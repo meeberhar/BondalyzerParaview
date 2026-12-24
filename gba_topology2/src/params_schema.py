@@ -651,6 +651,13 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # warning chip is not a record of it. None for a kind means the loops were
     # never asked for, which is not the same as "asked and found none".
     "connection_loop_stats",
+    # basin Step 3: the PRELIMINARY loop verdict, per kind. The rings the Step 3
+    # switches draw are assembled from the vertex-target table by the bridging
+    # rule (preliminary_loops), not chained by the old Eulerian search, so the
+    # finding worth saving is that assembly's: rings closed against the extremum
+    # count, and the open walks with the reason each failed. None for a kind
+    # means the assembly was never asked for.
+    "preliminary_loop_stats",
     # basin Step 4: the REFINEMENT LEVEL 1 verdict, per kind. Which connections the
     # gate left as great circles, which the field traced, the longest closing leg
     # between the two legs, and how much longer the traced path is than the

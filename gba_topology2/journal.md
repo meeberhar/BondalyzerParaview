@@ -10547,3 +10547,37 @@ results, and then decide how to advance to Step 4 refinement.
 **Measured on CH3Cl_Oh_5K atom 5.** All 48 branches are `unique` by distance;
 SAD_2204 descent branch 1 now targets E-MIN_MC4 (19.15 deg) instead of
 MIN_4704 (144.05 deg).
+
+### [Entry 17] Preliminary loops assembled from the distance-only vertex targets
+
+**Motivation.** The Step 3 "Show All ... Connections + Loops" switches drew two
+layers at once: the vertex-target table (correct) and the old Eulerian chaining
+(`find_connection_loops`). That chaining walks a graph whose nodes are saddles
+AND extrema, so its trails run `saddle - minimum - saddle - minimum` and read as
+min-min connections. On `Pd_10k_rotated_system_atom1_20261224T074357Z` it closed
+1 of 6 maximum rings, "completed" 4 with synthetic chords and left 6 open walks
+(22 odd nodes). The operator asked to disregard the old loop and connector rules
+and rebuild from the distance table in steps.
+
+**Changes.**
+- New `gba_topology2/src/preliminary_loops.py`: `PreliminaryLoop`, `LoopAssembly`,
+  `assemble_preliminary_loops`, `summarize_preliminary_loops`. The bridging rule:
+  for an extremum `E`, take the saddles whose branch targets `E`, then the
+  opposite-polarity CPs targeted by two of those saddles; the loop is the
+  alternating cycle saddle-bridge-saddle-bridge. An odd-degree node or a
+  non-cycle component is reported OPEN with the node named -- never closed with
+  a chord. No crossing gate, no tiling claim, no completion.
+- `sphere_viewer._emit_connection_loops` draws only `_all_connection_arcs` on the
+  show-all switches, and the preliminary assembly's rings (bright) and open walks
+  (pale) on the ring layer. `_boundary_edge_ids` and the wedge seed set read the
+  assembly. New `runtime_preliminary_loops` cache, cleared with the vertex table.
+- New `preliminary_loop_stats` derived metric; the Step 3 card reads it and the
+  caption states the bridging rule.
+- Tests: `tests/test_preliminary_loops.py` (12 tests) plus wiring assertions in
+  `tests/test_sphere_viewer_basin_groups.py`.
+
+**Measured.** Pd snapshot: 6 maxima x (4 saddles, 4 bridges) and 12 minima x
+(2 saddles, 2 bridges) -- every extremum closes exactly one ring, 0 open, 0
+completions. CH3Cl_Oh_5K atom 5: 5 of 7 rings close per polarity; the 4 open
+extrema are named with their odd-degree nodes (E-MAX_MC8, MAX_3144, E-MIN_MC4,
+MIN_4704).

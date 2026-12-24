@@ -152,6 +152,9 @@ def _make_state(**overrides: Any) -> _FakeState:
     # "never asked for" must survive the round trip, and it is not "asked, found
     # none", which is a dict with n_loops == 0.
     values["connection_loop_stats"] = {"descent": None, "ascent": None}
+    # basin Step 3: the PRELIMINARY loop verdicts, per kind. Same rule as the
+    # chaining's stats: a kind is None until the assembly has been asked for.
+    values["preliminary_loop_stats"] = {"descent": None, "ascent": None}
     # basin Step 4: the refinement level 1 verdicts, per kind. A kind is None
     # until a refine toggle has asked for it, so tracing never ran -- which is not
     # the same as "traced, and every connection stayed a great circle".

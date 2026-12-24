@@ -155,9 +155,7 @@ from gba_topology2.src.catastrophe_classifier import (
 # name for the Step 3 connector table, and a later import would silently shadow
 # whichever came first.
 from gba_topology2.src.connection_loops import (
-    ConnectionLoops,
     ConnectionReport,
-    LoopCompletion,
     check_connections,
     connection_coverage,
     connection_edges,
@@ -307,6 +305,12 @@ from gba_topology2.src.point_locator import make_kdtree_nearest_finder
 from gba_topology2.src.polarity_detector import (
     classify_cluster_polarity,
     effective_reduction_decision,
+)
+from gba_topology2.src.preliminary_loops import (
+    LoopAssembly,
+    PreliminaryLoop,
+    assemble_preliminary_loops,
+    summarize_preliminary_loops,
 )
 from gba_topology2.src.ridge_refiner import gradify_connections, probe_gradient_ridge
 from gba_topology2.src.saddle_launch import SaddleLaunchSeed
@@ -3796,6 +3800,11 @@ def run_sphere_viewer(
     # means "never computed"; a dict with crossings means the matrix is not planar
     # and no ring was searched for.
     state.connection_loop_stats = {"descent": None, "ascent": None}
+    # The Step 3 PRELIMINARY loop verdict, per kind: rings closed against the
+    # extremum count, and the open walks with the reason each failed. This is
+    # what the Step 3 card reads now -- the old chaining's stats stay in the
+    # export for the CLI, but the display is the bridging assembly.
+    state.preliminary_loop_stats = {"descent": None, "ascent": None}
     # Basin Locator Step 4, REFINEMENT LEVEL 1: replace a connection's great arc
     # with the field's own path. Two groups, because the operator refines a
     # maximum's boundary and a minimum's boundary separately -- they are the
@@ -3976,6 +3985,11 @@ def run_sphere_viewer(
     # vertex table changes, which `runtime_vertex_targets` being rebuilt is the
     # signal of, and the cache is cleared at that site.
     runtime_connection_loops: dict[str, ConnectionReport] = {}
+    # The Step 3 PRELIMINARY loops, assembled from the vertex table by the
+    # bridging rule (see preliminary_loops). Cached beside the old chaining for
+    # the same reason: the assembly is an overlay, and the table it reads is
+    # rebuilt only on a topology change.
+    runtime_preliminary_loops: dict[str, LoopAssembly] = {}
     # The Step 4 refinement, computed LAZILY and cached per kind. Tracing is the
     # expensive step (a gradient sample every pitch, on both legs), and a refined
     # boundary is an overlay the operator asks for, so the cost is paid the first
@@ -4995,7 +5009,9 @@ def run_sphere_viewer(
         # recomputed: the rings are an overlay, and a rebuild that has not been
         # asked to show them must not pay for the crossing check.
         runtime_connection_loops.clear()
+        runtime_preliminary_loops.clear()
         state.connection_loop_stats = {"descent": None, "ascent": None}
+        state.preliminary_loop_stats = {"descent": None, "ascent": None}
         # Step 4 REFINEMENT LEVEL 1: the inputs the lazy refinement needs. It
         # traces on the field, so unlike the loops it cannot work from the vertex
         # table alone -- it needs where every CP is, where each branch's launch
@@ -5852,13 +5868,16 @@ def run_sphere_viewer(
         )
 
     def _connection_loop_report(kind: str) -> ConnectionReport | None:
-        """The loop findings for one kind, computed on demand and cached.
+        """The OLD Eulerian chaining's findings, computed on demand and cached.
 
-        The ring chaining is microseconds; the crossing check that gates it is
-        quadratic in the branch count (~2 s on the Pd snapshot's 88 branches). A
-        ring is an overlay the operator asks for, so the cost is paid only when a
-        loop toggle is on, and only once per vertex table -- the cache is cleared
-        where the table is rebuilt.
+        This is the pre-bridging loop finder, kept for the export and the CLI:
+        the Step 3 switches no longer draw it (they draw the preliminary assembly
+        from :func:`_preliminary_loops`), but ``connection_loop_stats`` is still
+        a recorded metric and the crossing check is still a finding about the
+        matrix. The chaining is microseconds; the crossing check that gates it is
+        quadratic in the branch count (~2 s on the Pd snapshot's 88 branches), so
+        the cost is paid only when something asks for it, and only once per
+        vertex table -- the cache is cleared where the table is rebuilt.
 
         Args:
             kind: ``"descent"`` (rings maxima) or ``"ascent"`` (rings minima).
@@ -5900,6 +5919,43 @@ def run_sphere_viewer(
         runtime_connection_loops[kind] = report
         return _publish(report)
 
+    def _preliminary_loops(kind: str) -> LoopAssembly | None:
+        """The Step 3 preliminary rings of one kind, assembled and cached.
+
+        The rings are ASSEMBLED from the vertex-target table by the bridging
+        rule in :mod:`gba_topology2.src.preliminary_loops`: a ring around an
+        extremum is the alternating cycle of its saddles and the opposite-kind
+        CPs that bridge them. No Eulerian search over a mixed saddle/extremum
+        graph, no completion chord, no crossing gate -- the operator's rule is
+        that a connection has a saddle at one end, and the ring is what those
+        connections make.
+
+        Args:
+            kind: ``"descent"`` (rings maxima) or ``"ascent"`` (rings minima).
+
+        Returns:
+            The assembly, or None when there is no vertex table to assemble.
+        """
+        if not runtime_vertex_targets:
+            return None
+        cached = runtime_preliminary_loops.get(kind)
+        if cached is not None:
+            return cached
+        assembly = assemble_preliminary_loops(
+            runtime_vertex_targets, kind, cp_ids=_enclosed_cp_ids(kind)
+        )
+        runtime_preliminary_loops[kind] = assembly
+        n_connections = sum(
+            1
+            for v in runtime_vertex_targets
+            if str(getattr(v, "kind", "")) == kind and v.target_id
+        )
+        state.preliminary_loop_stats = {
+            **state.preliminary_loop_stats,
+            kind: summarize_preliminary_loops(assembly, n_connections=n_connections),
+        }
+        return assembly
+
     def _all_connection_arcs(
         kind: str,
     ) -> list[tuple[str, list[tuple[float, float, float]]]]:
@@ -5922,27 +5978,23 @@ def run_sphere_viewer(
         ]
 
     def _emit_connection_loops() -> None:
-        """Draw the Step 3 connections and loops of one enclosed polarity.
+        """Draw the Step 3 connections and the preliminary rings assembled from them.
 
-        Four switches, three pairs of actors per polarity:
+        Three layers per polarity, on three pairs of actors:
 
         * the whole set of connections of the polarity, faint, on the show-all
-          switch -- the target table itself, which is what the switch asks for;
-        * the chained rings, bright, drawn over their own connections;
-        * the rings the chaining could not close and the completion rule closed,
-          in a desaturated hue, so a chord the field did not supply is visible as
-          one.
+          switch -- the vertex-target table itself, one arc per saddle branch,
+          with a saddle at one end. Nothing else is drawn on this layer: no
+          chaining, no completion chord, no crossing gate;
+        * the preliminary rings, bright, assembled from those connections by the
+          bridging rule (see :mod:`gba_topology2.src.preliminary_loops`);
+        * the rings that did NOT close, in a desaturated hue, so an open walk is
+          visible as one instead of being closed with a chord the field never
+          supplied.
 
         A ring is drawn in the hue of the CP it ENCLOSES, so a maximum's ring --
         built from the DESCENT arcs, drawn violet -- is gold, and the two are told
         apart at a glance.
-
-        A crossed matrix no longer draws nothing. The rings are taken from
-        ``report.drawable``, which falls back to the chained loops when the
-        crossing gate refused them, and the connections are drawn from the table
-        regardless; the card says the tiling is not claimed. The old behaviour --
-        one 14-degree geodesic crossing silencing every ring on the sphere --
-        destroyed the evidence the operator needs to judge the crossing.
 
         Selection-scoped rings are drawn only when a CP is selected; with nothing
         on screen the selected switches draw nothing rather than everything.
@@ -5994,18 +6046,17 @@ def run_sphere_viewer(
                 for _edge_id, arc in _all_connection_arcs(kind):
                     _append_lifted_arc(all_pts, all_cells, arc, session.center)
             if show_all or show_sel:
-                report = _connection_loop_report(kind)
-                loops = report.drawable if report is not None else None
-                if loops is not None:
-                    for loop in loops.loops:
+                assembly = _preliminary_loops(kind)
+                if assembly is not None:
+                    for loop in assembly.loops:
                         if not show_all and loop.enclosed_id != sel_id:
                             continue
                         _append_lifted_arc(pts, cells, loop.points, session.center)
-                    for comp in loops.completions:
-                        if not show_all and comp.enclosed_id != sel_id:
+                    for walk in assembly.open_walks:
+                        if not show_all and walk.enclosed_id != sel_id:
                             continue
                         _append_lifted_arc(
-                            done_pts, done_cells, comp.points, session.center
+                            done_pts, done_cells, walk.points, session.center
                         )
             for poly_obj, pts_obj, cells_obj, actor_obj in (
                 (poly, pts, cells, actor),
@@ -6151,32 +6202,20 @@ def run_sphere_viewer(
             enclosed_id: The CP on screen, whose ring is wanted.
 
         Returns:
-            The edge labels of that CP's ring(s), empty when nothing is selected,
-            no ring is chained, or the CP is not on the tiling.
+            The edge labels of that CP's preliminary ring, empty when nothing is
+            selected, no ring closed, or the CP is not on the tiling.
         """
         if enclosed_id is None:
             return set()
-        report = _connection_loop_report(kind)
-        loops = report.drawable if report is not None else None
-        if loops is None:
+        assembly = _preliminary_loops(kind)
+        if assembly is None:
             return set()
-        ids = {
+        return {
             eid
-            for loop in loops.loops
+            for loop in assembly.loops
             if loop.enclosed_id == enclosed_id
             for eid in loop.edge_ids
         }
-        # A completed ring is the selected CP's boundary too. Step 4 refines the
-        # connections of that boundary, so its edges must be in the set -- the
-        # chord has no edge id (the field supplied no connection there) and is
-        # simply not refinable, which is why only edge_ids are collected.
-        ids |= {
-            eid
-            for comp in loops.completions
-            if comp.enclosed_id == enclosed_id
-            for eid in comp.edge_ids
-        }
-        return ids
 
     def _emit_refined_connections() -> None:
         """Draw the Step 4 refined connections of one boundary group.
@@ -6431,27 +6470,15 @@ def run_sphere_viewer(
         spacing) -- the caller publishes the note and hides its actors.
         """
         kind = "descent" if pin.polarity == "maximum" else "ascent"
-        report = _connection_loop_report(kind)
-        loops = report.drawable if report is not None else None
-        # A completed ring is the pin's boundary too, and the refined emit
-        # draws it, so the seed chain must be able to walk it.
-        boundary: ConnectionLoops | LoopCompletion | None = next(
+        assembly = _preliminary_loops(kind)
+        boundary: PreliminaryLoop | None = next(
             (
                 loop
-                for loop in (loops.loops if loops is not None else ())
+                for loop in (assembly.loops if assembly is not None else ())
                 if loop.enclosed_id == pin.cp_id and len(loop.points) > 3
             ),
             None,
         )
-        if boundary is None and loops is not None:
-            boundary = next(
-                (
-                    c
-                    for c in loops.completions
-                    if c.enclosed_id == pin.cp_id and len(c.points) > 3
-                ),
-                None,
-            )
         if boundary is None:
             return None, f"No boundary polyline for {pin.cp_id}."
         center = np.asarray(session.center, dtype=np.float64)
@@ -11276,7 +11303,7 @@ def run_sphere_viewer(
                             classes="text-caption text-medium-emphasis mb-1 font-italic",
                         ):
                             html.Div(
-                                "Vertex targets are chosen by distance only: each saddle designates its k nearest maxima and k nearest minima (k = fold order), assigned one-to-one to its branches. Connection loops: the closed ring of connections around one extremum, chained from the vertex targets above. A maximum's ring is its saddle's DESCENT branches, a minimum's its ASCENT branches, and the enclosed CP is not a node of its own ring -- it is named by the branches of the OPPOSITE kind. The count is a theorem, not a heuristic: a ring per extremum, so a short count names the extrema whose ring failed to close. The two show-all switches draw EVERY connection of that polarity (faint) together with the rings chained from them (bright), so a connection the chaining left out of every ring is visible as a faint orphan instead of missing; a ring the chaining could not close is completed with a great-circle chord and drawn pale."
+                                "Vertex targets are chosen by distance only: each saddle designates its k nearest maxima and k nearest minima (k = fold order), assigned one-to-one to its branches. A CONNECTION is one of those rows -- a saddle at one end, an extremum at the other -- and the show-all switches draw every connection of that polarity (faint) and nothing else. A PRELIMINARY LOOP is assembled from them: around an extremum E, take the saddles whose branch targets E, then the opposite-polarity CPs that bridge two of those saddles (targeted by both); the loop is the alternating cycle saddle-bridge-saddle-bridge. A maximum's loop is built from its saddles' DESCENT branches, a minimum's from its ASCENT branches, and the enclosed CP is not a node of its own loop -- it is named by the branches of the OPPOSITE kind. A loop that does not close is drawn pale and named with its odd-degree nodes; it is never closed with a chord the field did not supply."
                             )
                         v3.VSwitch(
                             label="Show All Maximum Connections + Loops (Gold)",
@@ -11311,10 +11338,12 @@ def run_sphere_viewer(
                             classes="mb-1",
                         )
 
-                        # The loop verdict, per kind. A crossed matrix draws
-                        # nothing and says so: the crossing check gates the ring
-                        # search, because a ring chained on a non-planar matrix is
-                        # the boundary of a field that cannot exist.
+                        # The preliminary-loop verdict, per kind. The rings are
+                        # ASSEMBLED from the vertex-target table by the bridging
+                        # rule, so the card reports what that assembly found: rings
+                        # closed against the extremum count, and the open walks
+                        # with the reason each failed. There is no crossing gate
+                        # and no completion chord on this layer.
                         with html.Div(
                             v_if="show_all_max_connection_loops"
                             " || show_all_min_connection_loops"
@@ -11335,8 +11364,8 @@ def run_sphere_viewer(
                                             classes="text-medium-emphasis",
                                         )
                                         html.Div(
-                                            "{{ connection_loop_stats.descent?.coverage?.n_connections ?? '-' }}"
-                                            " in {{ connection_loop_stats.descent?.coverage?.n_in_loops ?? '-' }} rings",
+                                            "{{ preliminary_loop_stats.descent?.n_connections ?? '-' }}"
+                                            " in {{ preliminary_loop_stats.descent?.n_loops ?? '-' }} rings",
                                             classes="text-subtitle-2 font-weight-bold text-amber",
                                         )
                                     with v3.VCol(cols=4):
@@ -11345,69 +11374,60 @@ def run_sphere_viewer(
                                             classes="text-medium-emphasis",
                                         )
                                         html.Div(
-                                            "{{ connection_loop_stats.ascent?.coverage?.n_connections ?? '-' }}"
-                                            " in {{ connection_loop_stats.ascent?.coverage?.n_in_loops ?? '-' }} rings",
+                                            "{{ preliminary_loop_stats.ascent?.n_connections ?? '-' }}"
+                                            " in {{ preliminary_loop_stats.ascent?.n_loops ?? '-' }} rings",
                                             classes="text-subtitle-2 font-weight-bold text-cyan",
                                         )
                                     with v3.VCol(cols=4):
-                                        html.Div(
-                                            "Rings completed",
-                                            classes="text-medium-emphasis",
-                                        )
-                                        html.Div(
-                                            "{{ (connection_loop_stats.descent?.coverage?.n_completions ?? 0) + (connection_loop_stats.ascent?.coverage?.n_completions ?? 0) }}",
-                                            classes="text-subtitle-2 font-weight-bold",
-                                        )
-                                with html.Div(
-                                    v_if="(connection_loop_stats.descent?.coverage?.targets_unrepresented?.length ?? 0) > 0"
-                                    " || (connection_loop_stats.ascent?.coverage?.targets_unrepresented?.length ?? 0) > 0",
-                                    classes="text-caption text-warning",
-                                ):
-                                    html.Div(
-                                        "Extrema with a connection but no ring: "
-                                        "max {{ (connection_loop_stats.descent?.coverage?.targets_unrepresented ?? []).join(', ') || 'none' }}; "
-                                        "min {{ (connection_loop_stats.ascent?.coverage?.targets_unrepresented ?? []).join(', ') || 'none' }}"
-                                    )
-                                with v3.VRow(
-                                    dense=True, classes="text-caption text-center"
-                                ):
-                                    with v3.VCol(cols=3):
-                                        html.Div(
-                                            "Max rings",
-                                            classes="text-medium-emphasis",
-                                        )
-                                        html.Div(
-                                            "{{ connection_loop_stats.descent?.n_loops ?? '-' }}"
-                                            " / {{ connection_loop_stats.descent?.n_cps ?? '-' }}",
-                                            classes="text-subtitle-2 font-weight-bold text-amber",
-                                        )
-                                    with v3.VCol(cols=3):
-                                        html.Div(
-                                            "Min rings",
-                                            classes="text-medium-emphasis",
-                                        )
-                                        html.Div(
-                                            "{{ connection_loop_stats.ascent?.n_loops ?? '-' }}"
-                                            " / {{ connection_loop_stats.ascent?.n_cps ?? '-' }}",
-                                            classes="text-subtitle-2 font-weight-bold text-cyan",
-                                        )
-                                    with v3.VCol(cols=3):
                                         html.Div(
                                             "Open walks",
                                             classes="text-medium-emphasis",
                                         )
                                         html.Div(
-                                            "{{ (connection_loop_stats.descent?.n_open_walks ?? 0) + (connection_loop_stats.ascent?.n_open_walks ?? 0) }}",
+                                            "{{ (preliminary_loop_stats.descent?.n_open_walks ?? 0) + (preliminary_loop_stats.ascent?.n_open_walks ?? 0) }}",
                                             classes="text-subtitle-2 font-weight-bold",
                                         )
-                                    with v3.VCol(cols=3):
+                                with html.Div(
+                                    v_if="(preliminary_loop_stats.descent?.cp_ids_without_loop?.length ?? 0) > 0"
+                                    " || (preliminary_loop_stats.ascent?.cp_ids_without_loop?.length ?? 0) > 0",
+                                    classes="text-caption text-warning",
+                                ):
+                                    html.Div(
+                                        "Extrema with no closed ring: "
+                                        "max {{ (preliminary_loop_stats.descent?.cp_ids_without_loop ?? []).join(', ') || 'none' }}; "
+                                        "min {{ (preliminary_loop_stats.ascent?.cp_ids_without_loop ?? []).join(', ') || 'none' }}"
+                                    )
+                                with v3.VRow(
+                                    dense=True, classes="text-caption text-center"
+                                ):
+                                    with v3.VCol(cols=4):
                                         html.Div(
-                                            "Crossings",
+                                            "Max rings",
                                             classes="text-medium-emphasis",
                                         )
                                         html.Div(
-                                            "{{ (connection_loop_stats.descent?.n_crossings ?? 0) + (connection_loop_stats.ascent?.n_crossings ?? 0) }}",
-                                            classes="text-subtitle-2 font-weight-bold text-warning",
+                                            "{{ preliminary_loop_stats.descent?.n_loops ?? '-' }}"
+                                            " / {{ preliminary_loop_stats.descent?.n_cps ?? '-' }}",
+                                            classes="text-subtitle-2 font-weight-bold text-amber",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Min rings",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ preliminary_loop_stats.ascent?.n_loops ?? '-' }}"
+                                            " / {{ preliminary_loop_stats.ascent?.n_cps ?? '-' }}",
+                                            classes="text-subtitle-2 font-weight-bold text-cyan",
+                                        )
+                                    with v3.VCol(cols=4):
+                                        html.Div(
+                                            "Open walks",
+                                            classes="text-medium-emphasis",
+                                        )
+                                        html.Div(
+                                            "{{ (preliminary_loop_stats.descent?.n_open_walks ?? 0) + (preliminary_loop_stats.ascent?.n_open_walks ?? 0) }}",
+                                            classes="text-subtitle-2 font-weight-bold",
                                         )
                             # The "select a centre first" sentence. The stats
                             # block opens for the selected-CP switches too, so
@@ -11422,19 +11442,18 @@ def run_sphere_viewer(
                                     v_if=f"basin_selection_pending['{_pol}']",
                                     classes="text-warning text-caption",
                                 )
-                            # Every warning, both kinds, in the order the module
-                            # wrote them: crossings first (they stopped the
-                            # search), then the open walks and the extrema with
-                            # no ring, each NAMED.
+                            # Every open walk, both kinds, NAMED with the reason
+                            # it failed to close. The assembly never closes a ring
+                            # with a chord, so this list is the whole finding.
                             for _kind, _color in (
                                 ("descent", "amber"),
                                 ("ascent", "cyan"),
                             ):
                                 with html.Div(
-                                    v_for=f"(w, i) in (connection_loop_stats['{_kind}']?.warnings ?? [])",
+                                    v_for=f"(w, i) in (preliminary_loop_stats['{_kind}']?.open ?? [])",
                                     classes="text-warning text-caption font-mono",
                                 ):
-                                    html.Span("{{ w }}")
+                                    html.Span("{{ w.enclosed_id }}: {{ w.reason }}")
 
                         with html.Div(v_if="show_basin_vertices"):
                             with html.Div(classes="mt-2 pa-2 rounded surface"):
