@@ -1024,38 +1024,38 @@ def _ascent_conn(
 
 
 def test_no_target_branch_adopts_its_connected_connector() -> None:
-    """The field's verdict outranks the cone's silence."""
+    """A branch with no remaining candidate adopts its connected connector."""
     rows = designate_basin_vertices(
         [_seed()],
         [_min("MIN_BEHIND", 120.0, 270.0)],
         sphere_radius=R,
-        connectors=[_descent_conn()],
+        connectors=[_descent_conn(branch_index=1)],
     )
-    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+    descent1 = next(r for r in rows if r.kind == "descent" and r.branch_index == 1)
 
-    assert descent0.status == "connector"
-    assert descent0.decider == "connector"
-    assert descent0.target_id == "MIN_BEHIND"
-    assert descent0.connector_method == "gradient"
-    assert descent0.distance_deg == pytest.approx(120.0, abs=1e-6)
-    assert descent0.has_target
+    assert descent1.status == "connector"
+    assert descent1.decider == "connector"
+    assert descent1.target_id == "MIN_BEHIND"
+    assert descent1.connector_method == "gradient"
+    assert descent1.distance_deg == pytest.approx(120.0, abs=1e-6)
+    assert descent1.has_target
 
 
 def test_adoption_carries_the_connector_arc() -> None:
-    """The drawing shows the path the field walked, not a chord the cone rejected."""
+    """The drawing shows the path the field walked, not a chord."""
     rows = designate_basin_vertices(
         [_seed()],
         [_min("MIN_BEHIND", 120.0, 270.0)],
         sphere_radius=R,
-        connectors=[_descent_conn()],
+        connectors=[_descent_conn(branch_index=1)],
     )
-    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+    descent1 = next(r for r in rows if r.kind == "descent" and r.branch_index == 1)
 
-    assert descent0.arc_points == ((0.0, 0.0, 1.0), (0.5, 0.5, 0.7), _pt(120.0, 90.0))
+    assert descent1.arc_points == ((0.0, 0.0, 1.0), (0.5, 0.5, 0.7), _pt(120.0, 90.0))
 
 
-def test_a_cone_resolved_branch_never_adopts() -> None:
-    """Adoption is for "no_target" only; the cone's own answer stands."""
+def test_a_distance_resolved_branch_never_adopts() -> None:
+    """Adoption is for no_target only; a distance target stands."""
     rows = designate_basin_vertices(
         [_seed()],
         [_min("MIN_NEAR", 25.0, 90.0), _min("MIN_S", 25.0, 270.0)],
@@ -1075,12 +1075,12 @@ def test_occluded_connector_names_nothing_and_is_not_adopted() -> None:
         [_seed()],
         [_min("MIN_BEHIND", 120.0, 270.0)],
         sphere_radius=R,
-        connectors=[_descent_conn(status="occluded", min_id=None)],
+        connectors=[_descent_conn(branch_index=1, status="occluded", min_id=None)],
     )
-    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+    descent1 = next(r for r in rows if r.kind == "descent" and r.branch_index == 1)
 
-    assert descent0.status == "no_target"
-    assert descent0.target_id is None
+    assert descent1.status == "no_target"
+    assert descent1.target_id is None
 
 
 def test_ascent_connector_feeds_only_ascent_branches() -> None:
@@ -1089,13 +1089,13 @@ def test_ascent_connector_feeds_only_ascent_branches() -> None:
         [_seed()],
         [_max("MAX_BEHIND", 100.0, 180.0)],
         sphere_radius=R,
-        connectors=[_ascent_conn()],
+        connectors=[_ascent_conn(branch_index=1)],
     )
-    ascent0 = next(r for r in rows if r.kind == "ascent" and r.branch_index == 0)
+    ascent1 = next(r for r in rows if r.kind == "ascent" and r.branch_index == 1)
     descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
 
-    assert ascent0.status == "connector"
-    assert ascent0.target_id == "MAX_BEHIND"
+    assert ascent1.status == "connector"
+    assert ascent1.target_id == "MAX_BEHIND"
     assert descent0.status == "no_target"
 
 
@@ -1105,13 +1105,13 @@ def test_adoption_leaves_distance_null_for_a_target_outside_the_pool() -> None:
         [_seed()],
         [],
         sphere_radius=R,
-        connectors=[_descent_conn()],
+        connectors=[_descent_conn(branch_index=1)],
     )
-    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
+    descent1 = next(r for r in rows if r.kind == "descent" and r.branch_index == 1)
 
-    assert descent0.status == "connector"
-    assert descent0.target_id == "MIN_BEHIND"
-    assert descent0.distance_deg is None
+    assert descent1.status == "connector"
+    assert descent1.target_id == "MIN_BEHIND"
+    assert descent1.distance_deg is None
 
 
 def test_connector_rows_round_trip_through_the_state_dict() -> None:
@@ -1120,14 +1120,14 @@ def test_connector_rows_round_trip_through_the_state_dict() -> None:
         [_seed()],
         [_min("MIN_BEHIND", 120.0, 270.0)],
         sphere_radius=R,
-        connectors=[_descent_conn()],
+        connectors=[_descent_conn(branch_index=1)],
     )
-    descent0 = next(r for r in rows if r.kind == "descent" and r.branch_index == 0)
-    back = vertex_target_from_state_dict(vertex_target_to_state_dict(descent0))
+    descent1 = next(r for r in rows if r.kind == "descent" and r.branch_index == 1)
+    back = vertex_target_from_state_dict(vertex_target_to_state_dict(descent1))
 
     assert back.status == "connector"
     assert back.connector_method == "gradient"
-    assert back.arc_points == descent0.arc_points
+    assert back.arc_points == descent1.arc_points
 
 
 def test_summary_counts_connector_verdicts() -> None:
@@ -1136,9 +1136,51 @@ def test_summary_counts_connector_verdicts() -> None:
         [_seed()],
         [_min("MIN_BEHIND", 120.0, 270.0)],
         sphere_radius=R,
-        connectors=[_descent_conn()],
+        connectors=[_descent_conn(branch_index=1)],
     )
     stats = summarize_vertex_targets(rows)
 
     assert stats["n_connector"] == 1
     assert stats["n_by_connector"] == 1
+
+
+# --- distance-only designation -------------------------------------------------
+
+
+def test_distance_only_assigns_one_to_one_without_duplicates() -> None:
+    """Each branch gets a distinct candidate; no candidate is assigned twice."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 25.0, 0.0),
+        _max("MAX_C", 30.0, 0.0),
+        _min("MIN_A", 20.0, 90.0),
+        _min("MIN_B", 25.0, 90.0),
+        _min("MIN_C", 30.0, 90.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    ascent = [r.target_id for r in rows if r.kind == "ascent"]
+    descent = [r.target_id for r in rows if r.kind == "descent"]
+    assert len(set(ascent)) == 2
+    assert len(set(descent)) == 2
+    assert set(ascent) == {"MAX_A", "MAX_B"}
+    assert set(descent) == {"MIN_A", "MIN_B"}
+
+
+def test_distance_only_accepts_an_off_axis_nearest_candidate() -> None:
+    """The old 45 deg cone no longer rejects a nearest candidate."""
+    pool = [
+        _max("MAX_OFF", 20.0, 90.0),
+        _max("MAX_ON", 30.0, 0.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    ascent = [r for r in rows if r.kind == "ascent"]
+    assert any(r.target_id == "MAX_OFF" for r in ascent)
+
+
+def test_distance_only_branch_with_no_remaining_candidate_is_no_target() -> None:
+    """When the candidate set is smaller than the branch count, the extra branch fails."""
+    pool = [_max("MAX_ONLY", 20.0, 0.0)]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    ascent = [r for r in rows if r.kind == "ascent"]
+    assert sum(1 for r in ascent if r.status == "no_target") == 1
+    assert sum(1 for r in ascent if r.status == "unique") == 1

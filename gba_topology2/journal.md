@@ -10524,3 +10524,26 @@ connection targets.
 **Measured on CH3Cl_Oh_5K atom 5.** The connect stage now reports 24 connected
 (was 22), 0 occluded (was 2), and 3 gradient fallbacks; the two previously
 occluded branches now connect to their designated candidates.
+
+### [Entry 16] Distance-only Step 3 Vertex Targets
+
+**Motivation.** Step 3 Vertex Targets still gated candidates by a 45 deg bearing
+cone and ranked by distance only inside that cone. The operator asked for the
+vertex targets to rely only on the distance separation criteria, view the
+results, and then decide how to advance to Step 4 refinement.
+
+**Changes.**
+- `basin_vertex.designate_basin_vertices` now uses the separation matrix's `k`
+  nearest maxima and `k` nearest minima per saddle (`k = fold_order`, min 2).
+  Branches of each polarity are matched one-to-one, nearest first; ties break by
+  candidate id. The bearing cone is no longer applied.
+- A branch with no remaining candidate gets `status="no_target"`; connector
+  adoption still applies to those rows.
+- Step 3 Vertex Targets card caption updated to say distance-only.
+- Tests: one-to-one assignment, off-axis nearest candidate accepted, and
+  `no_target` when candidates run out; connector adoption tests updated for the
+  new branch assignment.
+
+**Measured on CH3Cl_Oh_5K atom 5.** All 48 branches are `unique` by distance;
+SAD_2204 descent branch 1 now targets E-MIN_MC4 (19.15 deg) instead of
+MIN_4704 (144.05 deg).

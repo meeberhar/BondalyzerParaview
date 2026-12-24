@@ -173,6 +173,10 @@ from gba_topology2.src.max_connection import (
     target_frame_angles,
 )
 from gba_topology2.src.saddle_launch import LaunchBranch, SaddleLaunchSeed
+from gba_topology2.src.separation_matrix import (
+    SeparationMatrix,
+    build_separation_matrix,
+)
 from gba_topology2.src.sphere_frame import (
     angular_distance,
     radial_offset,
@@ -927,6 +931,121 @@ def _connector_lookup(
     return lookup
 
 
+def _distance_only_targets(
+    seed: SaddleLaunchSeed,
+    prepared: Sequence[_PreparedTarget],
+    matrix: SeparationMatrix,
+    sphere_radius: float,
+    center: tuple[float, float, float] | None,
+) -> list[VertexTarget]:
+    """Designate one-to-one distance-only targets for every branch of a seed.
+
+    The candidate set is the separation matrix's ``k`` nearest maxima and ``k``
+    nearest minima for this saddle. Branches of each polarity are matched to
+    candidates greedily: the branch with the smallest distance to any remaining
+    candidate takes it, and the candidate is removed. Ties break by branch index
+    then candidate id, so the result is deterministic.
+
+    Args:
+        seed: The source saddle.
+        prepared: The centred pool, for candidate positions and values.
+        matrix: The separation matrix built from the seeds and the pool.
+        sphere_radius: Atom sphere radius, for the emitted arc.
+        center: World-frame nucleus; the arc is emitted in the caller's frame.
+
+    Returns:
+        One :class:`VertexTarget` per branch, ascent branches first then
+        descent, matching the historical row order.
+    """
+    by_id = {t.cp_id: t for t in prepared}
+    centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+    verified = bool(seed.index_agrees)
+    out: list[VertexTarget] = []
+
+    for kind, polarity, branches, candidate_ids in (
+        (
+            "ascent",
+            "maximum",
+            seed.ascent_branches,
+            matrix.max_candidates.get(seed.saddle_id, ()),
+        ),
+        (
+            "descent",
+            "minimum",
+            seed.descent_branches,
+            matrix.min_candidates.get(seed.saddle_id, ()),
+        ),
+    ):
+        remaining = [cid for cid in candidate_ids if cid in by_id]
+        for branch_index, branch in enumerate(branches):
+            port_azimuth = branch_port_azimuth_deg(seed, branch)
+            if centre_unit is None or not remaining:
+                out.append(
+                    VertexTarget(
+                        saddle_id=seed.saddle_id,
+                        branch_index=int(branch_index),
+                        kind=kind,
+                        polarity=polarity,
+                        target_id=None,
+                        status="no_target",
+                        n_candidates=len(remaining),
+                        port_azimuth_deg=port_azimuth,
+                        verified=verified,
+                    )
+                )
+                continue
+
+            # Greedy one-to-one: the branch takes the nearest remaining
+            # candidate. Ties break by candidate id.
+            scored = sorted(
+                (
+                    (
+                        math.degrees(
+                            angular_distance(centre_unit, by_id[cid].position_unit)
+                        ),
+                        cid,
+                    )
+                    for cid in remaining
+                ),
+                key=lambda item: (item[0], item[1]),
+            )
+            distance_deg, chosen_id = scored[0]
+            remaining.remove(chosen_id)
+            chosen = by_id[chosen_id]
+            runner_up = scored[1] if len(scored) > 1 else None
+            out.append(
+                VertexTarget(
+                    saddle_id=seed.saddle_id,
+                    branch_index=int(branch_index),
+                    kind=kind,
+                    polarity=polarity,
+                    target_id=chosen_id,
+                    status="unique",
+                    decider=_DECIDER_DISTANCE,
+                    distance_deg=distance_deg,
+                    separation_deg=distance_deg,
+                    target_value=chosen.value,
+                    runner_up_id=None if runner_up is None else runner_up[1],
+                    runner_up_distance_deg=(
+                        None if runner_up is None else runner_up[0]
+                    ),
+                    tie_margin_deg=(
+                        None if runner_up is None else runner_up[0] - distance_deg
+                    ),
+                    n_candidates=len(scored),
+                    arc_points=_vertex_arc(
+                        centre_unit,
+                        chosen.position_unit,
+                        sphere_radius,
+                        center,
+                    ),
+                    port_azimuth_deg=port_azimuth,
+                    verified=verified,
+                )
+            )
+    return out
+
+
 def designate_basin_vertices(
     seeds: Sequence[SaddleLaunchSeed],
     targets: Sequence[ConnectionTarget],
@@ -938,6 +1057,11 @@ def designate_basin_vertices(
     connectors: Sequence[MaxConnection | MinConnection] | None = None,
 ) -> list[VertexTarget]:
     """Designate the basin vertex of every launch branch of every saddle.
+
+    The designation is DISTANCE-ONLY: the separation matrix supplies the ``k``
+    nearest maxima and ``k`` nearest minima for each saddle (``k`` = fold
+    order), and the branches of each polarity are matched to those candidates
+    one-to-one, nearest first. The old bearing-cone gate is not applied here.
 
     Every branch of every seed is answered, ascent and descent alike, in seed
     order and then branch order, so the table is stable across rebuilds and a
@@ -970,25 +1094,15 @@ def designate_basin_vertices(
         supplied, the connector table.
     """
     prepared = prepare_vertex_pool(targets, center)
+    matrix = build_separation_matrix(seeds, targets, center=center)
     adopted = _connector_lookup(connectors) if connectors is not None else {}
     out: list[VertexTarget] = []
     for seed in seeds:
-        for branches in (seed.ascent_branches, seed.descent_branches):
-            for i, branch in enumerate(branches):
-                target = rank_branch_targets(
-                    seed=seed,
-                    branch=branch,
-                    branch_index=i,
-                    prepared=prepared,
-                    pool_size=pool_size,
-                    tie_margin_deg=tie_margin_deg,
-                    cone_deg=cone_deg,
-                    sphere_radius=sphere_radius,
-                    center=center,
-                )
-                if target.status == "no_target":
-                    target = _adopt_connector(target, seed, prepared, center, adopted)
-                out.append(target)
+        rows = _distance_only_targets(seed, prepared, matrix, sphere_radius, center)
+        for target in rows:
+            if target.status == "no_target":
+                target = _adopt_connector(target, seed, prepared, center, adopted)
+            out.append(target)
     return out
 
 
