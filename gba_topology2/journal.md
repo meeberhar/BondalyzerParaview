@@ -10581,3 +10581,33 @@ and rebuild from the distance table in steps.
 completions. CH3Cl_Oh_5K atom 5: 5 of 7 rings close per polarity; the 4 open
 extrema are named with their odd-degree nodes (E-MAX_MC8, MAX_3144, E-MIN_MC4,
 MIN_4704).
+
+### [Entry 18] Alternation check on the distance-only vertex targets
+
+**Motivation.** Distance alone can hand a saddle two branches of the same kind
+next to each other around the saddle. The separatrices leave a saddle in cyclic
+order, so walking around it the paths must read ascent, descent, ascent,
+descent. On `CH3Cl_Oh_5K_atom5_20261224T190834Z_params.json` one saddle failed:
+`SAD_4138` had both descent branches pointing at minima on the same side
+(`E-MIN_MC6` at 197.3 deg and `E-MIN_MC7` at 160.4 deg, while the descent ports
+sit at 185.6 and 359.1 deg).
+
+**Changes.**
+- `basin_vertex._tangent_azimuth_deg` factored out of `branch_port_azimuth_deg`;
+  `_branch_deviation_deg` measures the angle at the saddle centre between a
+  port's bearing and its target's bearing; `_alternates` orders a saddle's
+  branches by target bearing and tests that no two neighbours share a kind.
+- `_repair_alternation`: on failure, drop the target of the branch with the
+  largest deviation, re-pair the remaining targets to the remaining ports of
+  their own kind by closest alignment, then search a cone centred on the
+  unpaired port for the nearest extremum of the right polarity. The cone search
+  is not restricted to the separation matrix's candidate set and does not
+  enforce uniqueness.
+- New status `"repaired"` and decider `"alternation"`; `summarize_vertex_targets`
+  gains `n_repaired`, `n_by_alternation`, `n_alternation_failed`.
+- Tests: 7 new cases in `tests/test_basin_vertex.py` (pass-through, drop worst,
+  empty cone, reuse, shared target, determinism, summary counts).
+
+**Measured.** CH3Cl_Oh_5K atom 5: 1 of 12 saddles fails; `SAD_4138` drops
+`E-MIN_MC7` and recovers `MIN_4704` for descent 1 (75.1 deg). After the repair
+all 12 saddles alternate.

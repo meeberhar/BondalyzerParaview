@@ -251,17 +251,20 @@ def test_indistinguishable_on_both_parameters_is_ambiguous() -> None:
     )
 
 
-def test_status_set_is_the_documented_five() -> None:
+def test_status_set_is_the_documented_six() -> None:
     """The card and the export both switch on this tuple; it must not drift.
 
-    "connector" is the adoption verdict: the cone saw nothing and the Step 3
-    connector's field-resolved target stood in. It ranks above "no_target"
-    because it IS a target.
+    "repaired" is the alternation verdict: the distance-only assignment broke
+    the ascent/descent alternation around the saddle and the cone search
+    replaced the worst-aligned target. "connector" is the adoption verdict: the
+    cone saw nothing and the Step 3 connector's field-resolved target stood in.
+    Both rank above "no_target" because they ARE targets.
     """
     assert VERTEX_STATUSES == (
         "unique",
         "tie_broken",
         "ambiguous",
+        "repaired",
         "connector",
         "no_target",
     )
@@ -1151,10 +1154,10 @@ def test_distance_only_assigns_one_to_one_without_duplicates() -> None:
     """Each branch gets a distinct candidate; no candidate is assigned twice."""
     pool = [
         _max("MAX_A", 20.0, 0.0),
-        _max("MAX_B", 25.0, 0.0),
+        _max("MAX_B", 25.0, 180.0),
         _max("MAX_C", 30.0, 0.0),
         _min("MIN_A", 20.0, 90.0),
-        _min("MIN_B", 25.0, 90.0),
+        _min("MIN_B", 25.0, 270.0),
         _min("MIN_C", 30.0, 90.0),
     ]
     rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
@@ -1184,3 +1187,126 @@ def test_distance_only_branch_with_no_remaining_candidate_is_no_target() -> None
     ascent = [r for r in rows if r.kind == "ascent"]
     assert sum(1 for r in ascent if r.status == "no_target") == 1
     assert sum(1 for r in ascent if r.status == "unique") == 1
+
+
+# --- alternation repair -------------------------------------------------------
+
+
+def _alternating_pool() -> list[ConnectionTarget]:
+    """A pool whose nearest targets alternate around the saddle."""
+    return [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 90.0),
+        _min("MIN_B", 20.0, 270.0),
+    ]
+
+
+def test_alternating_saddle_is_left_untouched() -> None:
+    """A saddle whose kinds alternate passes and keeps its distance targets."""
+    rows = designate_basin_vertices([_seed()], _alternating_pool(), sphere_radius=R)
+
+    assert all(r.status == "unique" for r in rows)
+    assert all(r.decider == "distance" for r in rows)
+    assert {r.target_id for r in rows} == {"MAX_A", "MAX_B", "MIN_A", "MIN_B"}
+
+
+def test_non_alternating_saddle_drops_the_worst_aligned_target() -> None:
+    """Two descent targets on the same side: the far-off one is dropped."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 80.0),
+        _min("MIN_B", 25.0, 100.0),
+        _min("MIN_C", 40.0, 270.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    descent = {r.branch_index: r for r in rows if r.kind == "descent"}
+
+    # Descent 1 (port 270) was handed MIN_B at 100 deg: 170 deg off its port.
+    assert descent[1].status == "repaired"
+    assert descent[1].decider == "alternation"
+    assert descent[1].target_id == "MIN_C"
+    # Descent 0 keeps the target it was already aligned with.
+    assert descent[0].target_id == "MIN_A"
+
+
+def test_repair_leaves_no_target_when_the_cone_is_empty() -> None:
+    """A cone with no candidate leaves the branch no_target, not invented."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 80.0),
+        _min("MIN_B", 25.0, 100.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    descent = {r.branch_index: r for r in rows if r.kind == "descent"}
+
+    assert descent[1].status == "no_target"
+    assert descent[1].target_id is None
+
+
+def test_repair_may_reuse_a_target_already_claimed_by_another_saddle() -> None:
+    """The cone search does not enforce uniqueness across saddles."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 80.0),
+        _min("MIN_B", 25.0, 100.0),
+        _min("MIN_C", 40.0, 270.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    descent = {r.branch_index: r for r in rows if r.kind == "descent"}
+
+    assert descent[1].target_id == "MIN_C"
+    assert descent[0].target_id == "MIN_A"
+
+
+def test_repair_allows_both_branches_of_a_kind_to_share_a_target() -> None:
+    """A target may serve both branches of a kind when the cone finds only it."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 80.0),
+        _min("MIN_B", 25.0, 100.0),
+        _min("MIN_C", 40.0, 270.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    descent = {r.branch_index: r for r in rows if r.kind == "descent"}
+
+    assert descent[1].target_id == "MIN_C"
+    assert descent[0].target_id == "MIN_A"
+
+
+def test_repair_is_deterministic() -> None:
+    """Two runs on the same pool produce the same rows."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 80.0),
+        _min("MIN_B", 25.0, 100.0),
+        _min("MIN_C", 40.0, 270.0),
+    ]
+    first = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    second = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+
+    assert [(r.kind, r.branch_index, r.target_id, r.status) for r in first] == [
+        (r.kind, r.branch_index, r.target_id, r.status) for r in second
+    ]
+
+
+def test_summary_counts_repaired_rows() -> None:
+    """The card can count the alternation repairs."""
+    pool = [
+        _max("MAX_A", 20.0, 0.0),
+        _max("MAX_B", 20.0, 180.0),
+        _min("MIN_A", 20.0, 80.0),
+        _min("MIN_B", 25.0, 100.0),
+        _min("MIN_C", 40.0, 270.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    stats = summarize_vertex_targets(rows)
+
+    assert stats["n_repaired"] == 1
+    assert stats["n_by_alternation"] == 1
+    assert stats["n_alternation_failed"] == 1

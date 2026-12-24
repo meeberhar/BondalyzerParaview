@@ -61,6 +61,31 @@ The rule, in order
    nothing. The adoption is recorded under its own status so the card can show
    which vertices the cone designated and which the field did.
 
+The alternation check
+---------------------
+Distance alone can hand a saddle two branches of the same kind next to each
+other around the saddle. The separatrices leave a saddle in cyclic order, so
+walking around it the paths must read ascent, descent, ascent, descent. After
+the distance-only assignment each saddle is tested: order its branches by the
+bearing of their TARGET from the saddle centre and check that no two neighbours
+share a kind. A saddle that passes is left alone.
+
+A saddle that fails is repaired in three steps. First, the branch whose target
+deviates most from its own launch port is dropped -- the deviation is the angle
+at the saddle centre between the port's bearing and the target's bearing.
+Second, the remaining targets are re-paired to the remaining ports of their own
+kind by closest alignment, which leaves exactly one port unpaired. Third, a
+cone centred on that unpaired port is searched for the nearest extremum of the
+right polarity. The search is not restricted to the separation matrix's
+candidate set and does not enforce uniqueness: a target may already belong to
+another saddle, and in the rare case where both branches of a kind wrap the
+sphere it may be the target of the saddle's own other branch. A repaired row
+carries ``status="repaired"`` and ``decider="alternation"``.
+
+Measured on ``CH3Cl_Oh_5K_atom5_20261224T190834Z_params.json``: 1 of 12 saddles
+fails (``SAD_4138``, whose descent branches both pointed at minima on the same
+side); the repair drops ``E-MIN_MC7`` and recovers ``MIN_4704`` for descent 1.
+
 Why the cone is an angle in the tangent plane, not a latitude
 -------------------------------------------------------------
 The gate is :func:`gba_topology2.src.max_connection.bearing_angle`: the angle AT
@@ -260,6 +285,7 @@ VERTEX_STATUSES: tuple[str, ...] = (
     "unique",
     "tie_broken",
     "ambiguous",
+    "repaired",
     "connector",
     "no_target",
 )
@@ -272,6 +298,7 @@ _TARGET_POLARITY: dict[str, str] = {"ascent": "maximum", "descent": "minimum"}
 _DECIDER_DISTANCE = "distance"
 _DECIDER_SEPARATION = "separation"
 _DECIDER_CONNECTOR = "connector"
+_DECIDER_ALTERNATION = "alternation"
 
 
 @dataclass(frozen=True)
@@ -727,16 +754,34 @@ def branch_port_azimuth_deg(
     port_unit = unit(np.asarray(branch.launch_position, dtype=np.float64))
     if centre_unit is None or port_unit is None:
         return None
-    tangent = port_unit - float(np.dot(port_unit, centre_unit)) * centre_unit
+    return _tangent_azimuth_deg(centre_unit, port_unit)
+
+
+def _tangent_azimuth_deg(
+    centre_unit: npt.NDArray[np.float64],
+    point_unit: npt.NDArray[np.float64],
+) -> float | None:
+    """Bearing of ``point_unit`` seen from ``centre_unit``, degrees in [0, 360).
+
+    The reference meridian: the projection of a fixed axis onto the tangent
+    plane is "north", and centre x north is "east", so the azimuth is measured
+    the way a spherical azimuth is -- from the reference axis, increasing
+    counter-clockwise about the outward normal. The axis is swapped when the
+    centre lies near it, which would flatten the projection.
+
+    Args:
+        centre_unit: Unit radial of the observer.
+        point_unit: Unit radial of the point whose bearing is read.
+
+    Returns:
+        The bearing in degrees, or None when the point carries no direction
+        from the centre (coincident, or at the antipode).
+    """
+    tangent = point_unit - float(np.dot(point_unit, centre_unit)) * centre_unit
     norm = float(np.linalg.norm(tangent))
     if norm <= 1e-12:
         return None
     tangent /= norm
-    # The reference meridian: the projection of a fixed axis onto the tangent
-    # plane is "north", and centre x north is "east", so the azimuth is measured
-    # the way a spherical azimuth is -- from the reference axis, increasing
-    # counter-clockwise about the outward normal. The axis is swapped when the
-    # centre lies near it, which would flatten the projection.
     ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     if abs(float(np.dot(ref, centre_unit))) > 0.9:
         ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -752,6 +797,77 @@ def branch_port_azimuth_deg(
         )
         % 360.0
     )
+
+
+def _azimuth_gap_deg(a: float, b: float) -> float:
+    """Smallest absolute difference between two bearings, degrees in [0, 180]."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def _branch_deviation_deg(
+    seed: SaddleLaunchSeed,
+    branch: LaunchBranch,
+    target_unit: npt.NDArray[np.float64],
+) -> float | None:
+    """How far a branch's target sits off the direction its launch port points.
+
+    The deviation is the angle at the saddle centre between the port's bearing
+    and the bearing of the target. Zero means the branch points straight at its
+    target; 180 means the target is behind the port.
+
+    Args:
+        seed: The source saddle.
+        branch: The branch whose port is read.
+        target_unit: Unit radial of the branch's designated target.
+
+    Returns:
+        The deviation in degrees, or None when either bearing is undefined.
+    """
+    centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+    if centre_unit is None:
+        return None
+    port_azimuth = branch_port_azimuth_deg(seed, branch)
+    target_azimuth = _tangent_azimuth_deg(centre_unit, target_unit)
+    if port_azimuth is None or target_azimuth is None:
+        return None
+    return _azimuth_gap_deg(port_azimuth, target_azimuth)
+
+
+def _alternates(
+    rows: Sequence[VertexTarget],
+    centre_unit: npt.NDArray[np.float64],
+    by_id: Mapping[str, _PreparedTarget],
+) -> bool:
+    """True when a saddle's target kinds alternate around the saddle.
+
+    The branches are ordered by the BEARING OF THEIR TARGET from the saddle
+    centre, cyclically. A saddle passes when no two neighbours in that cyclic
+    order share a ``kind``: walking around the saddle the paths read ascent,
+    descent, ascent, descent.
+
+    Args:
+        rows: The vertex rows of ONE saddle.
+        centre_unit: Unit radial of the saddle.
+        by_id: The centred pool, for target positions.
+
+    Returns:
+        True when the kinds alternate. Rows without a target or without a
+        bearing are skipped; a saddle with fewer than two placed branches
+        passes trivially.
+    """
+    placed: list[tuple[float, str]] = []
+    for row in rows:
+        if row.target_id is None or row.target_id not in by_id:
+            continue
+        azimuth = _tangent_azimuth_deg(centre_unit, by_id[row.target_id].position_unit)
+        if azimuth is None:
+            continue
+        placed.append((azimuth, row.kind))
+    if len(placed) < 2:
+        return True
+    placed.sort(key=lambda item: item[0])
+    kinds = [kind for _az, kind in placed]
+    return all(kinds[i] != kinds[(i + 1) % len(kinds)] for i in range(len(kinds)))
 
 
 def rank_branch_targets(
@@ -1046,6 +1162,266 @@ def _distance_only_targets(
     return out
 
 
+def _branch_for_row(seed: SaddleLaunchSeed, row: VertexTarget) -> LaunchBranch | None:
+    """The launch branch a vertex row was built from."""
+    branches = seed.ascent_branches if row.kind == "ascent" else seed.descent_branches
+    if 0 <= row.branch_index < len(branches):
+        return branches[row.branch_index]
+    return None
+
+
+def _cone_target(
+    seed: SaddleLaunchSeed,
+    branch: LaunchBranch,
+    prepared: Sequence[_PreparedTarget],
+    cone_deg: float,
+    sphere_radius: float,
+    center: tuple[float, float, float] | None,
+) -> VertexTarget | None:
+    """Nearest extremum of the branch's polarity inside a cone on its port.
+
+    The cone is centred on the launch seed's own direction (the ray from the
+    saddle centre through the port), and the search is NOT restricted to the
+    separation matrix's candidate set: a target already claimed by another
+    saddle, or by the saddle's own other branch, is allowed.
+
+    Args:
+        seed: The source saddle.
+        branch: The unpaired branch whose port defines the cone.
+        prepared: The centred pool.
+        cone_deg: Cone half-angle, degrees.
+        sphere_radius: Atom sphere radius, for the emitted arc.
+        center: World-frame nucleus.
+
+    Returns:
+        A ``"repaired"`` target, or None when the cone holds no candidate.
+    """
+    polarity = _TARGET_POLARITY.get(branch.kind, "")
+    centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+    ray = connection_ray(seed, branch, "chord", 1.0)
+    if centre_unit is None or ray is None or not polarity:
+        return None
+    scored = _score_candidates(
+        seed,
+        ray,
+        polarity,
+        centre_unit,
+        prepared,
+        math.radians(cone_deg),
+        _saddle_boundary(seed.saddle_id, seed, prepared, None),
+    )
+    if not scored:
+        return None
+    chosen = scored[0]
+    runner_up = scored[1] if len(scored) > 1 else None
+    distance_deg = chosen.distance_deg
+    return VertexTarget(
+        saddle_id=seed.saddle_id,
+        branch_index=int(branch.sector_index),
+        kind=branch.kind,
+        polarity=polarity,
+        target_id=chosen.cp_id,
+        status="repaired",
+        decider=_DECIDER_ALTERNATION,
+        distance_deg=distance_deg,
+        separation_deg=distance_deg,
+        cross_track_deg=chosen.cross_track_deg,
+        bearing_deg=chosen.bearing_deg,
+        target_value=chosen.value,
+        runner_up_id=None if runner_up is None else runner_up.cp_id,
+        runner_up_distance_deg=(None if runner_up is None else runner_up.distance_deg),
+        tie_margin_deg=(
+            None if runner_up is None else runner_up.distance_deg - distance_deg
+        ),
+        n_candidates=len(scored),
+        arc_points=_vertex_arc(
+            centre_unit,
+            np.asarray(chosen.position_unit, dtype=np.float64),
+            sphere_radius,
+            center,
+        ),
+        port_azimuth_deg=branch_port_azimuth_deg(seed, branch),
+        verified=bool(seed.index_agrees),
+    )
+
+
+def _repair_alternation(
+    seed: SaddleLaunchSeed,
+    rows: list[VertexTarget],
+    prepared: Sequence[_PreparedTarget],
+    sphere_radius: float,
+    center: tuple[float, float, float] | None,
+    cone_deg: float = DIRECTION_CONE_DEG,
+) -> tuple[list[VertexTarget], dict[str, Any] | None]:
+    """Repair a saddle whose branch kinds do not alternate around it.
+
+    Three steps, in order:
+
+    1. Order the branches by port azimuth and test that the kinds alternate.
+       A passing saddle is returned untouched.
+    2. On failure, drop the target of the branch whose port-to-target bearing
+       deviates most from its launch port. That branch's port is the unpaired
+       launch seed.
+    3. Re-pair the remaining targets to the remaining ports of their own kind
+       by closest alignment, then search a cone centred on the unpaired port
+       for the nearest extremum of the right polarity.
+
+    Args:
+        seed: The source saddle.
+        rows: The saddle's distance-only rows.
+        prepared: The centred pool.
+        sphere_radius: Atom sphere radius.
+        center: World-frame nucleus.
+        cone_deg: Cone half-angle for the replacement search.
+
+    Returns:
+        ``(rows, record)``. ``record`` is None when the saddle passed; otherwise
+        it names the dropped target, the unpaired port and the replacement.
+    """
+    by_id = {t.cp_id: t for t in prepared}
+    centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+    if centre_unit is None:
+        return rows, None
+    if _alternates(rows, centre_unit, by_id):
+        return rows, None
+
+    # Deviation of every targeted branch from its own port direction.
+    deviations: dict[tuple[str, int], float] = {}
+    for row in rows:
+        if row.target_id is None or row.target_id not in by_id:
+            continue
+        branch = _branch_for_row(seed, row)
+        if branch is None:
+            continue
+        dev = _branch_deviation_deg(seed, branch, by_id[row.target_id].position_unit)
+        if dev is not None:
+            deviations[(row.kind, row.branch_index)] = dev
+    if not deviations:
+        return rows, None
+
+    worst_key = max(deviations, key=lambda k: (deviations[k], k))
+    worst_row = next(r for r in rows if (r.kind, r.branch_index) == worst_key)
+    dropped_target = worst_row.target_id
+    dropped_deviation = deviations[worst_key]
+
+    # Drop the worst target; the row becomes the unpaired port.
+    repaired = [
+        replace(r, target_id=None, status="no_target", decider="")
+        if (r.kind, r.branch_index) == worst_key
+        else r
+        for r in rows
+    ]
+
+    # Re-pair the remaining targets to the remaining ports of their own kind by
+    # closest alignment. Each target keeps its own bearing; each port its own
+    # azimuth. The dropped row is a port with no target, so the counts differ
+    # by one and exactly one port is left unpaired.
+    by_key = {(r.kind, r.branch_index): r for r in repaired}
+    for kind in ("ascent", "descent"):
+        kind_rows = [r for r in repaired if r.kind == kind]
+        ports = [r for r in kind_rows if r.port_azimuth_deg is not None]
+        targets = [r for r in kind_rows if r.target_id is not None]
+        if not ports or not targets:
+            continue
+        pairs: list[tuple[float, int, int]] = []
+        for pi, port in enumerate(ports):
+            for ti, tgt in enumerate(targets):
+                tgt_unit = by_id[tgt.target_id].position_unit  # type: ignore[index]
+                tgt_az = _tangent_azimuth_deg(centre_unit, tgt_unit)
+                if tgt_az is None:
+                    continue
+                pairs.append(
+                    (
+                        _azimuth_gap_deg(float(port.port_azimuth_deg or 0.0), tgt_az),
+                        pi,
+                        ti,
+                    )
+                )
+        pairs.sort()
+        used_ports: set[int] = set()
+        used_targets: set[int] = set()
+        assignment: dict[int, int] = {}
+        for _dev, pi, ti in pairs:
+            if pi in used_ports or ti in used_targets:
+                continue
+            used_ports.add(pi)
+            used_targets.add(ti)
+            assignment[pi] = ti
+        for pi, port in enumerate(ports):
+            key = (port.kind, port.branch_index)
+            if pi in assignment:
+                tgt = targets[assignment[pi]]
+                by_key[key] = replace(
+                    port,
+                    target_id=tgt.target_id,
+                    status=tgt.status,
+                    decider=tgt.decider,
+                    distance_deg=tgt.distance_deg,
+                    separation_deg=tgt.separation_deg,
+                    target_value=tgt.target_value,
+                    runner_up_id=tgt.runner_up_id,
+                    runner_up_distance_deg=tgt.runner_up_distance_deg,
+                    tie_margin_deg=tgt.tie_margin_deg,
+                    n_candidates=tgt.n_candidates,
+                    arc_points=tgt.arc_points,
+                )
+            else:
+                by_key[key] = port
+    repaired = [by_key[(r.kind, r.branch_index)] for r in repaired]
+
+    # The unpaired port is the row with no target.
+    unpaired = next(
+        (r for r in repaired if r.target_id is None and r.port_azimuth_deg is not None),
+        None,
+    )
+    replacement: VertexTarget | None = None
+    if unpaired is not None:
+        branch = _branch_for_row(seed, unpaired)
+        if branch is not None:
+            replacement = _cone_target(
+                seed, branch, prepared, cone_deg, sphere_radius, center
+            )
+            if replacement is not None:
+                key = (unpaired.kind, unpaired.branch_index)
+                by_key[key] = replace(
+                    unpaired,
+                    target_id=replacement.target_id,
+                    status=replacement.status,
+                    decider=replacement.decider,
+                    distance_deg=replacement.distance_deg,
+                    separation_deg=replacement.separation_deg,
+                    cross_track_deg=replacement.cross_track_deg,
+                    bearing_deg=replacement.bearing_deg,
+                    target_value=replacement.target_value,
+                    runner_up_id=replacement.runner_up_id,
+                    runner_up_distance_deg=replacement.runner_up_distance_deg,
+                    tie_margin_deg=replacement.tie_margin_deg,
+                    n_candidates=replacement.n_candidates,
+                    arc_points=replacement.arc_points,
+                )
+                repaired = [by_key[(r.kind, r.branch_index)] for r in repaired]
+
+    record = {
+        "saddle_id": seed.saddle_id,
+        "dropped_target_id": dropped_target,
+        "dropped_deviation_deg": dropped_deviation,
+        "unpaired_kind": unpaired.kind if unpaired is not None else None,
+        "unpaired_branch_index": (
+            unpaired.branch_index if unpaired is not None else None
+        ),
+        "unpaired_port_azimuth_deg": (
+            unpaired.port_azimuth_deg if unpaired is not None else None
+        ),
+        "replacement_target_id": (
+            replacement.target_id if replacement is not None else None
+        ),
+        "replacement_distance_deg": (
+            replacement.distance_deg if replacement is not None else None
+        ),
+    }
+    return repaired, record
+
+
 def designate_basin_vertices(
     seeds: Sequence[SaddleLaunchSeed],
     targets: Sequence[ConnectionTarget],
@@ -1099,6 +1475,9 @@ def designate_basin_vertices(
     out: list[VertexTarget] = []
     for seed in seeds:
         rows = _distance_only_targets(seed, prepared, matrix, sphere_radius, center)
+        rows, _record = _repair_alternation(
+            seed, rows, prepared, sphere_radius, center, cone_deg
+        )
         for target in rows:
             if target.status == "no_target":
                 target = _adopt_connector(target, seed, prepared, center, adopted)
@@ -1205,11 +1584,18 @@ def summarize_vertex_targets(targets: Sequence[VertexTarget]) -> dict[str, Any]:
         "n_unique": sum(1 for t in targets if t.status == "unique"),
         "n_tie_broken": sum(1 for t in targets if t.status == "tie_broken"),
         "n_ambiguous": sum(1 for t in targets if t.status == "ambiguous"),
+        "n_repaired": sum(1 for t in targets if t.status == "repaired"),
         "n_connector": sum(1 for t in targets if t.status == "connector"),
         "n_no_target": sum(1 for t in targets if t.status == "no_target"),
         "n_by_distance": sum(1 for t in targets if t.decider == _DECIDER_DISTANCE),
         "n_by_separation": sum(1 for t in targets if t.decider == _DECIDER_SEPARATION),
         "n_by_connector": sum(1 for t in targets if t.decider == _DECIDER_CONNECTOR),
+        "n_by_alternation": sum(
+            1 for t in targets if t.decider == _DECIDER_ALTERNATION
+        ),
+        "n_alternation_failed": len(
+            {t.saddle_id for t in targets if t.decider == _DECIDER_ALTERNATION}
+        ),
         "mean_distance_deg": float(np.mean(distances)) if distances else 0.0,
         "max_distance_deg": float(max(distances)) if distances else 0.0,
         "mean_separation_deg": float(np.mean(separations)) if separations else 0.0,
