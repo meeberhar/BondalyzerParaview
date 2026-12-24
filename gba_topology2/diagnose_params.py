@@ -184,6 +184,10 @@ from gba_topology2.src.ridge_refiner import (
     probe_gradient_ridge,
 )
 from gba_topology2.src.saddle_launch import SaddleLaunchSeed
+from gba_topology2.src.separation_matrix import (
+    build_separation_matrix,
+    candidate_map,
+)
 from gba_topology2.src.separatrix_tracer import excision_regions
 from gba_topology2.src.sphere_frame import to_global
 from gba_topology2.src.sphere_viewer import (
@@ -1211,6 +1215,11 @@ def stage_connect(ctx: RunContext) -> dict[str, Any]:
         disc_by_id=ctx.eff_disc_geometry,
     )
     ctx.connection_pool = pool
+    separation_matrix = build_separation_matrix(
+        seeds=[*ctx.seeds, *ctx.unverified_seeds],
+        targets=pool,
+        center=ctx.center,
+    )
     regions = excision_regions([u.as_cluster for u in ctx.units])
     # Step 3, GRADIENT TRACING -- the primary connector, the same switch the
     # viewer's card drives. The straight great-circle arc stays as the RAY's
@@ -1231,6 +1240,7 @@ def stage_connect(ctx: RunContext) -> dict[str, Any]:
         find_k_nearest=ctx.locator,
         excision_regions=regions,
         trace_connectors=trace_on,
+        candidate_ids=candidate_map(separation_matrix, "maximum"),
     )
     ctx.traced_connections = list(ctx.connections)
     # basin v10: the DESCENT connector, the basin adjacency, on the RAW table
@@ -1247,6 +1257,7 @@ def stage_connect(ctx: RunContext) -> dict[str, Any]:
         find_k_nearest=ctx.locator,
         excision_regions=regions,
         trace_connectors=trace_on,
+        candidate_ids=candidate_map(separation_matrix, "minimum"),
     )
     # The trace's own summary, published under the name the export writes. The
     # ascent is the top level and the descent rides nested under "descent", exactly

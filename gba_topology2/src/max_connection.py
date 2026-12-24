@@ -191,7 +191,7 @@ only for origin-centred synthetic meshes, where the two frames coincide.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
@@ -1482,6 +1482,7 @@ def _walk_branch(
     cone_rad: float,
     max_arc_rad: float,
     arrival_kind: str,
+    candidate_ids: frozenset[str] | None = None,
 ) -> _BranchWalk:
     """WALK THE RAY OUTWARD and stop at the first arrival or obstacle.
 
@@ -1524,6 +1525,9 @@ def _walk_branch(
         max_arc_rad: Arc-length cap, radians.
         arrival_kind: Polarity the capture test fires on -- ``"maximum"`` for
             the ascent, ``"minimum"`` for the descent.
+        candidate_ids: When supplied, only arrivals whose id is in this set are
+            accepted. Occluders are unaffected: the full pool still blocks the
+            ray. None accepts every arrival (the historical rule).
 
     Returns:
         The :class:`_BranchWalk`; ``gate`` is set exactly when ``hit_idx`` is
@@ -1554,6 +1558,10 @@ def _walk_branch(
         t = prepared[idx]
         rho = t.radius_toward(ray.direction_unit)
         if t.polarity == arrival_kind:
+            if candidate_ids is not None and t.cp_id not in candidate_ids:
+                # Not a designated candidate for this saddle: the ray sails
+                # past it rather than connecting to it.
+                continue
             # Captured by the CONE. The boundary entry is recorded as the
             # ranking key (along_track_deg) and as where the ray meets the
             # basin, but it is NOT a vertex of the drawn connector.
@@ -1595,6 +1603,7 @@ def connect_seed_to_maxima(
     excision_regions: Sequence[ExcisionRegion] = (),
     capture_pitch: float | None = None,
     trace_connectors: bool = False,
+    candidate_ids: Mapping[str, frozenset[str]] | None = None,
 ) -> list[MaxConnection]:
     """Find the first critical point each ascent branch runs into.
 
@@ -1649,6 +1658,9 @@ def connect_seed_to_maxima(
             nowhere leaves the ray's verdict standing with the traced stub drawn
             beside the geodesic. False (the default) keeps the straight connector,
             which is what the geodesic unit tests pin.
+        candidate_ids: Optional ``saddle_id -> candidate maximum ids`` map from
+            :func:`separation_matrix.candidate_map`. When supplied, only those
+            maxima are accepted as arrivals; the full pool still occludes.
 
     Returns:
         One :class:`MaxConnection` per (seed, ascent branch), in input order.
@@ -1668,10 +1680,17 @@ def connect_seed_to_maxima(
     for seed in seeds:
         centre = np.asarray(seed.saddle_position, dtype=np.float64)
         centre_unit = unit(centre)
+        allowed = None if candidate_ids is None else candidate_ids.get(seed.saddle_id)
         for branch in seed.ascent_branches:
             ray = connection_ray(seed, branch, direction_mode, sphere_radius)
             walk = _walk_branch(
-                seed.saddle_id, ray, prepared, cone_rad, max_arc_rad, _KIND_MAXIMUM
+                seed.saddle_id,
+                ray,
+                prepared,
+                cone_rad,
+                max_arc_rad,
+                _KIND_MAXIMUM,
+                candidate_ids=allowed,
             )
             if walk.ray is None or centre_unit is None:
                 # connection_ray returns None exactly when the centre is at the
@@ -1701,6 +1720,7 @@ def connect_seed_to_maxima(
                     centre_unit=centre_unit,
                     excision_regions=excision_regions,
                     capture_pitch=capture_pitch,
+                    candidate_ids=allowed,
                 )
                 out.append(traced)
                 continue
@@ -1743,6 +1763,7 @@ def connect_seed_to_maxima(
                         centre_unit=centre_unit,
                         excision_regions=excision_regions,
                         capture_pitch=capture_pitch,
+                        candidate_ids=allowed,
                     )
                 )
                 continue
@@ -1766,6 +1787,7 @@ def connect_seed_to_minima(
     excision_regions: Sequence[ExcisionRegion] = (),
     capture_pitch: float | None = None,
     trace_connectors: bool = False,
+    candidate_ids: Mapping[str, frozenset[str]] | None = None,
 ) -> list[MinConnection]:
     """Find the first minimum each DESCENT branch runs into.
 
@@ -1818,6 +1840,9 @@ def connect_seed_to_minima(
             stable manifold actually drains into, which IS the basin adjacency),
             or leaves the ray's verdict standing with the stub drawn beside the
             geodesic. False (the default) keeps the straight connector.
+        candidate_ids: Optional ``saddle_id -> candidate minimum ids`` map from
+            :func:`separation_matrix.candidate_map`. When supplied, only those
+            minima are accepted as arrivals; the full pool still occludes.
 
     Returns:
         One :class:`MinConnection` per (seed, descent branch), in input order.
@@ -1838,10 +1863,17 @@ def connect_seed_to_minima(
     for seed in seeds:
         centre = np.asarray(seed.saddle_position, dtype=np.float64)
         centre_unit = unit(centre)
+        allowed = None if candidate_ids is None else candidate_ids.get(seed.saddle_id)
         for branch in seed.descent_branches:
             ray = connection_ray(seed, branch, direction_mode, sphere_radius)
             walk = _walk_branch(
-                seed.saddle_id, ray, prepared, cone_rad, max_arc_rad, _KIND_MINIMUM
+                seed.saddle_id,
+                ray,
+                prepared,
+                cone_rad,
+                max_arc_rad,
+                _KIND_MINIMUM,
+                candidate_ids=allowed,
             )
             if walk.ray is None or centre_unit is None:
                 out.append(_min_no_target(seed, branch, direction_mode))
@@ -1864,6 +1896,7 @@ def connect_seed_to_minima(
                         centre_unit=centre_unit,
                         excision_regions=excision_regions,
                         capture_pitch=capture_pitch,
+                        candidate_ids=allowed,
                     )
                 )
                 continue
@@ -1906,6 +1939,7 @@ def connect_seed_to_minima(
                     centre_unit=centre_unit,
                     excision_regions=excision_regions,
                     capture_pitch=capture_pitch,
+                    candidate_ids=allowed,
                 )
                 if traced.status == "connected":
                     out.append(traced)
@@ -1940,6 +1974,7 @@ def connect_seed_to_minima(
                         centre_unit=centre_unit,
                         excision_regions=excision_regions,
                         capture_pitch=capture_pitch,
+                        candidate_ids=allowed,
                     )
                 )
                 continue
@@ -2008,6 +2043,25 @@ def _classify_gate(
     return GATE_EMPTY
 
 
+def _filter_arrival_targets(
+    prepared: list[ConnectionTarget],
+    arrival_kind: str,
+    candidate_ids: frozenset[str] | None,
+) -> list[ConnectionTarget]:
+    """Drop non-candidate arrivals while keeping every occluder.
+
+    The gradient fallback and the traced connector both hand the pool to the
+    tracer, which treats arrival-polarity targets as capture points and every
+    other target as an obstacle. Restricting the candidate set therefore means
+    removing arrival-polarity targets that are not candidates; occluders stay.
+    """
+    if candidate_ids is None:
+        return prepared
+    return [
+        t for t in prepared if t.polarity != arrival_kind or t.cp_id in candidate_ids
+    ]
+
+
 def _gradient_connection(
     seed: SaddleLaunchSeed,
     branch: LaunchBranch,
@@ -2023,6 +2077,7 @@ def _gradient_connection(
     centre_unit: npt.NDArray[np.float64],
     excision_regions: Sequence[ExcisionRegion] = (),
     capture_pitch: float | None = None,
+    candidate_ids: frozenset[str] | None = None,
 ) -> MaxConnection:
     """Climb the field from the port to finish an incomplete branch.
 
@@ -2060,7 +2115,7 @@ def _gradient_connection(
         return base
     outcome = trace_uphill(
         start_position=branch.launch_position,
-        targets=prepared,
+        targets=_filter_arrival_targets(prepared, _KIND_MAXIMUM, candidate_ids),
         mesh_pts=mesh_pts,
         f_vals=f_vals,
         sphere_radius=sphere_radius,
@@ -2406,6 +2461,7 @@ def _traced_connection(
     centre_unit: npt.NDArray[np.float64],
     excision_regions: Sequence[ExcisionRegion] = (),
     capture_pitch: float | None = None,
+    candidate_ids: frozenset[str] | None = None,
 ) -> MaxConnection:
     """Trace an ascent branch whose ray already found a maximum.
 
@@ -2448,7 +2504,7 @@ def _traced_connection(
         )
     outcome = trace_uphill(
         start_position=branch.launch_position,
-        targets=prepared,
+        targets=_filter_arrival_targets(prepared, _KIND_MAXIMUM, candidate_ids),
         mesh_pts=mesh_pts,
         f_vals=f_vals,
         sphere_radius=sphere_radius,
@@ -2488,6 +2544,7 @@ def _traced_descent_connection(
     centre_unit: npt.NDArray[np.float64],
     excision_regions: Sequence[ExcisionRegion] = (),
     capture_pitch: float | None = None,
+    candidate_ids: frozenset[str] | None = None,
 ) -> MinConnection:
     """Trace a descent branch whose ray already found a minimum.
 
@@ -2503,7 +2560,7 @@ def _traced_descent_connection(
         )
     outcome = trace_downhill(
         start_position=branch.launch_position,
-        targets=prepared,
+        targets=_filter_arrival_targets(prepared, _KIND_MINIMUM, candidate_ids),
         mesh_pts=mesh_pts,
         f_vals=f_vals,
         sphere_radius=sphere_radius,
@@ -2616,6 +2673,7 @@ def _gradient_descent_connection(
     centre_unit: npt.NDArray[np.float64],
     excision_regions: Sequence[ExcisionRegion] = (),
     capture_pitch: float | None = None,
+    candidate_ids: frozenset[str] | None = None,
 ) -> MinConnection:
     """Fall down the field from the port to finish an incomplete descent branch.
 
@@ -2653,7 +2711,7 @@ def _gradient_descent_connection(
         return base
     outcome = trace_downhill(
         start_position=branch.launch_position,
-        targets=prepared,
+        targets=_filter_arrival_targets(prepared, _KIND_MINIMUM, candidate_ids),
         mesh_pts=mesh_pts,
         f_vals=f_vals,
         sphere_radius=sphere_radius,

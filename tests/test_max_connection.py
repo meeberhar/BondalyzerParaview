@@ -2078,3 +2078,74 @@ def test_gradified_geodesics_cannot_hide_a_degenerate_pair() -> None:
         _gradient_conn(arc, method="geodesic", branch_index=1),
     ]
     assert len(degenerate_arcs(plain)) == 1, "the audit's baseline changed"
+
+
+# --- separation-matrix candidate filtering ------------------------------------
+
+
+def test_non_candidate_arrival_is_skipped() -> None:
+    """A maximum outside the candidate set is not accepted as an arrival."""
+    seed = _seed("SAD_1", [_branch(0, 0.0)])
+    pool = _pool(
+        _max("MAX_NEAR", 15.0, 0.0),
+        _max("MAX_FAR", 30.0, 0.0),
+        disc_deg=2.0,
+    )
+    conns = connect_seed_to_maxima(
+        [seed],
+        pool,
+        R,
+        PITCH,
+        candidate_ids={"SAD_1": frozenset({"MAX_FAR"})},
+    )
+    assert conns[0].status == "connected"
+    assert conns[0].max_id == "MAX_FAR"
+
+
+def test_occluder_still_blocks_when_arrival_is_filtered() -> None:
+    """The full pool still occludes even when the arrival is not a candidate."""
+    seed = _seed("SAD_1", [_branch(0, 0.0)])
+    pool = _pool(
+        _max("MAX_FAR", 30.0, 0.0),
+        extra=[_target("MIN_BLOCK", "minimum", 15.0, 0.0, disc_deg=2.0)],
+        disc_deg=2.0,
+    )
+    conns = connect_seed_to_maxima(
+        [seed],
+        pool,
+        R,
+        PITCH,
+        candidate_ids={"SAD_1": frozenset({"MAX_FAR"})},
+    )
+    assert conns[0].status == "occluded"
+    assert conns[0].blocker_id == "MIN_BLOCK"
+
+
+def test_candidate_ids_none_preserves_existing_behaviour() -> None:
+    """Omitting candidate_ids accepts the first arrival as before."""
+    seed = _seed("SAD_1", [_branch(0, 0.0)])
+    pool = _pool(_max("MAX_NEAR", 15.0, 0.0), disc_deg=2.0)
+    conns = connect_seed_to_maxima([seed], pool, R, PITCH)
+    assert conns[0].status == "connected"
+    assert conns[0].max_id == "MAX_NEAR"
+
+
+def test_descent_candidate_filter_skips_non_candidate_minimum() -> None:
+    """The descent walk applies the same candidate filter to minima."""
+    seed = _seed("SAD_1", [_branch(0, 0.0, kind="descent")])
+    pool = _pool(
+        _max("MIN_NEAR", 15.0, 0.0),
+        _max("MIN_FAR", 30.0, 0.0),
+        disc_deg=2.0,
+    )
+    # _max builds maxima; flip polarity to minima for the descent test.
+    pool = [replace(t, polarity="minimum") for t in pool]
+    conns = connect_seed_to_minima(
+        [seed],
+        pool,
+        R,
+        PITCH,
+        candidate_ids={"SAD_1": frozenset({"MIN_FAR"})},
+    )
+    assert conns[0].status == "connected"
+    assert conns[0].min_id == "MIN_FAR"

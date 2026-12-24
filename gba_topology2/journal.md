@@ -10496,3 +10496,31 @@ with excision boundaries.
 ring: E-SAD_MC3 6.66 -> 8.32 deg, E-SAD_MC8 5.79 -> 7.45 deg, E-SAD_MC10
 4.98 -> 6.64 deg, E-SAD_MC11 5.72 -> 7.38 deg. All 12 saddles now report
 `second_balanced`.
+
+### [Entry 15] Separation-distance matrix as the primary connection filter
+
+**Motivation.** Connections were decided by the ray walk over the full pool:
+distance was only a secondary factor (along-track ordering and the cone). The
+operator asked for a separation-distance matrix between the pool and the walk,
+with saddles as columns and maxima/minima as rows, designating the `k` nearest
+maxima and `k` nearest minima per saddle (`k = fold_order`, min 2) as likely
+connection targets.
+
+**Changes.**
+- New `gba_topology2/src/separation_matrix.py`: `SeparationMatrix`,
+  `build_separation_matrix`, `candidate_ids_for`, `candidate_map`. Centre-to-
+  centre angular distances; effective CPs are ordinary rows and are candidates
+  only when they rank in the top `k`.
+- `max_connection._walk_branch` accepts `candidate_ids`; non-candidate arrivals
+  are skipped while the full pool still occludes. The gradient fallback and
+  traced connectors filter arrival targets the same way.
+- `connect_seed_to_maxima` / `connect_seed_to_minima` accept an optional
+  `candidate_ids` map; `None` preserves the historical behaviour.
+- Viewer and `diagnose_params.stage_connect` build the matrix after the
+  connection pool and pass `candidate_ids` to both connectors.
+- Tests: `tests/test_separation_matrix.py` (6 tests) and candidate-filter tests
+  in `tests/test_max_connection.py`.
+
+**Measured on CH3Cl_Oh_5K atom 5.** The connect stage now reports 24 connected
+(was 22), 0 occluded (was 2), and 3 gradient fallbacks; the two previously
+occluded branches now connect to their designated candidates.

@@ -310,6 +310,10 @@ from gba_topology2.src.polarity_detector import (
 )
 from gba_topology2.src.ridge_refiner import gradify_connections, probe_gradient_ridge
 from gba_topology2.src.saddle_launch import SaddleLaunchSeed
+from gba_topology2.src.separation_matrix import (
+    build_separation_matrix,
+    candidate_map,
+)
 from gba_topology2.src.separatrix_tracer import excision_regions
 from gba_topology2.src.sphere_frame import (
     compute_atom_frame,
@@ -4901,6 +4905,11 @@ def run_sphere_viewer(
             disc_by_id=eff_disc_geometry,
         )
         connection_regions = excision_regions([u.as_cluster for u in units])
+        separation_matrix = build_separation_matrix(
+            seeds=[*seeds, *unverified_seeds],
+            targets=connection_pool,
+            center=session.center,
+        )
         runtime_max_connections = connect_seed_to_maxima(
             seeds=[*seeds, *unverified_seeds],
             targets=connection_pool,
@@ -4923,6 +4932,7 @@ def run_sphere_viewer(
             # basin ADJACENCY, and that is a statement about the field rather than a
             # rendering choice.
             trace_connectors=bool(state.trace_connectors),
+            candidate_ids=candidate_map(separation_matrix, "maximum"),
         )
         # basin v10: the DESCENT connector, the basin adjacency. The same port,
         # the same walk with the arrival polarity on minima, the same field
@@ -4945,6 +4955,7 @@ def run_sphere_viewer(
             # the minimum the ray predicted is exactly the association these records
             # exist to name.
             trace_connectors=bool(state.trace_connectors),
+            candidate_ids=candidate_map(separation_matrix, "minimum"),
         )
         # 10b. Basin vertices (Basin Locator Step 4)
         # Every launch branch designates the nearest same-polarity extremum in
