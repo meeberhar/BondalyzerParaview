@@ -5044,6 +5044,20 @@ def run_sphere_viewer(
                 for b in s.all_branches
             },
             "radii": {t.cp_id: float(t.angular_radius_rad) for t in connection_pool},
+            # The direction of every connection and of its launch seed, keyed
+            # like ``ports``. The refinement's gate reads the angle between
+            # them (bearing_deg on the vertex row); these maps carry the raw
+            # vectors so a consumer can re-measure or draw them.
+            "connection_directions": {
+                (v.saddle_id, v.kind, v.branch_index): v.connection_direction
+                for v in runtime_vertex_targets
+                if v.connection_direction is not None
+            },
+            "seed_directions": {
+                (s.saddle_id, b.kind, b.sector_index): tuple(b.tangent_direction)
+                for s in [*seeds, *unverified_seeds]
+                for b in s.all_branches
+            },
         }
         runtime_connection_refined.clear()
         runtime_connection_smoothed.clear()
@@ -11666,7 +11680,7 @@ def run_sphere_viewer(
                                 classes="text-caption text-medium-emphasis mt-1 font-italic",
                             ):
                                 html.Div(
-                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Bearing = the angle at the saddle between the branch and the target (this is what the cone tests), Gap = how far the runner-up was. Aim and Bearing disagree for a target that is far and abeam: at a 4-fold (index -3) saddle, whose ports are 90° apart, a neighbour 45° away on the next port's meridian has Aim 45° and Bearing 90°, and only the Bearing measures aim. Pool size, tie margin and cone are fixed constants, not controls."
+                                    "Each branch pools the 4 nearest same-polarity extrema inside its forward cone. DISTANCE from the saddle is the principal determinant; when the two nearest are within 2° of each other, the SEPARATION from the launch great arc decides. Dist = saddle-to-target angle, Aim = the target's closest approach to the launch arc, Bearing = the angle at the saddle between the branch and the target (this is what the cone tests and what Step 4 refinement gates on: ≤ 5° keeps the great circle, > 5° traces the gradient), Gap = how far the runner-up was. Aim and Bearing disagree for a target that is far and abeam: at a 4-fold (index -3) saddle, whose ports are 90° apart, a neighbour 45° away on the next port's meridian has Aim 45° and Bearing 90°, and only the Bearing measures aim. Pool size, tie margin and cone are fixed constants, not controls."
                                 )
 
                 # Basin Locator Step 4: Refine Connections Card

@@ -1310,3 +1310,86 @@ def test_summary_counts_repaired_rows() -> None:
     assert stats["n_repaired"] == 1
     assert stats["n_by_alternation"] == 1
     assert stats["n_alternation_failed"] == 1
+
+
+# --- connection direction and the aim angle ----------------------------------
+
+
+def test_connection_direction_points_along_the_great_circle() -> None:
+    """The tangent at the saddle toward a target on its own meridian."""
+    from gba_topology2.src.basin_vertex import connection_direction
+
+    centre = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    target = np.array(_pt(20.0, 0.0), dtype=np.float64)
+    direction = connection_direction(centre, target)
+
+    assert direction is not None
+    assert direction[0] == pytest.approx(1.0, abs=1e-9)
+    assert direction[1] == pytest.approx(0.0, abs=1e-9)
+    assert direction[2] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_connection_direction_is_none_for_degenerate_geometry() -> None:
+    """Coincident and antipodal targets have no unique great circle."""
+    from gba_topology2.src.basin_vertex import connection_direction
+
+    centre = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    assert connection_direction(centre, centre) is None
+    assert connection_direction(centre, -centre) is None
+
+
+def test_distance_only_rows_carry_the_aim_angle_and_directions() -> None:
+    """The gate metric and both direction vectors are populated."""
+    pool = [_max("MAX_A", 20.0, 0.0), _max("MAX_B", 20.0, 180.0)]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    ascent = [r for r in rows if r.kind == "ascent"]
+
+    assert all(r.bearing_deg is not None for r in ascent)
+    assert all(r.cross_track_deg is not None for r in ascent)
+    assert all(r.seed_direction is not None for r in ascent)
+    assert all(r.connection_direction is not None for r in ascent)
+    # A target on the branch's own meridian is aimed at exactly.
+    assert all(r.bearing_deg == pytest.approx(0.0, abs=1e-6) for r in ascent)
+
+
+def test_aim_angle_is_the_angle_between_seed_and_connection() -> None:
+    """The bearing equals the angle between the two stored unit vectors."""
+    pool = [_max("MAX_A", 20.0, 0.0), _max("MAX_B", 20.0, 180.0)]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    row = next(r for r in rows if r.kind == "ascent" and r.target_id == "MAX_A")
+
+    assert row.seed_direction is not None
+    assert row.connection_direction is not None
+    dot = sum(a * b for a, b in zip(row.seed_direction, row.connection_direction))
+    assert math.degrees(math.acos(max(-1.0, min(1.0, dot)))) == pytest.approx(
+        row.bearing_deg or 0.0, abs=1e-6
+    )
+
+
+def test_direction_fields_round_trip_through_the_state_dict() -> None:
+    """The new fields survive export and rehydration."""
+    pool = [_max("MAX_A", 20.0, 0.0), _max("MAX_B", 20.0, 180.0)]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    row = next(r for r in rows if r.kind == "ascent")
+
+    restored = vertex_target_from_state_dict(vertex_target_to_state_dict(row))
+
+    assert restored.seed_direction == row.seed_direction
+    assert restored.connection_direction == row.connection_direction
+    assert restored.bearing_deg == row.bearing_deg
+    assert restored.cross_track_deg == row.cross_track_deg
+
+
+def test_legacy_state_dict_without_directions_reads_none() -> None:
+    """A snapshot predating the fields rehydrates with None, not a crash."""
+    pool = [_max("MAX_A", 20.0, 0.0), _max("MAX_B", 20.0, 180.0)]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    row = next(r for r in rows if r.kind == "ascent")
+    legacy = vertex_target_to_state_dict(row)
+    legacy.pop("seed_direction")
+    legacy.pop("connection_direction")
+
+    restored = vertex_target_from_state_dict(legacy)
+
+    assert restored.seed_direction is None
+    assert restored.connection_direction is None

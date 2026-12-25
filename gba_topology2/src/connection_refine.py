@@ -10,12 +10,16 @@ closing leg) and it is not smooth. Smoothing is level 2.
 
 The gate: is the great circle already good enough?
 --------------------------------------------------
-``cross_track_deg`` on a vertex-target row is the target's angular deviation from
-the great circle the launch seed defines. It is measured, not guessed, and it is
-exactly the question "does the seed already point at the target?":
+``bearing_deg`` on a vertex-target row is the angle at the saddle centre between
+the launch seed's ray and the great circle to the target. It is measured, not
+guessed, and it is exactly the question "does the seed already point at the
+target?":
 
-    |cross_track_deg| <= AIM_GATE_DEG   the great circle IS the connection
-    |cross_track_deg| >  AIM_GATE_DEG   follow the gradient
+    |bearing_deg| <= AIM_GATE_DEG   the great circle IS the connection
+    |bearing_deg| >  AIM_GATE_DEG   follow the gradient
+
+``cross_track_deg`` (the latitude out of the arc) is the fallback for rows that
+predate the bearing field.
 
 On ``Pd_06_10k_rotated_system`` atom 1 the split is total: every ASCENT branch is
 0.00-0.02 deg (the minimum basin boundary is genuinely straight) and every
@@ -239,9 +243,11 @@ class RefinedConnection:
             ``unrefined`` nothing worked. The great circle is kept, so a
             connection is never lost to refinement, and the reason is in ``status``.
         points: World-frame polyline of the refined connection, saddle first.
-        aim_deg: The ``cross_track_deg`` the gate was applied to. 0.0 when the
-            row carried no measurement (a connector-adopted vertex), which
-            skips the gate and adopts the connector's traced arc -- see
+        aim_deg: The aim angle the gate was applied to: ``bearing_deg`` (the
+            saddle-centre angle between the launch seed and the connector great
+            circle), falling back to ``cross_track_deg`` for legacy rows. 0.0
+            when the row carried no measurement (a connector-adopted vertex),
+            which skips the gate and adopts the connector's traced arc -- see
             :func:`refine_connection`.
         meeting_deg: The aim angle at the moment of meeting; None when the legs
             never met. It is the measurement behind ``met``, so a meeting at 2.9
@@ -622,14 +628,21 @@ def refine_connection(
     target_id = str(_get(branch, "target_id", "") or "")
     kind = str(_get(branch, "kind", ""))
     branch_index = int(_get(branch, "branch_index", 0) or 0)
-    # A MISSING aim is not a perfect aim. The cone measures cross_track_deg for
-    # every target it finds, so None means the cone never answered this branch --
-    # a connector-adopted row, whose target came from the field, not the cone.
+    # A MISSING aim is not a perfect aim. The cone measures the aim for every
+    # target it finds, so None means the cone never answered this branch -- a
+    # connector-adopted row, whose target came from the field, not the cone.
     # Coercing None to 0.0 reads as "the seed aims perfectly", passes the gate,
     # and draws a great circle for exactly the connections the connector proved
     # are NOT great circles (arwen atom 9: MC17->MC4 and MC15->MC4). A row with
     # no measurement must trace.
-    aim_raw = _get(branch, "cross_track_deg", None)
+    #
+    # The gate metric is the BEARING at the saddle centre (``bearing_deg``):
+    # the angle between the launch seed's ray and the great circle to the
+    # target. ``cross_track_deg`` is the older latitude-out-of-the-arc metric,
+    # kept as the fallback for rows that predate the bearing field.
+    aim_raw = _get(branch, "bearing_deg", None)
+    if aim_raw is None:
+        aim_raw = _get(branch, "cross_track_deg", None)
     aim = 0.0 if aim_raw is None else float(aim_raw)
     aim_measured = aim_raw is not None
     gc = math.degrees(angular_distance(saddle_unit, target_unit))

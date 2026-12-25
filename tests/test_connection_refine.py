@@ -1336,3 +1336,46 @@ class TestBoundaryIsAlwaysComplete:
         gold = [c for c in refined if boundary_segment_source(c) == SEGMENT_CONNECTOR]
         assert len(gold) == 12
         assert len(refined) - len(gold) == 12
+
+
+class TestBearingGate:
+    """The gate reads bearing_deg first, falling back to cross_track_deg."""
+
+    def _run_row(self, row: dict[str, Any]) -> RefinedConnection:
+        return refine_connection(
+            row,
+            saddle_unit=SADDLE,
+            target_unit=MIN_B,
+            f=_sampler(TO_MIN),
+            step_rad=PITCH,
+            radius=RADIUS,
+            center=None,
+            span=2.0,
+            saddle_start_unit=SADDLE_SOUTH,
+            target_within_rad=MIN_DISC,
+            saddle_within_rad=SADDLE_DISC,
+        )
+
+    def test_bearing_deg_is_the_gate_metric(self) -> None:
+        row = _branch(aim=0.0)
+        row["bearing_deg"] = 2.0
+        row["cross_track_deg"] = 30.0
+        out = self._run_row(row)
+        assert out.method == "geodesic"
+        assert out.status == "geodesic"
+        assert out.aim_deg == pytest.approx(2.0)
+
+    def test_bearing_deg_above_the_gate_traces(self) -> None:
+        row = _branch(aim=0.0)
+        row["bearing_deg"] = 20.0
+        row["cross_track_deg"] = 1.0
+        out = self._run_row(row)
+        assert out.method != "geodesic" or out.status != "geodesic"
+
+    def test_cross_track_deg_is_the_fallback(self) -> None:
+        row = _branch(aim=0.0)
+        row["cross_track_deg"] = 2.0
+        out = self._run_row(row)
+        assert out.method == "geodesic"
+        assert out.status == "geodesic"
+        assert out.aim_deg == pytest.approx(2.0)

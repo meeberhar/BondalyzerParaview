@@ -10611,3 +10611,43 @@ sit at 185.6 and 359.1 deg).
 **Measured.** CH3Cl_Oh_5K atom 5: 1 of 12 saddles fails; `SAD_4138` drops
 `E-MIN_MC7` and recovers `MIN_4704` for descent 1 (75.1 deg). After the repair
 all 12 saddles alternate.
+
+### [Entry 19] Aim angle and connection directions on the vertex targets
+
+**Motivation.** Step 4 refinement (`connection_refine.refine_connection`) gates
+on an aim angle: `≤ 5°` keeps the great circle, `> 5°` traces the gradient from
+the saddle's launch port. The distance-only Step 3 rule never populated
+`cross_track_deg`, so every row arrived with `None`, was read as a
+connector-adopted row, and the tracer never ran. The operator asked for the
+angle at the **saddle centre** between the launch seed direction and the
+great-circle connector, plus both direction vectors, so the refinement can be
+bridged directly.
+
+**Changes.**
+- `basin_vertex.connection_direction(centre_unit, target_unit)`: unit tangent at
+  the saddle along the great circle to the target (None for coincident/antipodal).
+- `VertexTarget` gains `seed_direction` (`LaunchBranch.tangent_direction`) and
+  `connection_direction`; both serialized in `vertex_target_to_state_dict` /
+  `vertex_target_from_state_dict` (None-safe, no schema bump).
+- `_distance_only_targets` now populates `bearing_deg` (the saddle-centre aim
+  angle, via `bearing_angle` on the chord ray) and `cross_track_deg` (the
+  latitude diagnostic, via `target_frame_angles`), plus both direction vectors.
+  `_cone_target` and `rank_branch_targets._emit` carry the vectors too.
+- `_repair_alternation`'s re-pairing `replace(...)` now carries
+  `cross_track_deg`, `bearing_deg`, `seed_direction`, `connection_direction`
+  (it previously dropped the first two).
+- `connection_refine.refine_connection` reads `bearing_deg` first, falling back
+  to `cross_track_deg` for legacy rows; `aim_measured` follows the same rule.
+- `sphere_viewer.runtime_refine_inputs` and `diagnose_params._refine_inputs`
+  carry `connection_directions` and `seed_directions` maps keyed
+  `(saddle_id, kind, branch_index)`.
+- Step 3 card caption states the gate uses Bearing.
+
+**Measured.** CH3Cl_Oh_5K atom 5: bearing 0.21–174.7° (descent) and
+1.56–171.35° (ascent); cross-track 0.14–13.28° (descent) and 0.87–40.1°
+(ascent). The bearing is the wider, direction-sensitive metric; the 5° gate is
+kept pending a dataset with a clean bimodal split.
+
+**Tests.** `tests/test_basin_vertex.py` +6 (direction helper, degenerate cases,
+population, angle identity, serialization round-trip, legacy None);
+`tests/test_connection_refine.py` +3 (`TestBearingGate`).

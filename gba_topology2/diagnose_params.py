@@ -1413,6 +1413,16 @@ def _refine_inputs(ctx: RunContext) -> dict[str, Any]:
             for b in s.all_branches
         },
         "radii": {t.cp_id: float(t.angular_radius_rad) for t in ctx.connection_pool},
+        "connection_directions": {
+            (v.saddle_id, v.kind, v.branch_index): v.connection_direction
+            for v in ctx.vertex_targets
+            if v.connection_direction is not None
+        },
+        "seed_directions": {
+            (s.saddle_id, b.kind, b.sector_index): tuple(b.tangent_direction)
+            for s in [*ctx.seeds, *ctx.unverified_seeds]
+            for b in s.all_branches
+        },
     }
 
 

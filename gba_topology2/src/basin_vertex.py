@@ -221,6 +221,7 @@ __all__ = [
     "VertexCandidate",
     "VertexTarget",
     "branch_port_azimuth_deg",
+    "connection_direction",
     "designate_basin_vertices",
     "prepare_vertex_pool",
     "rank_branch_targets",
@@ -382,6 +383,12 @@ class VertexTarget:
         connector_method: For a ``"connector"`` row, the Step 3 connector's
             method (``"geodesic"`` / ``"gradient"``) -- the evidence behind the
             adoption. Empty on every row the cone decided.
+        seed_direction: The launch seed's unit tangent at the saddle
+            (``LaunchBranch.tangent_direction``), centred frame. None when the
+            row has no target or the seed is degenerate.
+        connection_direction: Unit tangent at the saddle along the great circle
+            to the target, centred frame. None when the row has no target or
+            the geometry is degenerate.
     """
 
     saddle_id: str
@@ -405,6 +412,8 @@ class VertexTarget:
     port_azimuth_deg: float | None = None
     verified: bool = True
     connector_method: str = ""
+    seed_direction: tuple[float, float, float] | None = None
+    connection_direction: tuple[float, float, float] | None = None
 
     @property
     def has_target(self) -> bool:
@@ -724,6 +733,32 @@ def _vertex_arc(
     )
 
 
+def connection_direction(
+    centre_unit: npt.NDArray[np.float64],
+    target_unit: npt.NDArray[np.float64],
+) -> tuple[float, float, float] | None:
+    """Unit tangent at the saddle along the great circle to the target.
+
+    The direction the connector leaves the saddle centre in: the projection of
+    the target's radial onto the saddle's tangent plane, normalised. It is the
+    vector the aim angle is measured against the launch seed's own
+    ``tangent_direction``, and it is the initial heading of the great-circle
+    connector.
+
+    Args:
+        centre_unit: Unit radial of the saddle, centred frame.
+        target_unit: Unit radial of the target, centred frame.
+
+    Returns:
+        The unit tangent as a 3-tuple, or None when the geometry is degenerate
+        (coincident or antipodal, where no unique great circle exists).
+    """
+    direction = unit(tangent_project(target_unit, centre_unit))
+    if direction is None:
+        return None
+    return (float(direction[0]), float(direction[1]), float(direction[2]))
+
+
 def branch_port_azimuth_deg(
     seed: SaddleLaunchSeed,
     branch: LaunchBranch,
@@ -981,6 +1016,14 @@ def rank_branch_targets(
             ),
             port_azimuth_deg=port_azimuth,
             verified=verified,
+            seed_direction=(
+                float(branch.tangent_direction[0]),
+                float(branch.tangent_direction[1]),
+                float(branch.tangent_direction[2]),
+            ),
+            connection_direction=connection_direction(
+                centre_unit, np.asarray(chosen.position_unit, dtype=np.float64)
+            ),
         )
 
     # 1. DISTANCE IS PRINCIPAL. A clear nearest wins outright, and the margin
@@ -1129,6 +1172,19 @@ def _distance_only_targets(
             remaining.remove(chosen_id)
             chosen = by_id[chosen_id]
             runner_up = scored[1] if len(scored) > 1 else None
+            # The aim angle at the saddle centre: the angle between the launch
+            # seed's ray and the great circle to the target. This is the gate
+            # metric Step 4 refinement reads (bearing_deg), and the latitude
+            # out of the arc (cross_track_deg) is kept beside it as the
+            # diagnostic and tie-break.
+            ray = connection_ray(seed, branch, "chord", 1.0)
+            bearing_deg: float | None = None
+            cross_track_deg: float | None = None
+            if ray is not None:
+                bearing_deg = math.degrees(bearing_angle(chosen.position_unit, ray))
+                cross_track_deg = math.degrees(
+                    target_frame_angles(chosen.position_unit, ray)[1]
+                )
             out.append(
                 VertexTarget(
                     saddle_id=seed.saddle_id,
@@ -1140,6 +1196,8 @@ def _distance_only_targets(
                     decider=_DECIDER_DISTANCE,
                     distance_deg=distance_deg,
                     separation_deg=distance_deg,
+                    cross_track_deg=cross_track_deg,
+                    bearing_deg=bearing_deg,
                     target_value=chosen.value,
                     runner_up_id=None if runner_up is None else runner_up[1],
                     runner_up_distance_deg=(
@@ -1157,6 +1215,14 @@ def _distance_only_targets(
                     ),
                     port_azimuth_deg=port_azimuth,
                     verified=verified,
+                    seed_direction=(
+                        float(branch.tangent_direction[0]),
+                        float(branch.tangent_direction[1]),
+                        float(branch.tangent_direction[2]),
+                    ),
+                    connection_direction=connection_direction(
+                        centre_unit, chosen.position_unit
+                    ),
                 )
             )
     return out
@@ -1242,6 +1308,14 @@ def _cone_target(
         ),
         port_azimuth_deg=branch_port_azimuth_deg(seed, branch),
         verified=bool(seed.index_agrees),
+        seed_direction=(
+            float(branch.tangent_direction[0]),
+            float(branch.tangent_direction[1]),
+            float(branch.tangent_direction[2]),
+        ),
+        connection_direction=connection_direction(
+            centre_unit, np.asarray(chosen.position_unit, dtype=np.float64)
+        ),
     )
 
 
@@ -1358,12 +1432,16 @@ def _repair_alternation(
                     decider=tgt.decider,
                     distance_deg=tgt.distance_deg,
                     separation_deg=tgt.separation_deg,
+                    cross_track_deg=tgt.cross_track_deg,
+                    bearing_deg=tgt.bearing_deg,
                     target_value=tgt.target_value,
                     runner_up_id=tgt.runner_up_id,
                     runner_up_distance_deg=tgt.runner_up_distance_deg,
                     tie_margin_deg=tgt.tie_margin_deg,
                     n_candidates=tgt.n_candidates,
                     arc_points=tgt.arc_points,
+                    seed_direction=tgt.seed_direction,
+                    connection_direction=tgt.connection_direction,
                 )
             else:
                 by_key[key] = port
@@ -1398,6 +1476,8 @@ def _repair_alternation(
                     tie_margin_deg=replacement.tie_margin_deg,
                     n_candidates=replacement.n_candidates,
                     arc_points=replacement.arc_points,
+                    seed_direction=replacement.seed_direction,
+                    connection_direction=replacement.connection_direction,
                 )
                 repaired = [by_key[(r.kind, r.branch_index)] for r in repaired]
 
@@ -1643,6 +1723,14 @@ def vertex_target_to_state_dict(target: VertexTarget) -> dict[str, Any]:
         "verified": target.verified,
         "connector_method": target.connector_method,
         "port_azimuth_deg": target.port_azimuth_deg,
+        "seed_direction": (
+            list(target.seed_direction) if target.seed_direction is not None else None
+        ),
+        "connection_direction": (
+            list(target.connection_direction)
+            if target.connection_direction is not None
+            else None
+        ),
         "arc_points": [list(p) for p in target.arc_points],
         "pool": [
             {
@@ -1716,6 +1804,8 @@ def vertex_target_from_state_dict(row: dict[str, Any]) -> VertexTarget:
         port_azimuth_deg=_opt_float(row.get("port_azimuth_deg")),
         verified=bool(row.get("verified", True)),
         connector_method=str(row.get("connector_method", "")),
+        seed_direction=_opt_vec3(row.get("seed_direction")),
+        connection_direction=_opt_vec3(row.get("connection_direction")),
     )
 
 
@@ -1729,3 +1819,17 @@ def _opt_float(value: Any) -> float | None:
         The float, or None.
     """
     return None if value is None else float(value)
+
+
+def _opt_vec3(value: Any) -> tuple[float, float, float] | None:
+    """Coerce a stored 3-vector to a float tuple, passing None through.
+
+    Args:
+        value: The stored list or tuple of three numbers.
+
+    Returns:
+        The 3-tuple, or None when absent.
+    """
+    if value is None:
+        return None
+    return (float(value[0]), float(value[1]), float(value[2]))

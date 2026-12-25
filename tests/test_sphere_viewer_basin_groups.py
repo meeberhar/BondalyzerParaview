@@ -1031,7 +1031,7 @@ class TestRefinementWiring:
         """A traced boundary from the previous parameter set is a lie."""
         src = SOURCE.read_text(encoding="utf-8")
         site = src.index("runtime_vertex_targets = designate_basin_vertices")
-        window = src[site : site + 4000]
+        window = src[site : site + 5000]
         assert "runtime_connection_refined.clear()" in window
         assert "runtime_refine_inputs = {" in window
 
