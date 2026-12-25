@@ -816,32 +816,40 @@ class TestSeedOutsideTheVolume:
 
 
 class TestResolveZone0Field:
-    """The wedge traces the DENSITY; the sphere's dropdown is not the authority."""
+    """The wedge always traces Electron Density, regardless of selected_field."""
 
-    def test_selected_field_wins_when_the_volume_carries_it(self) -> None:
+    def test_always_selects_electron_density_even_when_volume_carries_selected(
+        self,
+    ) -> None:
         names = ("Electron Density", "V (condensed)")
-        assert resolve_zone0_field("V (condensed)", names) == "V (condensed)"
+        assert resolve_zone0_field("V (condensed)", names) == "Electron Density"
 
-    def test_density_is_the_fallback_when_the_selection_is_absent(self) -> None:
+    def test_density_is_selected_when_selection_is_surface_only(self) -> None:
         """A sphere-surface field like shape index has no Zone 0 meaning."""
         names = ("Electron Density", "Kinetic Energy Density")
         assert resolve_zone0_field("shape index", names) == "Electron Density"
 
-    def test_empty_selection_falls_back_to_density(self) -> None:
+    def test_empty_selection_selects_density(self) -> None:
         names = ("Kinetic Energy Density", "Electron Density")
         assert resolve_zone0_field("", names) == "Electron Density"
 
-    def test_condensed_density_is_accepted(self) -> None:
-        """arwen's snapshot selects 'Electron Density (condensed)'."""
+    def test_condensed_density_is_used_when_uncondensed_absent(self) -> None:
+        names = ("V (condensed)", "Electron Density (condensed)")
+        assert (
+            resolve_zone0_field("V (condensed)", names)
+            == "Electron Density (condensed)"
+        )
+
+    def test_uncondensed_density_preferred_over_condensed(self) -> None:
         names = ("Electron Density", "Electron Density (condensed)")
         assert (
             resolve_zone0_field("Electron Density (condensed)", names)
-            == "Electron Density (condensed)"
+            == "Electron Density"
         )
 
     def test_first_array_when_no_density_exists(self) -> None:
         names = ("Kinetic Energy Density", "V (condensed)")
-        assert resolve_zone0_field("nope", names) == "Kinetic Energy Density"
+        assert resolve_zone0_field("V (condensed)", names) == "Kinetic Energy Density"
 
     def test_empty_volume_raises(self) -> None:
         with pytest.raises(ValueError, match="no point-data arrays"):

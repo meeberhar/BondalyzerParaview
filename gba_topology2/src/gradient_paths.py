@@ -775,30 +775,30 @@ def zone0_array_names(plt_path: str) -> tuple[str, ...]:
 
 
 def resolve_zone0_field(selected: str, available: Sequence[str]) -> str:
-    """Which Zone 0 array to trace, given the viewer's selected field.
+    """Which Zone 0 array to trace: always the electron (charge) density.
 
-    The wedge wants the CHARGE DENSITY: its gradient is the physics, and the
-    viewer's field dropdown is a sphere-surface selector that happily offers
-    shape index and curvedness. Tracing the shape index would produce paths
-    that mean nothing, so the rule is: honour the selection when Zone 0
-    carries it, otherwise trace "Electron Density" when present, otherwise
-    the first array the volume carries.
+    The wedge gradient paths are always the gradient paths of the charge
+    density (``grad rho``). The viewer's ``selected_field`` dropdown is a
+    sphere-surface selector (which chooses the field whose basin boundary the
+    seeds sit on, such as ``V`` or curvedness), and must never redirect the
+    3D volume trace onto another field. ``selected`` is accepted for API
+    compatibility and ignored.
 
     Args:
-        selected: The viewer's ``selected_field`` (may be empty).
+        selected: Ignored (kept for caller compatibility).
         available: Zone 0 array names, from :func:`zone0_array_names`.
 
     Returns:
-        The array name to load.
+        ``"Electron Density"`` when present, else ``"Electron Density
+        (condensed)"``, else the first array ``available`` carries.
 
     Raises:
         ValueError: ``available`` is empty -- the volume carries no field.
     """
+    del selected
     names = [str(n) for n in available]
     if not names:
         raise ValueError("Zone 0 carries no point-data arrays to trace")
-    if selected and selected in names:
-        return selected
     for candidate in ("Electron Density", "Electron Density (condensed)"):
         if candidate in names:
             return candidate

@@ -1670,11 +1670,10 @@ class TestSelectionPendingIsWiredUp:
         assert "basin_selection_pending" in card[:step4]
 
 
-class TestWedgeZone0FlatFieldFallback:
-    """Surface-only arrays zero-padded in Zone 0 must fall back to density."""
+class TestWedgeZone0AlwaysDensity:
+    """The wedge Zone 0 trace always resolves Electron Density."""
 
-    def test_flat_zone0_field_falls_back_to_electron_density(self) -> None:
+    def test_wedge_zone0_field_always_resolves_density(self) -> None:
         body = _body_src("_wedge_zone0_field")
-        assert "np.ptp" in body
-        assert 'resolve_zone0_field("", names)' in body
-        assert "is flat; tracing" in body
+        assert 'array = resolve_zone0_field("", names)' in body
+        assert "resolve_zone0_field(str(state.selected_field" not in body

@@ -10707,3 +10707,24 @@ Zone 0, so `|grad| = 0` at step 0 and every seed stopped immediately as
 `"V (condensed)"` has `ptp = 0.0` in Zone 0; falling back to `Electron Density`
 (`ptp = 1139.52`) traces all 19 outward paths for `E-MAX_MC2` with lengths
 2.184–4.691 Å.
+
+### [Entry 22] Wedge gradient paths always trace Electron Density
+
+**Correction to Entry 21.** Entry 21 kept `resolve_zone0_field`'s preference for
+`selected_field` and only fell back to `Electron Density` when the Zone 0 array
+was flat zero. The operator clarified that **only electron-density gradient
+paths ($\nabla\rho$) have physical meaning** for the wedge, regardless of which
+surface field (`V`, `tau`, curvature, etc.) was used to locate the basin
+boundary.
+
+**Changes.**
+- `gradient_paths.resolve_zone0_field`: ignores `selected` and always selects
+  `"Electron Density"` (or `"Electron Density (condensed)"` when uncondensed
+  is absent, or `names[0]` if no density array exists).
+- `sphere_viewer._wedge_zone0_field`: simplified to call
+  `resolve_zone0_field("", names)` directly without consulting
+  `state.selected_field` or checking `np.ptp`.
+- `tests/test_gradient_paths.py` (`TestResolveZone0Field`) and
+  `tests/test_sphere_viewer_basin_groups.py` (`TestWedgeZone0AlwaysDensity`):
+  updated to assert `Electron Density` is always chosen regardless of
+  `selected_field`.
