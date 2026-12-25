@@ -10651,3 +10651,34 @@ kept pending a dataset with a clean bimodal split.
 **Tests.** `tests/test_basin_vertex.py` +6 (direction helper, degenerate cases,
 population, angle identity, serialization round-trip, legacy None);
 `tests/test_connection_refine.py` +3 (`TestBearingGate`).
+
+### [Entry 20] Port-aligned distance pairing and 1-to-1 refinement coverage
+
+**Problem.** On `Pd_10k_rotated_system_atom1_20261225T185123Z_params.json`,
+`SAD_4534` had its two descent targets (`E-MIN_MC21`, `E-MIN_MC23`) swapped
+across the saddle: `_distance_only_targets` assigned the nearest candidate to
+branch 0 and the second-nearest to branch 1 by index order, ignoring which
+launch port pointed at which target. That gave `SAD_4534[0]` a 165.88° aim
+error (launching toward `E-MIN_MC23` while targeting `E-MIN_MC21`), so the
+saddle-side leg wandered across `MAX_9589` and met the target-side leg with a
+39.4° bridge, while `SAD_4534[1]` stalled and fell back to a great circle —
+leaving `E-MIN_MC21` with no boundary connection to `SAD_4534` and `E-MIN_MC23`
+with two overlapping paths.
+
+**Changes.**
+- `basin_vertex._distance_only_targets`: still selects the up-to-`k` nearest
+  targets by distance, then pairs those `k` targets to the `k` branches of that
+  kind by minimum angular deviation at the saddle centre (port azimuth vs target
+  azimuth). Distance decides *which* extrema connect; alignment decides *which
+  launch port* each connection belongs to.
+- `connection_refine.refinement_coverage`: adds `one_to_one`, `extra_labels`, and
+  `endpoint_mismatches` to verify 1-to-1 correspondence (same `saddle_id` and
+  `target_id`) between `connection_edges` and `refined_connections`.
+
+**Measured on `Pd_10k_rotated_system_atom1_20261225T185123Z_params.json`.**
+- Before: 48/96 descent and 48/96 ascent branches were swapped ~180°; descent
+  had 48 `no_meet` fallbacks and 2 `met` bridges.
+- After: `one_to_one=True`, 0 endpoint mismatches; **96/96 descent** are
+  `traced/arrived` (bearing 5.99–43.28°) and **96/96 ascent** are
+  `geodesic/geodesic` (bearing 0.00–0.53°). `SAD_4534[0] -> E-MIN_MC23` and
+  `SAD_4534[1] -> E-MIN_MC21` both trace cleanly (`aim=6.13°`, `gap=13.23°`).

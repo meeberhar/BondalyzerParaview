@@ -1379,3 +1379,38 @@ class TestBearingGate:
         assert out.method == "geodesic"
         assert out.status == "geodesic"
         assert out.aim_deg == pytest.approx(2.0)
+
+
+class TestOneToOneCorrespondence:
+    """Refinement must match connection_edges 1-to-1 with identical endpoints."""
+
+    def test_one_to_one_true_when_endpoints_match(self) -> None:
+        from gba_topology2.src.connection_loops import ConnectionEdge
+
+        edges = [
+            ConnectionEdge("SAD_1", "MIN_A", 0),
+            ConnectionEdge("SAD_1", "MIN_B", 1),
+        ]
+        refined = [
+            RefinedConnection("SAD_1", "MIN_A", "descent", 0, "traced"),
+            RefinedConnection(
+                "SAD_1", "MIN_B", "descent", 1, "geodesic", status="geodesic"
+            ),
+        ]
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["one_to_one"] is True
+        assert cov["endpoint_mismatches"] == []
+        assert cov["extra_labels"] == []
+
+    def test_one_to_one_flags_endpoint_mismatch_and_extra(self) -> None:
+        from gba_topology2.src.connection_loops import ConnectionEdge
+
+        edges = [ConnectionEdge("SAD_1", "MIN_A", 0)]
+        refined = [
+            RefinedConnection("SAD_1", "MIN_B", "descent", 0, "traced"),
+            RefinedConnection("SAD_2", "MIN_C", "descent", 0, "traced"),
+        ]
+        cov = refinement_coverage(refined, edges=edges)
+        assert cov["one_to_one"] is False
+        assert cov["endpoint_mismatches"] == ["SAD_1[0]"]
+        assert cov["extra_labels"] == ["SAD_2[0]"]

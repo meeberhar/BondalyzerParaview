@@ -1136,9 +1136,8 @@ def _distance_only_targets(
         ),
     ):
         remaining = [cid for cid in candidate_ids if cid in by_id]
-        for branch_index, branch in enumerate(branches):
-            port_azimuth = branch_port_azimuth_deg(seed, branch)
-            if centre_unit is None or not remaining:
+        if centre_unit is None or not remaining:
+            for branch_index, branch in enumerate(branches):
                 out.append(
                     VertexTarget(
                         saddle_id=seed.saddle_id,
@@ -1148,30 +1147,84 @@ def _distance_only_targets(
                         target_id=None,
                         status="no_target",
                         n_candidates=len(remaining),
+                        port_azimuth_deg=branch_port_azimuth_deg(seed, branch),
+                        verified=verified,
+                    )
+                )
+            continue
+
+        # 1. Select the up-to-k nearest candidates by distance (the distance-only
+        #    target set). Ties break by candidate id.
+        scored_pool = sorted(
+            (
+                (
+                    math.degrees(
+                        angular_distance(centre_unit, by_id[cid].position_unit)
+                    ),
+                    cid,
+                )
+                for cid in remaining
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        chosen_entries = scored_pool[: len(branches)]
+
+        # 2. Pair the chosen targets to the branches of this kind by closest
+        #    angular alignment at the saddle centre (port azimuth vs target
+        #    azimuth). Distance chooses WHICH extrema are connected; alignment
+        #    chooses WHICH launch port each connection belongs to, so branch 0
+        #    and branch 1 are never swapped 180 deg across the saddle.
+        port_azimuths = [branch_port_azimuth_deg(seed, b) for b in branches]
+        target_azimuths = [
+            _tangent_azimuth_deg(centre_unit, by_id[cid].position_unit)
+            for _d, cid in chosen_entries
+        ]
+        pairs: list[tuple[float, int, int]] = []
+        for bi in range(len(branches)):
+            paz = port_azimuths[bi]
+            for ti in range(len(chosen_entries)):
+                taz = target_azimuths[ti]
+                gap = (
+                    _azimuth_gap_deg(paz, taz)
+                    if paz is not None and taz is not None
+                    else float("inf")
+                )
+                pairs.append((gap, bi, ti))
+        pairs.sort(key=lambda item: (item[0], item[1], item[2]))
+        used_branches: set[int] = set()
+        used_targets: set[int] = set()
+        branch_to_target: dict[int, int] = {}
+        for _gap, bi, ti in pairs:
+            if bi in used_branches or ti in used_targets:
+                continue
+            used_branches.add(bi)
+            used_targets.add(ti)
+            branch_to_target[bi] = ti
+
+        for branch_index, branch in enumerate(branches):
+            port_azimuth = port_azimuths[branch_index]
+            ti_opt = branch_to_target.get(branch_index)
+            if ti_opt is None:
+                out.append(
+                    VertexTarget(
+                        saddle_id=seed.saddle_id,
+                        branch_index=int(branch_index),
+                        kind=kind,
+                        polarity=polarity,
+                        target_id=None,
+                        status="no_target",
+                        n_candidates=0,
                         port_azimuth_deg=port_azimuth,
                         verified=verified,
                     )
                 )
                 continue
-
-            # Greedy one-to-one: the branch takes the nearest remaining
-            # candidate. Ties break by candidate id.
-            scored = sorted(
-                (
-                    (
-                        math.degrees(
-                            angular_distance(centre_unit, by_id[cid].position_unit)
-                        ),
-                        cid,
-                    )
-                    for cid in remaining
-                ),
-                key=lambda item: (item[0], item[1]),
-            )
-            distance_deg, chosen_id = scored[0]
-            remaining.remove(chosen_id)
+            distance_deg, chosen_id = chosen_entries[ti_opt]
             chosen = by_id[chosen_id]
-            runner_up = scored[1] if len(scored) > 1 else None
+            runner_up = next(
+                ((d, cid) for d, cid in scored_pool if cid != chosen_id),
+                None,
+            )
             # The aim angle at the saddle centre: the angle between the launch
             # seed's ray and the great circle to the target. This is the gate
             # metric Step 4 refinement reads (bearing_deg), and the latitude
@@ -1206,7 +1259,7 @@ def _distance_only_targets(
                     tie_margin_deg=(
                         None if runner_up is None else runner_up[0] - distance_deg
                     ),
-                    n_candidates=len(scored),
+                    n_candidates=len(scored_pool),
                     arc_points=_vertex_arc(
                         centre_unit,
                         chosen.position_unit,

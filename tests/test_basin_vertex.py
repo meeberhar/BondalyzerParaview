@@ -1030,7 +1030,7 @@ def test_no_target_branch_adopts_its_connected_connector() -> None:
     """A branch with no remaining candidate adopts its connected connector."""
     rows = designate_basin_vertices(
         [_seed()],
-        [_min("MIN_BEHIND", 120.0, 270.0)],
+        [_min("MIN_BEHIND", 120.0, 90.0)],
         sphere_radius=R,
         connectors=[_descent_conn(branch_index=1)],
     )
@@ -1048,7 +1048,7 @@ def test_adoption_carries_the_connector_arc() -> None:
     """The drawing shows the path the field walked, not a chord."""
     rows = designate_basin_vertices(
         [_seed()],
-        [_min("MIN_BEHIND", 120.0, 270.0)],
+        [_min("MIN_BEHIND", 120.0, 90.0)],
         sphere_radius=R,
         connectors=[_descent_conn(branch_index=1)],
     )
@@ -1076,7 +1076,7 @@ def test_occluded_connector_names_nothing_and_is_not_adopted() -> None:
     """An occluded connector carries no target, so it cannot rescue a branch."""
     rows = designate_basin_vertices(
         [_seed()],
-        [_min("MIN_BEHIND", 120.0, 270.0)],
+        [_min("MIN_BEHIND", 120.0, 90.0)],
         sphere_radius=R,
         connectors=[_descent_conn(branch_index=1, status="occluded", min_id=None)],
     )
@@ -1090,7 +1090,7 @@ def test_ascent_connector_feeds_only_ascent_branches() -> None:
     """The join is (saddle_id, branch_index, kind); polarity cannot cross."""
     rows = designate_basin_vertices(
         [_seed()],
-        [_max("MAX_BEHIND", 100.0, 180.0)],
+        [_max("MAX_BEHIND", 100.0, 0.0)],
         sphere_radius=R,
         connectors=[_ascent_conn(branch_index=1)],
     )
@@ -1121,7 +1121,7 @@ def test_connector_rows_round_trip_through_the_state_dict() -> None:
     """The method that justified the adoption survives the snapshot."""
     rows = designate_basin_vertices(
         [_seed()],
-        [_min("MIN_BEHIND", 120.0, 270.0)],
+        [_min("MIN_BEHIND", 120.0, 90.0)],
         sphere_radius=R,
         connectors=[_descent_conn(branch_index=1)],
     )
@@ -1137,7 +1137,7 @@ def test_summary_counts_connector_verdicts() -> None:
     """The card must be able to show which vertices the field resolved."""
     rows = designate_basin_vertices(
         [_seed()],
-        [_min("MIN_BEHIND", 120.0, 270.0)],
+        [_min("MIN_BEHIND", 120.0, 90.0)],
         sphere_radius=R,
         connectors=[_descent_conn(branch_index=1)],
     )
@@ -1172,8 +1172,10 @@ def test_distance_only_assigns_one_to_one_without_duplicates() -> None:
 def test_distance_only_accepts_an_off_axis_nearest_candidate() -> None:
     """The old 45 deg cone no longer rejects a nearest candidate."""
     pool = [
-        _max("MAX_OFF", 20.0, 90.0),
-        _max("MAX_ON", 30.0, 0.0),
+        _max("MAX_OFF", 20.0, 60.0),
+        _max("MAX_ON", 30.0, 180.0),
+        _min("MIN_A", 20.0, 90.0),
+        _min("MIN_B", 20.0, 270.0),
     ]
     rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
     ascent = [r for r in rows if r.kind == "ascent"]
@@ -1393,3 +1395,25 @@ def test_legacy_state_dict_without_directions_reads_none() -> None:
 
     assert restored.seed_direction is None
     assert restored.connection_direction is None
+
+
+def test_distance_only_pairs_targets_to_aligned_ports() -> None:
+    """Distance chooses the targets; alignment chooses which port gets which.
+
+    MAX_0 is nearer than MAX_180, and sits at 180 deg (branch 1's port),
+    while MAX_180 sits at 0 deg (branch 0's port). Branch 0 must get MAX_180
+    and branch 1 must get MAX_0 -- never swapped 180 deg across the saddle.
+    """
+    pool = [
+        _max("MAX_0", 20.0, 180.0),
+        _max("MAX_180", 25.0, 0.0),
+        _min("MIN_A", 20.0, 90.0),
+        _min("MIN_B", 20.0, 270.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    ascent = {r.branch_index: r for r in rows if r.kind == "ascent"}
+
+    assert ascent[0].target_id == "MAX_180"
+    assert ascent[1].target_id == "MAX_0"
+    assert ascent[0].bearing_deg == pytest.approx(0.0, abs=1e-6)
+    assert ascent[1].bearing_deg == pytest.approx(0.0, abs=1e-6)

@@ -1144,7 +1144,9 @@ def refinement_coverage(
         ``targets_total``, ``targets_traced``, ``targets_untraced``.
     """
     by_label = {c.label: c for c in refined}
+    edge_labels = {getattr(e, "edge_id", "") for e in edges}
     missing: list[str] = []
+    endpoint_mismatches: list[str] = []
     traced_targets: set[str] = set()
     fallback: list[str] = []
     long_bridge: list[str] = []
@@ -1152,12 +1154,15 @@ def refinement_coverage(
     n_gate = 0
     for e in edges:
         label = getattr(e, "edge_id", "")
+        saddle = str(getattr(e, "saddle_id", ""))
         target = str(getattr(e, "target_id", ""))
         targets.add(target)
         conn = by_label.get(label)
         if conn is None:
             missing.append(label)
             continue
+        if conn.saddle_id != saddle or conn.target_id != target:
+            endpoint_mismatches.append(label)
         if conn.is_traced:
             traced_targets.add(target)
         if conn.is_geodesic_fallback:
@@ -1166,11 +1171,21 @@ def refinement_coverage(
             n_gate += 1
         if conn.method == "met" and conn.gap_deg > BRIDGE_WARN_DEG:
             long_bridge.append(label)
+    extra_labels = sorted(c.label for c in refined if c.label not in edge_labels)
+    one_to_one = (
+        len(edges) == len(refined)
+        and not missing
+        and not extra_labels
+        and not endpoint_mismatches
+    )
     return {
         "n_connections": len(edges),
         "n_refined": len(refined),
         "n_skipped": len(missing),
         "missing_labels": missing,
+        "extra_labels": extra_labels,
+        "endpoint_mismatches": endpoint_mismatches,
+        "one_to_one": one_to_one,
         # NOT the same as summarize_refined's ``n_traced``, which counts the
         # ``traced`` method only. This counts is_traced -- anything the field drew
         # any part of, ``met`` included -- because the question here is "is this
