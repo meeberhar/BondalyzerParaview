@@ -10682,3 +10682,28 @@ with two overlapping paths.
   `traced/arrived` (bearing 5.99–43.28°) and **96/96 ascent** are
   `geodesic/geodesic` (bearing 0.00–0.53°). `SAD_4534[0] -> E-MIN_MC23` and
   `SAD_4534[1] -> E-MIN_MC21` both trace cleanly (`aim=6.13°`, `gap=13.23°`).
+
+### [Entry 21] Wedge Zone 0 fallback when the selected array is flat zero
+
+**Problem.** On `Pd_10k_rotated_system_atom1_20261225T195840Z_params.json`
+(`selected_field = "V (condensed)"`), toggling "Show Gradient Paths" in View
+Wedges produced no paths (length 0.0 on every seed). Zone 0 in the `.plt`
+carries `"V (condensed)"` (and all other `(condensed)` surface fields except
+`Electron Density (condensed)`), so `resolve_zone0_field` honoured the
+selection — but those surface-only arrays are identically `0.0` throughout
+Zone 0, so `|grad| = 0` at step 0 and every seed stopped immediately as
+`critical_point`.
+
+**Changes.**
+- `sphere_viewer._wedge_zone0_field`: after loading the resolved Zone 0 array,
+  check `np.ptp(field.values)`. When it is `<= 0.0` (constant/zero-padded),
+  fall back to `resolve_zone0_field("", names)` (`Electron Density`) if
+  non-constant, and surface a status note (`"Zone 0 '<array>' is flat; tracing
+  Electron Density"`) in `wedge_path_status`.
+- `tests/test_sphere_viewer_basin_groups.py`: added
+  `TestWedgeZone0FlatFieldFallback`.
+
+**Measured on `Pd_10k_rotated_system_atom1_20261225T195840Z_params.json`.**
+`"V (condensed)"` has `ptp = 0.0` in Zone 0; falling back to `Electron Density`
+(`ptp = 1139.52`) traces all 19 outward paths for `E-MAX_MC2` with lengths
+2.184–4.691 Å.

@@ -1668,3 +1668,13 @@ class TestSelectionPendingIsWiredUp:
         card = src[src.index("Basins: Step 3 Vertex Targets") :]
         step4 = card.index("Basins: Step 4")
         assert "basin_selection_pending" in card[:step4]
+
+
+class TestWedgeZone0FlatFieldFallback:
+    """Surface-only arrays zero-padded in Zone 0 must fall back to density."""
+
+    def test_flat_zone0_field_falls_back_to_electron_density(self) -> None:
+        body = _body_src("_wedge_zone0_field")
+        assert "np.ptp" in body
+        assert 'resolve_zone0_field("", names)' in body
+        assert "is flat; tracing" in body

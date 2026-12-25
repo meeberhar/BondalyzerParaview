@@ -6582,13 +6582,15 @@ def run_sphere_viewer(
         Zone 0 is the full 3D volume behind the sphere -- ~15M nodes on arwen,
         ~8 s to read -- so the field is cached by (file, array) and survives
         every topology rebuild. The array is the viewer's selected field when
-        the volume carries it, else the electron density: the wedge is a
-        statement about the DENSITY's gradient, and the sphere's dropdown is a
-        surface-field selector that must not silently redirect the trace.
+        the volume carries it and it is non-constant, else the electron density:
+        many surface-condensed fields (e.g. ``V (condensed)``, ``ρ curvedness
+        (condensed)``) are zero-padded placeholders in Zone 0, so tracing them
+        would stop at step 0 on every seed.
 
         Returns:
-            ``(field, "")`` on success, ``(None, note)`` when the volume has
-            no usable array or the read failed.
+            ``(field, note)`` on success (``note`` is non-empty when a flat
+            volume array triggered a fallback to Electron Density), or
+            ``(None, note)`` when the volume has no usable array or failed.
         """
         try:
             names = runtime_zone0_names.get(session.plt_path)
@@ -6596,17 +6598,41 @@ def run_sphere_viewer(
                 names = zone0_array_names(session.plt_path)
                 runtime_zone0_names[session.plt_path] = names
             array = resolve_zone0_field(str(state.selected_field or ""), names)
-        except (FileNotFoundError, KeyError) as exc:
+        except (FileNotFoundError, KeyError, ValueError) as exc:
             return None, f"Zone 0 unavailable: {exc}"
-        key = (session.plt_path, array)
-        cached = runtime_zone0_field.get(key)
-        if cached is not None:
-            return cached, ""
+
+        def _load_cached(arr_name: str) -> GriddedField:
+            key = (session.plt_path, arr_name)
+            cached = runtime_zone0_field.get(key)
+            if cached is not None:
+                return cached
+            loaded = load_zone0_field(session.plt_path, arr_name)
+            runtime_zone0_field[key] = loaded
+            return loaded
+
         try:
-            field = load_zone0_field(session.plt_path, array)
+            field = _load_cached(array)
         except (FileNotFoundError, KeyError, ValueError) as exc:
             return None, f"Zone 0 field '{array}' failed: {exc}"
-        runtime_zone0_field[key] = field
+
+        vals = getattr(field, "values", None)
+        if vals is not None and float(np.ptp(vals)) <= 0.0:
+            # Surface-only arrays (such as "V (condensed)" or "ρ ... (condensed)")
+            # are zero-padded in Zone 0 on Pd datasets; fall back to density.
+            fallback_name = resolve_zone0_field("", names)
+            if fallback_name != array:
+                try:
+                    fb_field = _load_cached(fallback_name)
+                except (FileNotFoundError, KeyError, ValueError):
+                    fb_field = None
+                if fb_field is not None:
+                    fb_vals = getattr(fb_field, "values", None)
+                    if fb_vals is None or float(np.ptp(fb_vals)) > 0.0:
+                        return (
+                            fb_field,
+                            f"Zone 0 '{array}' is flat; tracing {fallback_name}",
+                        )
+            return None, f"Zone 0 field '{array}' is constant (no gradient)"
         return field, ""
 
     def _wedge_path_set(pin: WedgeSelection, field: GriddedField, name: str) -> PathSet:
@@ -6763,7 +6789,10 @@ def run_sphere_viewer(
         wedge_paths_actor.SetVisibility(n_paths > 0)
         wedge_term_actor.SetVisibility(n_paths > 0)
         joined = " + ".join(scene.summary() for scene in scenes)
-        state.wedge_path_status = f"{joined} | {direction} | field: {field.name}"
+        prefix = f"{note} | " if note else ""
+        state.wedge_path_status = (
+            f"{prefix}{joined} | {direction} | field: {field.name}"
+        )
 
     def _emit_wedge_surface() -> None:
         """Knit and draw the translucent wedge sheet of the pinned basin.
