@@ -44,19 +44,57 @@ Set `BONDALYZER_PLT_DIR` / `BONDALYZER_RUN_DIR` if yours are elsewhere. Tests do
 not read these files; they use the committed fixtures in `tests/fixtures/`
 (see [AGENTS.md](AGENTS.md)).
 
-#### Main Molecular & Field Viewer (`trame_viewer.py`)
-Interactive viewer for full molecular skeleton, critical points, 3D scalar fields (SCA), and GBA basin patches:
+#### Console commands
+
+`uv sync` installs three console commands into the project venv
+(`pyproject.toml` → `[project.scripts]`). Run them with `uv run <name>` from
+anywhere inside the repository, or directly via `.venv/bin/<name>` from any
+directory. Each accepts `--help` for the full option list.
+
+| Command | Source | Purpose |
+|---|---|---|
+| `trame-viewer` | `BondalyzerParaView/trame_viewer.py` | Main interactive molecule, SCA, and GBA viewer |
+| `sphere-viewer` | `gba_topology2/src/sphere_viewer.py` | Step 2 isolated atom-sphere / micro-cluster viewer |
+| `box-viewer` | `steps_ADF_to_bondalyzer/BoxViewer.py` | ADF/AMS `.run` box setup and TAPE41 atom selection |
+
+**`trame-viewer`** — main browser-based viewer for the full molecular
+skeleton, critical points, 3D scalar fields (SCA), and GBA basin patches.
+Takes a `.plt` (converted on first open, cached beside it) or a pre-converted
+`.vtm`:
 
 ```bash
-uv run trame-viewer ../Data/PLT/ethene4.plt
+uv run trame-viewer ../Data/PLT/ethene4.plt   # open a dataset at startup
+uv run trame-viewer                            # start empty, Open File from the toolbar
+uv run trame-viewer ../Data/PLT/Pd.plt -p 8081 --server   # fixed port, no browser popup
+uv run trame-viewer ../Data/PLT/Pd.plt --force-convert     # ignore cached conversions
 ```
 
-After `uv sync`, three console commands are installed in the project venv and
-work from any directory: `uv run trame-viewer`, `uv run sphere-viewer`
-(`gba_topology2/src/sphere_viewer.py`) and `uv run boxviewer`
-(`steps_ADF_to_bondalyzer/BoxViewer.py`).
+**`sphere-viewer`** — gba_topology2 Step 2: inspect the condensed field on an
+isolated atom sphere (Morse critical points, level-set isocontours). Derived
+files and parameter snapshots are written beside the `.plt`:
 
-#### Isolated Atom Sphere Condensed Field Visualizer (`stage0_sphere_view.py`)
+```bash
+uv run sphere-viewer ../Data/PLT/ethene4.plt            # lowest analysed atom
+uv run sphere-viewer ../Data/PLT/ethene4.plt --list-atoms  # show analysable atoms, exit
+uv run sphere-viewer ../Data/PLT/ethene4.plt -a 2       # isolate atom #2
+uv run sphere-viewer --params ../Data/PLT/ethene4_atom1_20261205T153350Z_params.json
+                                                        # restore a saved snapshot
+```
+
+**`box-viewer`** — two stages on the path to a Bondalyzer input file: view an
+ADF/AMS `.run` with the BoxMaker box around the `densfsetup` subset and write
+a `densf` run script; or (`--t41`) review a TAPE41 molecule/mesh and pick the
+atoms to hand to Bondalyzer. Falls back to a native VTK window when trame is
+unavailable (`--native` forces it):
+
+```bash
+uv run box-viewer ../Data/run-files/Pd.run ../Data/run-files/Pd_densfsetup
+uv run box-viewer --t41 ../Data/run-files/TAPE41    # Bondalyzer selection stage
+uv run box-viewer --native ../Data/run-files/Pd.run ../Data/run-files/Pd_densfsetup
+```
+
+#### Legacy sandbox script (`stage0_sphere_view.py`)
+
 Sandbox tool for inspecting condensed fields on isolated atomic bounding spheres with Morse critical point detection and level-set isocontours:
 
 ```bash
@@ -85,7 +123,9 @@ The application will start at: **http://localhost:8080/**
 
 | File | Purpose |
 |------|---------|
-| `BondalyzerParaView/trame_viewer.py` | Main interactive molecule, SCA, and GBA viewer |
+| `BondalyzerParaView/trame_viewer.py` | Main interactive molecule, SCA, and GBA viewer (console command: `trame-viewer`) |
+| `gba_topology2/src/sphere_viewer.py` | Step 2 atom-sphere viewer (console command: `sphere-viewer`) |
+| `steps_ADF_to_bondalyzer/BoxViewer.py` | ADF/AMS box setup & TAPE41 selection (console command: `box-viewer`) |
 | `gba_topology/stage0_sphere_view.py` | Isolated atomic sphere condensed field & topological critical point visualizer |
 | `gba_topology/topology_engine.py` | Spherical topological analysis, Morse critical points, and persistence simplification |
 | `BondalyzerParaView/plt_1d_to_vtm.py` | Convert 1D zones (molecular skeleton) to VTK MultiBlock format |
