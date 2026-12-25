@@ -10728,3 +10728,11 @@ boundary.
   `tests/test_sphere_viewer_basin_groups.py` (`TestWedgeZone0AlwaysDensity`):
   updated to assert `Electron Density` is always chosen regardless of
   `selected_field`.
+
+### [Entry 23] Consolidation: `feat/refine-aim-gate` -> `main`
+
+- **Lineage**: `main` -> `feat/refine-aim-gate` (5 commits, linear fast-forward).
+- **Delivered**:
+  - `cd46f3a`: aim angle (`bearing_deg`) and `seed_direction` / `connection_direction` on `VertexTarget`, `connection_refine` gating on `bearing_deg` with `cross_track_deg` fallback, and direction maps staged in viewer / `diagnose_params`.
+  - `033bc35`: port-aligned distance pairing in `_distance_only_targets` and 1-to-1 correspondence checks in `refinement_coverage`.
+  - `f4c99ef` & `634a910`: wedge Zone 0 `resolve_zone0_field` / `_wedge_zone0_field` updated to always trace `Electron Density` regardless of `selected_field`.
