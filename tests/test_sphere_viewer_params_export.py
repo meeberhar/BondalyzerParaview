@@ -133,6 +133,7 @@ def _make_state(**overrides: Any) -> _FakeState:
     values["connection_graph"] = {}
     values["minimum_basins"] = {}
     values["maximum_basins"] = {}
+    values["topology_validation"] = {}
     # v10: the descent drain table (basin adjacency) and its summary.
     values["min_connections_list"] = []
     values["descent_connection_stats"] = {}

@@ -1,5 +1,35 @@
 # Project Journal
 
+## Basin-boundary topology validity assessment (`topology_validator`)
+
+**Change.** New `gba_topology2/src/topology_validator.py` assesses whether the
+computed basin topology is valid, from connection-graph connectivity alone — no
+critical-point coordinates are consulted (they can be unreliable near
+catastrophe regions). Rules, per `basin_boundary.find_minimum_basins`'s
+closed-boundary law:
+
+- **V1 (endpoint membership):** every boundary arc's far endpoint must be a CP
+  of the opposite polarity (maxima for minimum basins, minima for maximum
+  ones).
+- **V2 (alternating closed cycle):** every cycle vertex — the far endpoints
+  AND the boundary saddles — carries exactly two arcs, and the bipartite
+  saddle/far walk must close after covering every arc (a single cycle;
+  disjoint cycles or dangling chains are reported).
+- **V3 (closure consistency):** consecutive cycle saddles must share a
+  descent (min side) / ascent (max side) target, and every boundary saddle
+  must carry a table arc draining into the basin centre — the same closure
+  property `find_minimum_basins` requires, re-checked against the *effective*
+  tables so stale caches are caught.
+
+**Wiring.** `sphere_viewer._ensure_minimum_basins` / `_ensure_maximum_basins`
+validate each side after (re)computing it against the same effective tables,
+publishing `state.topology_validation` (merged per-polarity verdicts + global
+`valid`) and a drawer chip `Topology: VALID/INVALID — min n/m, max n/k`;
+per-basin failure reasons print to the console. `diagnose_params.stage_minimum_basins`
+replays the same check into `ctx.topology_validation` and its summary.
+`topology_validation` joins `params_schema.PARAM_METRIC_KEYS` so snapshots
+carry the verdict. Tests: `tests/test_topology_validator.py` (11 cases).
+
 ## Console entry points for the three viewers (`uv run boxviewer|sphere-viewer|trame-viewer`)
 
 **Change.** `pyproject.toml` now declares `[project.scripts]`:

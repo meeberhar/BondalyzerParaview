@@ -218,6 +218,7 @@ from gba_topology2.src.string_aggregator import (
     is_degenerate_group,
     select_elongated_core,
 )
+from gba_topology2.src.topology_validator import validate_basin_topology
 
 __all__ = [
     "STAGES",
@@ -388,6 +389,10 @@ class RunContext:
     #: ASCENT branches climb into each maximum. Computed in the same stage from
     #: the same two tables, because that is what the viewer draws.
     maximum_basins: dict[str, Any] = field(default_factory=dict)
+    #: Basin-boundary validity report (topology_validator): per-polarity
+    #: per-basin verdicts plus a global ``valid`` flag, filled by
+    #: :func:`stage_minimum_basins` alongside the two basin caches.
+    topology_validation: dict[str, Any] = field(default_factory=dict)
     connection_graph: dict[str, list[Any]] = field(default_factory=dict)
     #: All condensed field arrays keyed by array name, populated in build_context
     #: so the integration stage can iterate every field without re-reading the
@@ -1551,6 +1556,15 @@ def stage_minimum_basins(ctx: RunContext) -> dict[str, Any]:
             ctx.basin_centers,
             descent_eff,
         )
+        # Basin-boundary validity: closed alternating cycles plus closure
+        # consistency, checked against the SAME effective tables the rings were
+        # built from (topology_validator).
+        ctx.topology_validation = validate_basin_topology(
+            ctx.minimum_basins,
+            ctx.maximum_basins,
+            ascent_eff,
+            descent_eff,
+        )
     except (ValueError, Exception) as e:
         # Topology error or malformed data; use empty dict
         ctx.minimum_basins = {}
@@ -1563,6 +1577,7 @@ def stage_minimum_basins(ctx: RunContext) -> dict[str, Any]:
 
     # Build detailed diagnostics
     summary: dict[str, Any] = {"n_minimum_basins": len(ctx.minimum_basins)}
+    summary["topology_validation"] = ctx.topology_validation
     if ctx.minimum_basins:
         summary["minima_with_boundaries"] = [
             {
