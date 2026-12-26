@@ -28,6 +28,7 @@ from gba_topology2.src.basin_vertex import summarize_vertex_targets
 from gba_topology2.src.params_schema import (
     ARC_GRADIFY_STAT_KEYS,
     PARAM_CONTEXT_STRING_KEYS,
+    PARAM_LEGACY_SCHEMA_VERSIONS,
     TRACE_CONNECTOR_STAT_KEYS,
     make_arc_gradify_stats,
     make_trace_connector_stats,
@@ -1302,3 +1303,51 @@ def test_a_v12_file_loads_with_tracing_off_and_its_metrics_absent() -> None:
     assert params["trace_connectors"] is False
     assert "trace_connector_stats" not in params["derived_metrics"]
     assert "trace_connector_stats" not in params["derived_metrics"]["connection_stats"]
+<<<<<<< HEAD
+=======
+
+
+def test_a_v19_snapshot_round_trips_through_the_loader() -> None:
+    """The raw v19 settings/input/output payload loads without manual rewriting."""
+    payload = save_params_to_dict(
+        _make_state(k_pitch=1.5),
+        plt_path="ethene4.plt",
+        atom_info=ATOM_INFO,
+        atom_num=1,
+    )
+    assert payload["schema_version"] == PARAMS_SCHEMA_VERSION
+    assert set(payload) >= {"settings", "input", "output"}
+
+    params = load_params_from_dict(json.loads(json.dumps(payload)))
+
+    assert params["k_pitch"] == pytest.approx(1.5)
+    assert params["context"]["atom_name"] == "C1"
+    assert params["derived_metrics"]["morse_counts"]["euler"] == 2
+    assert params["selection"]["selected_cp_id"] == "SAD_42"
+
+
+def test_a_v18_snapshot_still_loads_as_legacy() -> None:
+    """v18's flat params/context/derived_metrics layout is admitted as legacy."""
+    assert PARAMS_SCHEMA_VERSION == 19
+    assert 18 in PARAM_LEGACY_SCHEMA_VERSIONS
+    v19 = save_params_to_dict(
+        _make_state(k_pitch=2.5),
+        plt_path="ethene4.plt",
+        atom_info=ATOM_INFO,
+        atom_num=1,
+    )
+    v18 = normalize_payload_sections(v19)
+    v18["schema_version"] = 18
+
+    params = load_params_from_dict(json.loads(json.dumps(v18)))
+
+    assert params["k_pitch"] == pytest.approx(2.5)
+    assert params["context"]["atom_name"] == "C1"
+    assert params["derived_metrics"]["morse_counts"]["euler"] == 2
+
+
+def test_normalize_is_a_noop_for_flat_payloads() -> None:
+    """A v18 payload has no settings section, so normalization passes it through."""
+    flat = {"schema_version": 18, "params": {}, "context": {}}
+    assert normalize_payload_sections(flat) is flat
+>>>>>>> 24a4774 (fix: bump params schema to v19 with v18 legacy adapter, key memory capture off the viewed pair, fail-closed diagnose replay with --out)

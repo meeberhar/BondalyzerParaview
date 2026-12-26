@@ -2336,12 +2336,12 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
     return metrics
 
 
-def dump_results(ctx: RunContext, path: str) -> None:
-    """Write per-entity results to a JSON file for programmatic diffing.
+def dump_results_payload(ctx: RunContext) -> dict[str, Any]:
+    """Build the per-entity results dict for a finished run context.
 
-    Args:
-        ctx: Finished run context.
-        path: Destination path.
+    Returns:
+        JSON-serializable per-entity results (shared by ``--out`` single-file
+        and memory multi-entry dumps).
     """
     payload = {
         "plt_path": ctx.plt_path,
@@ -2504,6 +2504,17 @@ def dump_results(ctx: RunContext, path: str) -> None:
     # on a single consistent key path (derived_metrics.basin_integration_results)
     # rather than hunting across two different locations.
     payload["derived_metrics"] = computed_metrics(ctx)
+    return payload
+
+
+def dump_results(ctx: RunContext, path: str) -> None:
+    """Write per-entity results to a JSON file for programmatic diffing.
+
+    Args:
+        ctx: Finished run context.
+        path: Destination path.
+    """
+    payload = dump_results_payload(ctx)
     try:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
@@ -2716,8 +2727,9 @@ def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> 
     """Replay every selected entry of a viewer-memory file, one after another.
 
     Each entry goes through the same single-snapshot path (load -> build
-    context -> stages -> reproduce diff). The process exit code is 0 only
-    when every selected entry reproduces.
+    context -> stages -> reproduce diff). An entry that fails to load or run
+    counts as NOT reproducing. The process exit code is 0 only when every
+    selected entry reproduces.
     """
     try:
         selected = select_memory_entries(payload, args.entry)
@@ -2728,18 +2740,22 @@ def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> 
         print("[diag] The memory file stores no entries yet.")
         return 0
 
-    aggregate: list[tuple[int, str, list[MetricDiff]]] = []
+    aggregate: list[dict[str, Any]] = []
+    dumps: list[dict[str, Any]] = []
     for atom_number, field_value, entry in selected:
         print(
             f"\n########## memory entry: atom {atom_number}  field "
             f"{field_value!r} ##########"
         )
         entry = normalize_payload_sections(entry)
+        record: dict[str, Any] = {"atom_number": atom_number, "field": field_value}
+        aggregate.append(record)
         try:
             params = load_params_from_dict(entry)
         except (ValueError, KeyError, TypeError) as exc:
             print(f"[diag] entry load failed: {exc}")
-            aggregate.append((atom_number, field_value, []))
+            record["status"] = f"load failed: {exc}"
+            record["drift"] = []
             continue
         apply_overrides(params, args.overrides)
         ctx = build_context(
@@ -2759,23 +2775,46 @@ def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> 
             run_stages(ctx, stop_after=args.only)
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"[diag] stage run failed: {exc}")
-            aggregate.append((atom_number, field_value, []))
+            record["status"] = f"run failed: {exc}"
+            record["drift"] = []
             continue
         diffs = diff_metrics(entry.get("derived_metrics", {}), computed_metrics(ctx))
         drift = [d for d in diffs if not d.matches]
         print(f"  reproduce check: {len(diffs) - len(drift)}/{len(diffs)} match")
         for d in drift:
             print(f"  DRIFT  {d.path}: saved={d.saved!r} computed={d.computed!r}")
-        aggregate.append((atom_number, field_value, drift))
+        record["status"] = "ok" if not drift else "drift"
+        record["drift"] = [
+            {"path": d.path, "saved": d.saved, "computed": d.computed} for d in drift
+        ]
+        if args.out:
+            dump = dump_results_payload(ctx)
+            dump["memory_atom_number"] = atom_number
+            dump["memory_field"] = field_value
+            dumps.append(dump)
 
-    drifted = [item for item in aggregate if item[2]]
+    if args.out:
+        out_path = os.path.abspath(args.out)
+        try:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump({"entries": dumps, "summary": aggregate}, fh, indent=2)
+                fh.write("\n")
+        except OSError as exc:
+            print(f"[diag] results dump failed: {exc}")
+        else:
+            print(f"\n[diag] results written to: {out_path}")
+
+    not_reproduced = [item for item in aggregate if item["status"] != "ok"]
     print(
-        f"\n=== memory summary: {len(aggregate) - len(drifted)}/{len(aggregate)} "
-        "entries reproduce ==="
+        f"\n=== memory summary: {len(aggregate) - len(not_reproduced)}"
+        f"/{len(aggregate)} entries reproduce ==="
     )
-    for atom_number, field_value, _ in drifted:
-        print(f"  DRIFT  atom {atom_number} field {field_value!r}")
-    return 1 if drifted else 0
+    for item in not_reproduced:
+        print(
+            f"  {item['status'].upper()}  atom {item['atom_number']} "
+            f"field {item['field']!r}"
+        )
+    return 1 if not_reproduced else 0
 
 
 if __name__ == "__main__":

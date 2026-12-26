@@ -64,6 +64,21 @@ def test_startup_restores_memory_unless_an_explicit_snapshot_wins() -> None:
     assert "capture_memory_entry()" in startup
 
 
+def test_capture_writes_under_the_viewed_pair_not_the_live_field() -> None:
+    """trame fires @state.change AFTER the state flips, so capture must key
+    off ``memory_key`` (the pair on screen), never ``state.selected_field`` --
+    otherwise an A->B switch overwrites B's stored entry with A's settings."""
+    body = _body_src("capture_memory_entry")
+    assert "viewer_memory.put(*memory_key, entry)" in body
+    assert "viewer_memory.put(session.atom_number, state.selected_field" not in body
+
+
+def test_restore_records_the_applied_entry_as_inheritance_source() -> None:
+    """A restored entry becomes the copy source for the next first-time pair."""
+    body = _body_src("restore_memory_entry")
+    assert "memory_previous = stored" in body
+
+
 def test_save_parameters_also_flushes_the_memory() -> None:
     """An explicit snapshot save travels with the live memory entry."""
     body = _body_src("save_parameters")

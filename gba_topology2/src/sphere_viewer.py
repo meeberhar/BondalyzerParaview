@@ -4058,7 +4058,11 @@ def run_sphere_viewer(
         except (AttributeError, TypeError, ValueError) as exc:
             print(f"[sphere_viewer] Settings-memory capture skipped: {exc}")
             return
-        viewer_memory.put(session.atom_number, state.selected_field, entry)
+        # Write under ``memory_key`` -- the pair that is ON SCREEN -- not the
+        # live state's field: trame fires @state.change AFTER the state has
+        # flipped to the new field, so reading state.selected_field here would
+        # overwrite the incoming pair with the outgoing pair's settings.
+        viewer_memory.put(*memory_key, entry)
         memory_previous = entry
 
     def flush_viewer_memory() -> None:
@@ -4099,7 +4103,7 @@ def run_sphere_viewer(
             True when an entry was applied (the pipeline was rebuilt by
             :func:`apply_restore_plan`), False when the live state stands.
         """
-        nonlocal memory_key
+        nonlocal memory_key, memory_previous
         memory_key = (session.atom_number, str(state.selected_field))
         stored = viewer_memory.get(*memory_key)
         if stored is None:
@@ -4121,6 +4125,9 @@ def run_sphere_viewer(
             source_path=viewer_memory.path,
         )
         apply_restore_plan(plan)
+        # The applied entry becomes the inheritance source for the next
+        # first-time pair, so a B -> C switch copies B's restored settings.
+        memory_previous = stored
         return True
 
     def update_topology() -> None:
