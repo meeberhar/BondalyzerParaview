@@ -5,7 +5,12 @@ Parameters") and read it back ("Load Parameters"). This module owns the
 *format* of that snapshot, so the viewer, the headless diagnostic runner and
 the tests all agree on one definition instead of three copies.
 
-The snapshot has five top-level sections:
+The snapshot's top-level sections are grouped by provenance since v19:
+``settings`` (the editable controls, the selection ids and the camera),
+``input`` (what was read from the source file) and ``output`` (the values the
+pipeline computed). :func:`normalize_payload_sections` maps a v19 payload
+back onto the v18 section names below so the viewer restore path,
+``params_loader`` and ``diagnose_params.py`` all see one definition.
 
 ``schema_version``
     Bumped on any breaking change to the layout below, so a stale file is
@@ -63,6 +68,7 @@ __all__ = [
     "make_arc_gradify_stats",
     "make_ridge_probe_stats",
     "make_trace_connector_stats",
+    "normalize_payload_sections",
     "save_params_to_dict",
     "snapshot_timestamp",
     "timestamp_slug",
@@ -1101,15 +1107,8 @@ def save_params_to_dict(
         ),
     }
 
-    payload: dict[str, Any] = {
-        "schema_version": PARAMS_SCHEMA_VERSION,
-        "tool": "gba_topology2.sphere_viewer",
-        "timestamp_utc": (
-            snapshot_timestamp() if timestamp is None else timestamp
-        ).isoformat(),
+    settings: dict[str, Any] = {
         "params": {"bools": bools, "floats": floats, "strings": strings},
-        "context": context,
-        "derived_metrics": metrics,
         "selection": selection,
     }
     if camera is not None:
@@ -1117,8 +1116,51 @@ def save_params_to_dict(
             raise ValueError(
                 "A camera snapshot requires the nucleus it was captured around"
             )
-        payload[PARAM_CAMERA_SECTION] = camera_section_to_dict(camera, camera_center)
+        settings[PARAM_CAMERA_SECTION] = camera_section_to_dict(camera, camera_center)
+    payload: dict[str, Any] = {
+        "schema_version": PARAMS_SCHEMA_VERSION,
+        "tool": "gba_topology2.sphere_viewer",
+        "timestamp_utc": (
+            snapshot_timestamp() if timestamp is None else timestamp
+        ).isoformat(),
+        "settings": settings,
+        "input": context,
+        "output": metrics,
+    }
     return payload
+
+
+def normalize_payload_sections(payload: dict[str, Any]) -> dict[str, Any]:
+    """Map a v19 ``settings``/``input``/``output`` payload onto v18 sections.
+
+    A v18 (or older) payload is returned unchanged. A v19 payload is rewritten
+    onto the flat section names every downstream consumer reads --
+    ``params``/``context``/``derived_metrics``/``selection``/``camera`` --
+    so the viewer restore path, :mod:`params_loader` and
+    ``diagnose_params.py`` see one shape regardless of the file version.
+
+    Args:
+        payload: Dict loaded from a params snapshot or a viewer-memory entry.
+
+    Returns:
+        The payload with v18 section names (a new dict when the input was
+        v19-shaped, the same object otherwise).
+    """
+    settings = payload.get("settings")
+    if not isinstance(settings, dict):
+        return payload
+    normalized: dict[str, Any] = {
+        "schema_version": payload.get("schema_version"),
+        "tool": payload.get("tool"),
+        "timestamp_utc": payload.get("timestamp_utc"),
+        "params": settings.get("params", {}),
+        "context": payload.get("input", {}),
+        "derived_metrics": payload.get("output", {}),
+        "selection": settings.get("selection", {}),
+    }
+    if PARAM_CAMERA_SECTION in settings:
+        normalized[PARAM_CAMERA_SECTION] = settings[PARAM_CAMERA_SECTION]
+    return normalized
 
 
 def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1134,7 +1176,8 @@ def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
 
     Args:
         payload: Dict loaded from a file written by ``save_params_to_dict``
-            (e.g. ``json.load(f)``).
+            (e.g. ``json.load(f)``). v19 ``settings``/``input``/``output``
+            layouts are normalized first via :func:`normalize_payload_sections`.
 
     Returns:
         Dict with the flat control params, plus "context",
@@ -1146,6 +1189,7 @@ def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
         KeyError: If any required control key is absent at the current version.
         TypeError: If any value has the wrong type.
     """
+    payload = normalize_payload_sections(payload)
     version = payload.get("schema_version")
     strict = version == PARAMS_SCHEMA_VERSION
     if not strict and version not in PARAM_LEGACY_SCHEMA_VERSIONS:

@@ -31,6 +31,7 @@ from gba_topology2.src.params_schema import (
     TRACE_CONNECTOR_STAT_KEYS,
     make_arc_gradify_stats,
     make_trace_connector_stats,
+    normalize_payload_sections,
     timestamp_slug,
 )
 from gba_topology2.src.sphere_viewer import (
@@ -174,12 +175,22 @@ def _make_state(**overrides: Any) -> _FakeState:
 
 
 def _export(**overrides: Any) -> dict[str, Any]:
-    """Snapshot a fake state with the standard atom context."""
-    return save_params_to_dict(
-        _make_state(**overrides),
-        plt_path="ethene4.plt",
-        atom_info=ATOM_INFO,
-        atom_num=1,
+    """Snapshot a fake state with the standard atom context.
+
+    Returns the v18-shaped view (``params``/``context``/``derived_metrics``/
+    ``selection``) of the v19 payload via ``normalize_payload_sections``, so
+    tests that mutate a snapshot to simulate older schema versions keep one
+    section layout. The v19 ``settings``/``input``/``output`` layout itself is
+    asserted against the raw payload in
+    :func:`test_export_records_context_metrics_and_selection`.
+    """
+    return normalize_payload_sections(
+        save_params_to_dict(
+            _make_state(**overrides),
+            plt_path="ethene4.plt",
+            atom_info=ATOM_INFO,
+            atom_num=1,
+        )
     )
 
 
@@ -242,25 +253,30 @@ def test_export_is_json_serializable_and_round_trips() -> None:
 
 
 def test_export_records_context_metrics_and_selection() -> None:
-    """Context, derived metrics and selection ids are captured verbatim."""
-    payload = _export()
+    """The v19 layout groups the snapshot by provenance: settings/input/output."""
+    payload = save_params_to_dict(
+        _make_state(),
+        plt_path="ethene4.plt",
+        atom_info=ATOM_INFO,
+        atom_num=1,
+    )
 
     assert payload["schema_version"] == PARAMS_SCHEMA_VERSION
     assert payload["tool"] == "gba_topology2.sphere_viewer"
     assert payload["timestamp_utc"].endswith("+00:00")
 
-    ctx = payload["context"]
+    ctx = payload["input"]
     assert ctx["plt_path"].endswith("ethene4.plt")
     assert pathlib.Path(ctx["plt_path"]).is_absolute()
     assert ctx["atom_number"] == 1
     assert ctx["atom_name"] == "C1"
     assert ctx["field_items"][0]["value"] == "Electron Density (condensed)"
 
-    metrics = payload["derived_metrics"]
+    metrics = payload["output"]
     assert set(metrics) == set(sv.PARAM_METRIC_KEYS)
     assert metrics["morse_counts"]["euler"] == 2
 
-    sel = payload["selection"]
+    sel = payload["settings"]["selection"]
     assert sel["selected_cp_id"] == "SAD_42"
     assert sel["selected_cluster_id"] == "MC3"
     assert sel["selected_catastrophe_id"] is None
@@ -275,7 +291,7 @@ def test_export_deep_copies_metrics() -> None:
     )
     state.morse_counts["euler"] = 999
 
-    assert payload["derived_metrics"]["morse_counts"]["euler"] == 2
+    assert payload["output"]["morse_counts"]["euler"] == 2
 
 
 def test_export_missing_control_key_raises() -> None:
@@ -1228,3 +1244,46 @@ def test_a_v12_file_loads_with_tracing_off_and_its_metrics_absent() -> None:
     assert params["trace_connectors"] is False
     assert "trace_connector_stats" not in params["derived_metrics"]
     assert "trace_connector_stats" not in params["derived_metrics"]["connection_stats"]
+
+
+def test_a_v19_snapshot_round_trips_through_the_loader() -> None:
+    """The raw v19 settings/input/output payload loads without manual rewriting."""
+    payload = save_params_to_dict(
+        _make_state(k_pitch=1.5),
+        plt_path="ethene4.plt",
+        atom_info=ATOM_INFO,
+        atom_num=1,
+    )
+    assert payload["schema_version"] == PARAMS_SCHEMA_VERSION
+    assert set(payload) >= {"settings", "input", "output"}
+
+    params = load_params_from_dict(json.loads(json.dumps(payload)))
+
+    assert params["k_pitch"] == pytest.approx(1.5)
+    assert params["context"]["atom_name"] == "C1"
+    assert params["derived_metrics"]["morse_counts"]["euler"] == 2
+    assert params["selection"]["selected_cp_id"] == "SAD_42"
+
+
+def test_a_v18_snapshot_still_loads_as_legacy() -> None:
+    """v18's flat params/context/derived_metrics layout is admitted as legacy."""
+    v19 = save_params_to_dict(
+        _make_state(k_pitch=2.5),
+        plt_path="ethene4.plt",
+        atom_info=ATOM_INFO,
+        atom_num=1,
+    )
+    v18 = normalize_payload_sections(v19)
+    v18["schema_version"] = 18
+
+    params = load_params_from_dict(json.loads(json.dumps(v18)))
+
+    assert params["k_pitch"] == pytest.approx(2.5)
+    assert params["context"]["atom_name"] == "C1"
+    assert params["derived_metrics"]["morse_counts"]["euler"] == 2
+
+
+def test_normalize_is_a_noop_for_flat_payloads() -> None:
+    """A v18 payload has no settings section, so normalization passes it through."""
+    flat = {"schema_version": 18, "params": {}, "context": {}}
+    assert normalize_payload_sections(flat) is flat

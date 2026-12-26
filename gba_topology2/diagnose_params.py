@@ -163,6 +163,7 @@ from gba_topology2.src.morse_detector import (
     MorseDetectionResult,
     compute_discrete_morse_cps,
 )
+from gba_topology2.src.params_schema import normalize_payload_sections
 from gba_topology2.src.point_locator import make_kdtree_nearest_finder
 from gba_topology2.src.polarity_detector import (
     classify_cluster_polarity,
@@ -2380,6 +2381,7 @@ def main() -> int:
 
     with open(args.params_json, encoding="utf-8") as fh:
         payload = json.load(fh)
+    payload = normalize_payload_sections(payload)
     params = load_params_from_dict(payload)
     apply_overrides(params, args.overrides)
 

@@ -130,8 +130,8 @@ def test_export_includes_the_camera_section() -> None:
     """A camera snapshot is written to the optional "camera" section."""
     payload = _export(camera=CAMERA, camera_center=CENTER)
 
-    assert "camera" in payload
-    section = payload["camera"]
+    assert "camera" in payload["settings"]
+    section = payload["settings"]["camera"]
     assert section["position"] == pytest.approx([4.0, 5.0, 6.0])
     assert section["focal_point"] == pytest.approx([1.0, 2.0, 3.0])
     assert section["view_up"] == pytest.approx([0.0, 0.0, 1.0])
@@ -144,7 +144,7 @@ def test_export_records_the_reference_nucleus() -> None:
     """The camera section remembers which atom it was captured around."""
     payload = _export(camera=CAMERA, camera_center=CENTER)
 
-    assert payload["camera"]["atom_center"] == pytest.approx(list(CENTER))
+    assert payload["settings"]["camera"]["atom_center"] == pytest.approx(list(CENTER))
 
 
 def test_export_without_a_camera_omits_the_section() -> None:
@@ -165,7 +165,9 @@ def test_exported_payload_is_json_serializable() -> None:
     payload = _export(camera=CAMERA, camera_center=CENTER)
 
     text = json.dumps(payload)
-    assert json.loads(text)["camera"]["parallel_scale"] == pytest.approx(1.25)
+    assert json.loads(text)["settings"]["camera"]["parallel_scale"] == pytest.approx(
+        1.25
+    )
 
 
 # ---------------------------------------------------------------------------
