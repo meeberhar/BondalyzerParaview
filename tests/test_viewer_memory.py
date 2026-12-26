@@ -83,8 +83,9 @@ def test_viewer_memory_class_get_put_save(tmp_path: pathlib.Path) -> None:
     memory.save()
 
     reloaded = ViewerMemory(str(plt))
-    assert reloaded.get(1, "ELF") is not None
-    assert reloaded.get(1, "ELF")["settings"]["params"]["floats"]["k_pitch"] == 7.0
+    stored_elf = reloaded.get(1, "ELF")
+    assert stored_elf is not None
+    assert stored_elf["settings"]["params"]["floats"]["k_pitch"] == 7.0
     assert reloaded.get(2, "ELF") is None
 
 

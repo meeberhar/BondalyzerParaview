@@ -37,7 +37,10 @@ from gba_topology2.diagnose_params import (
     diff_leaf,
     diff_metrics,
     dump_results,
+    is_memory_payload,
+    parse_entry_selector,
     run_stages,
+    select_memory_entries,
     stage_connect,
     stage_minimum_basins,
     stage_probe,
@@ -1129,3 +1132,50 @@ class TestRefineStage:
         )
         # JSON-safe: no numpy scalars, no tuples that would become lists on reload.
         json.dumps(payload)
+
+
+# ---------------------------------------------------------------------------
+# Viewer-memory (multi-entry) replay
+# ---------------------------------------------------------------------------
+
+
+def test_is_memory_payload_distinguishes_memory_from_snapshot() -> None:
+    """A memory file routes to multi-entry replay; a snapshot does not."""
+    assert is_memory_payload(
+        {"tool": "gba_topology2.viewer_memory", "schema_version": 1, "entries": {}}
+    )
+    assert not is_memory_payload({"schema_version": 19, "settings": {"params": {}}})
+
+
+def test_parse_entry_selector_forms() -> None:
+    """``ATOM`` selects the atom's fields; ``ATOM:FIELD`` one exact pair."""
+    assert parse_entry_selector("7") == (7, None)
+    assert parse_entry_selector("7:Electron Density (condensed)") == (
+        7,
+        "Electron Density (condensed)",
+    )
+    with pytest.raises(ValueError):
+        parse_entry_selector("not-an-atom")
+
+
+def test_select_memory_entries_default_and_filtered() -> None:
+    """No selectors replays every entry sorted; selectors filter exactly."""
+    payload = {
+        "tool": "gba_topology2.viewer_memory",
+        "entries": {
+            "9": {"LOCPOT": {"settings": {}}, "Electron Density (condensed)": {"b": 1}},
+            "1": {"LOCPOT": {"a": 1}},
+        },
+    }
+    everything = select_memory_entries(payload, [])
+    assert [(a, f) for a, f, _ in everything] == [
+        (1, "LOCPOT"),
+        (9, "Electron Density (condensed)"),
+        (9, "LOCPOT"),
+    ]
+    one_atom = select_memory_entries(payload, ["9"])
+    assert len(one_atom) == 2
+    exact = select_memory_entries(payload, ["9:LOCPOT"])
+    assert exact == [(9, "LOCPOT", {"settings": {}})]
+    with pytest.raises(ValueError):
+        select_memory_entries(payload, ["9:Missing Field"])
