@@ -10242,13 +10242,15 @@ Startup without `--params` restores the launch pair from memory.
 
 **Schema v19.** `save_params_to_dict` nests the payload into three sections —
 `input` (run context + mesh/geometry descriptors, copied from the live
-session), `settings.params` (the full control dict; `selection` folds in as a
-settings sub-section) and `output` (the derived metrics) — plus the top-level
-`camera`. `PARAMS_SCHEMA_VERSION` is 19 and v18 joins
+session), `settings.params` (the full control dict; `selection` and `camera`
+fold in as settings sub-sections) and `output` (the derived metrics).
+`PARAMS_SCHEMA_VERSION` is 19 and v18 joins
 `PARAM_LEGACY_SCHEMA_VERSIONS`: `params_schema.normalize_payload_sections`
-folds a v18 and earlier flat payload back into the v19 shape on load, so every
-old snapshot stays loadable; `diagnose_params.py` normalizes on read, so its
-flat `payload["derived_metrics"]` diff works unchanged.
+maps a v19 payload back onto the flat v18 section names
+(`params`/`context`/`derived_metrics`/`selection`/`camera`) at read time, so
+the viewer restore path, `params_loader` and older files all see one shape;
+`diagnose_params.py` normalizes on read, so its flat
+`payload["derived_metrics"]` diff works unchanged.
 
 **Memory module.** `src/viewer_memory.py` is pure and headless:
 `ViewerMemory(plt_path)` lazily loads, keys entries `(int atom, str field)`,

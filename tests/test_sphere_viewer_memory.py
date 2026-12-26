@@ -73,6 +73,20 @@ def test_capture_writes_under_the_viewed_pair_not_the_live_field() -> None:
     assert "viewer_memory.put(session.atom_number, state.selected_field" not in body
 
 
+def test_capture_and_restore_pin_selected_field_to_the_memory_key() -> None:
+    """The entry records (and restores) the FIELD IT BELONGS TO, not the live
+    dropdown value -- trame has already flipped state.selected_field when the
+    switch watcher fires, so both sides must override with ``memory_key[1]``.
+    """
+    capture = _body_src("capture_memory_entry")
+    restore = _body_src("restore_memory_entry")
+    assert (
+        'entry["settings"]["params"]["strings"]["selected_field"] = memory_key[1]'
+        in capture
+    )
+    assert 'params["selected_field"] = memory_key[1]' in restore
+
+
 def test_restore_records_the_applied_entry_as_inheritance_source() -> None:
     """A restored entry becomes the copy source for the next first-time pair."""
     body = _body_src("restore_memory_entry")
