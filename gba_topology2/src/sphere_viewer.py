@@ -4062,6 +4062,10 @@ def run_sphere_viewer(
         # live state's field: trame fires @state.change AFTER the state has
         # flipped to the new field, so reading state.selected_field here would
         # overwrite the incoming pair with the outgoing pair's settings.
+        # The live state's selected_field has ALREADY flipped to the incoming
+        # field; the entry belongs to the pair being left, so pin it there.
+        # Without this, restoring the entry would switch to the wrong field.
+        entry["settings"]["params"]["strings"]["selected_field"] = memory_key[1]
         viewer_memory.put(*memory_key, entry)
         memory_previous = entry
 
@@ -4118,6 +4122,9 @@ def run_sphere_viewer(
         except (ValueError, KeyError, TypeError) as exc:
             print(f"[sphere_viewer] Settings-memory entry ignored: {exc}")
             return False
+        # The entry's recorded field may predate a capture-time flip; the
+        # memory key is the authority on which field this entry belongs to.
+        params["selected_field"] = memory_key[1]
         plan = resolve_restore_plan(
             params,
             current_plt_path=session.plt_path,

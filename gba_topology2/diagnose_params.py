@@ -2758,16 +2758,22 @@ def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> 
             record["drift"] = []
             continue
         apply_overrides(params, args.overrides)
-        ctx = build_context(
-            params,
-            plt_path=args.plt,
-            atom_num=args.atom,
-            # The memory key's field is the entry's own field: use it as the
-            # fallback so an entry saved before a field was chosen still
-            # replays the pair it belongs to.
-            field_name=args.field or field_value,
-            selection=entry.get("selection"),
-        )
+        try:
+            ctx = build_context(
+                params,
+                plt_path=args.plt,
+                atom_num=args.atom,
+                # The memory key's field is the entry's own field: use it as
+                # the fallback so an entry saved before a field was chosen
+                # still replays the pair it belongs to.
+                field_name=args.field or field_value,
+                selection=entry.get("selection"),
+            )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"[diag] context build failed: {exc}")
+            record["status"] = f"context failed: {exc}"
+            record["drift"] = []
+            continue
         ctx.probe_all = bool(args.probe_all)
         if not args.quiet:
             print(f"[diag] {ctx.plt_path}  atom={ctx.atom_num}  field={ctx.field_name}")
