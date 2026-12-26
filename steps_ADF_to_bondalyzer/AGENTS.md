@@ -111,7 +111,7 @@ reserved in the repository. Here that means:
 4. **Frame vectors are normalised, never re-orthogonalised** (in `boxmaker`).
    Gram-Schmidt would silently build a box whose axes are not the ones the user
    typed; a non-orthogonal triple is a hard error reporting the deviation, with
-   `orthotol` (default `1e-8`) as the escape hatch for hand-typed vectors.
+   `orthotol` (default `1e-4`) as the escape hatch for hand-typed vectors.
 5. **Comment characters differ by file.** `densfsetup`: `#` and `;` only — `!` is
    the atom-list **exclusion** marker and must survive parsing. `.run`: `!` *is*
    AMS's comment marker.

@@ -57,7 +57,11 @@ __all__ = [
 ]
 
 #: Default tolerance for the mutual-orthogonality test on the frame vectors.
-DEFAULT_ORTHOTOL: Final[float] = 1e-8
+#: 1e-4 accepts hand-typed triples (e.g. a (1,1,1)-family frame typed to six
+#: decimals, dot product ~5e-7) while still refusing genuinely skewed frames:
+#: a 1e-4 dot product is a 0.0057 deg tilt, ~1e-3 A of corner displacement
+#: over a 10 A edge.
+DEFAULT_ORTHOTOL: Final[float] = 1e-4
 
 #: Relative tolerance below which a vector norm counts as zero.
 _ZERO_NORM: Final[float] = 1e-12

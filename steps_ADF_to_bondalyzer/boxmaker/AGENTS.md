@@ -52,7 +52,7 @@ installed distribution.
   in a `densfsetup` atom list. `densfsetup` comments are `#` and `;` only.
 - `densfsetup` keys are case-insensitive, order-free, and `atom list` / `atomlist`
   / `atom-list` are the same key. Required: `atom list`, `v1`, `v2`, `v3`.
-  Optional: `pad` (default 1.0 Å), `output`, `orthotol` (default 1e-8).
+  Optional: `pad` (default 1.0 Å), `output`, `orthotol` (default 1e-4).
 
 ---
 

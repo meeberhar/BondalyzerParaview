@@ -1060,3 +1060,34 @@ identity changes, zero streamed ids outside the live scene.
 7 skipped (baseline 286 + 9 new). `ruff format`/`check` clean on the tree
 (the one pre-existing `I001` in `test_bonds.py` left alone); `mypy` clean on
 `boxmaker`, `boxviewer`, `tests`.
+
+## 2026-12-26 — Orthogonality default relaxed from 1e-8 to 1e-4
+
+**Symptom.** `BoxViewer.py ~/.../CH3X/CH3I.run densftest.text` refused to start:
+`v1 and v2 are not orthogonal: |u.u| = 4.6625e-07 (deviation 2.67142e-05 deg
+from 90 deg) exceeds tolerance 1e-08`.
+
+**Facts.** The `.run` was fine; the failure is in `make_frame`, which sees only
+the setup-file vectors. `densftest.text` carries the (1,1,1)-family frame typed
+to six decimals (`0.788675 -0.211325 -0.57735`, exact values
+`0.7886751346 -0.2113248654 -0.5773502692`), giving v1·v2 = −4.66e−07 — a
+transcription artifact 47× over the 1e-8 default. A 2.7e−05 deg tilt displaces
+a box corner by ~5e−6 A over a 10 A edge: scientifically nil.
+
+**Decision.** Raise `DEFAULT_ORTHOTOL` to **1e-4** in `box.py` and `setupfile.py`
+(kept in sync), per the developer: "tolerances of 10^-4 should be more than
+adequate." 1e-4 = a 0.0057 deg tilt, ~1e−3 A corner displacement over a 10 A
+edge — still refuses genuinely skewed frames (the 45-deg and 1e-3-skew tests
+keep passing). The per-file `orthotol` key remains the escape hatch for
+anything looser; the never-re-orthogonalise rule (AGENTS.md invariant 4) is
+unchanged. Docs quoting `1e-8` updated: `setupfile.py` docstring,
+`boxmaker/README.md`, `boxmaker/AGENTS.md`, `AGENTS.md` invariant 4.
+
+**Verification.** `test_default_orthotol_is_tight` (asserted `== 1e-8`) replaced
+by `test_default_orthotol_accepts_hand_typed_triples` (builds the exact
+six-decimal frame above) and `test_default_orthotol_still_refuses_skewed_frames`
+(1e-3 skew refused). Gates: `pytest steps_ADF_to_bondalyzer/tests -q` ->
+296 passed, 7 skipped (baseline 295 + 1 net new); `ruff format` clean;
+`ruff check` shows only the pre-existing `I001` in `test_bonds.py`; `mypy`
+clean. End-to-end: `BoxMaker.py CH3I.run densftest.text` now exits 0, frame
+reports `max |u_i.u_j| = 0.00000047`, right-handed, box 6.272 A per edge.

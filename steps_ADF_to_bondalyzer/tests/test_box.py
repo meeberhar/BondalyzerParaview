@@ -94,9 +94,24 @@ def test_make_frame_tolerance_is_configurable() -> None:
         make_frame((1, 0, 0), (skewed, 1, 0), (0, 0, 1), orthotol=1e-9)
 
 
-def test_default_orthotol_is_tight() -> None:
-    """The shipped default tolerance is the documented 1e-8."""
-    assert DEFAULT_ORTHOTOL == 1e-8
+def test_default_orthotol_accepts_hand_typed_triples() -> None:
+    """The shipped default is 1e-4: hand-typed vectors must pass.
+
+    A (1,1,1)-family frame typed to six decimals has off-diagonal dot
+    products near 5e-7; the old 1e-8 default refused it.
+    """
+    assert DEFAULT_ORTHOTOL == 1e-4
+    v1 = (0.788675, -0.211325, -0.57735)
+    v2 = (-0.211325, 0.788675, -0.57735)
+    v3 = (0.57735, 0.57735, 0.57735)
+    frame = make_frame(v1, v2, v3)
+    assert frame.max_offdiag_dot < DEFAULT_ORTHOTOL
+
+
+def test_default_orthotol_still_refuses_skewed_frames() -> None:
+    """Loosening the default to 1e-4 must not admit real skew."""
+    with pytest.raises(BoxGeometryError, match="not orthogonal"):
+        make_frame((1.0, 0.0, 0.0), (1e-3, 1.0, 0.0), (0.0, 0.0, 1.0))
 
 
 def test_frame_handedness() -> None:

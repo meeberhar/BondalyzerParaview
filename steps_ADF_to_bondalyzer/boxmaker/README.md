@@ -47,7 +47,7 @@ v2 = 0 1 0                       # required
 v3 = 0 0 1                       # required
 pad = 1.0                        # optional, default 1.0 angstrom
 # output = ./mybox.grid          # optional
-# orthotol = 1e-8                # optional, frame orthogonality tolerance
+# orthotol = 1e-4                # optional, frame orthogonality tolerance
 ```
 
 Unknown keys, duplicate keys, missing required keys, and unparseable values are

@@ -16,7 +16,7 @@ for exclusions.
 
 Required keys: ``atom list``, ``v1``, ``v2``, ``v3``.  Optional keys: ``pad``
 (default 1.0 Angstrom), ``output`` (box file path), ``orthotol`` (orthogonality
-tolerance, default 1e-8).
+tolerance, default 1e-4).
 """
 
 from __future__ import annotations
@@ -42,7 +42,8 @@ __all__ = [
 DEFAULT_PAD: Final[float] = 1.0
 
 #: Default tolerance for the mutual-orthogonality check on ``v1, v2, v3``.
-DEFAULT_ORTHOTOL: Final[float] = 1e-8
+#: Kept in sync with :data:`boxmaker.box.DEFAULT_ORTHOTOL`.
+DEFAULT_ORTHOTOL: Final[float] = 1e-4
 
 #: Separator between a key and its value.
 _ASSIGNMENT: Final[str] = "="
