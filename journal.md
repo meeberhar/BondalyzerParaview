@@ -27,3 +27,31 @@ namespace dirs) and the console scripts in `.venv/bin`. Verified
   `steps_ADF_to_bondalyzer/tests/test_densf_run.py` fail at branch baseline
   (TDD tests referencing unimplemented names) — verified identical before and
   after this change via `git stash`.
+
+## Green suite again: stale basin-group tests, uncommitted densf template, uv cache (test/fix-tests)
+
+**Change.** Three fixes, suite back to `2232 passed, 12 skipped, 0 failed`:
+
+1. `tests/test_sphere_viewer_basin_groups.py` — the `TestSelectionScopedSwitches`,
+   `TestBasinSelectionPendingPredicate` and `TestSelectionPendingIsWiredUp` classes
+   referenced `SELECTION_SCOPED_SWITCHES`, `selection_scoped_pending`,
+   `selection_pending_message` and `basin_selection_pending` without importing them
+   (the functions exist in `gba_topology2/src/sphere_viewer.py`); imports added.
+   The two literal-text source guards in `TestSelectionPendingIsWiredUp` were
+   rewritten as anchored window checks because the drawer now emits the per-polarity
+   panels from `for _pol in ...` loops, so no literal
+   `basin_selection_pending['minimum']` exists in the source text.
+2. `steps_ADF_to_bondalyzer/tests/test_densf_run.py` — no longer reads
+   `Examp_Densf.run`, an operator-supplied ADF deck that was never committed
+   (AGENTS.md fixtures rule); all grid-writing tests build a synthetic 12-line
+   template in `tmp_path` instead.
+3. uv cache — the default `~/.cache/uv/sdists-v9` is TCC write-protected in this
+   agent shell (`EPERM` on uv's startup marker, on `rm`, and on the whole home
+   dir), so every `uv run` failed. Session workaround:
+   `UV_CACHE_DIR=$PWD/.uv-cache` (uv self-ignores the dir). For a permanent fix,
+   add `export UV_CACHE_DIR="$HOME/Library/Caches/uv"` to `~/.zshrc` from a
+   Terminal that has write access to the home directory.
+
+**Caveats.** `boxviewer`'s runtime "generate densf run" feature still requires the
+operator to place `Examp_Densf.run` in `steps_ADF_to_bondalyzer/` (unchanged
+behaviour, now only tested synthetically).
