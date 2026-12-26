@@ -10244,10 +10244,11 @@ Startup without `--params` restores the launch pair from memory.
 `input` (run context + mesh/geometry descriptors, copied from the live
 session), `settings.params` (the full control dict; `selection` folds in as a
 settings sub-section) and `output` (the derived metrics) — plus the top-level
-`camera`. `params_loader.normalize_payload_sections` folds v18 and earlier flat
-payloads back into the v19 shape on load, so every old snapshot stays
-loadable; `diagnose_params.py` normalizes on read, so its flat
-`payload["derived_metrics"]` diff works unchanged.
+`camera`. `PARAMS_SCHEMA_VERSION` is 19 and v18 joins
+`PARAM_LEGACY_SCHEMA_VERSIONS`: `params_schema.normalize_payload_sections`
+folds a v18 and earlier flat payload back into the v19 shape on load, so every
+old snapshot stays loadable; `diagnose_params.py` normalizes on read, so its
+flat `payload["derived_metrics"]` diff works unchanged.
 
 **Memory module.** `src/viewer_memory.py` is pure and headless:
 `ViewerMemory(plt_path)` lazily loads, keys entries `(int atom, str field)`,
@@ -10268,5 +10269,6 @@ reproduce.
 
 tests: `tests/test_viewer_memory.py` (pure module),
 `tests/test_sphere_viewer_memory.py` (wiring + inheritance contract), extended
-`tests/test_params_schema.py` / `test_params_loader.py` (v19 sections, v18
-backward fold) and `tests/test_diagnose_params.py` (selector helpers).
+`tests/test_params_loader.py` / `test_sphere_viewer_params_export.py` (v19
+sections, v18 backward fold) and `tests/test_diagnose_params.py` (selector
+helpers).

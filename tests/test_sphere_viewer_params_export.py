@@ -28,6 +28,7 @@ from gba_topology2.src.basin_vertex import summarize_vertex_targets
 from gba_topology2.src.params_schema import (
     ARC_GRADIFY_STAT_KEYS,
     PARAM_CONTEXT_STRING_KEYS,
+    PARAM_LEGACY_SCHEMA_VERSIONS,
     TRACE_CONNECTOR_STAT_KEYS,
     make_arc_gradify_stats,
     make_trace_connector_stats,
@@ -1267,6 +1268,8 @@ def test_a_v19_snapshot_round_trips_through_the_loader() -> None:
 
 def test_a_v18_snapshot_still_loads_as_legacy() -> None:
     """v18's flat params/context/derived_metrics layout is admitted as legacy."""
+    assert PARAMS_SCHEMA_VERSION == 19
+    assert 18 in PARAM_LEGACY_SCHEMA_VERSIONS
     v19 = save_params_to_dict(
         _make_state(k_pitch=2.5),
         plt_path="ethene4.plt",

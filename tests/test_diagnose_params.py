@@ -39,6 +39,7 @@ from gba_topology2.diagnose_params import (
     dump_results,
     is_memory_payload,
     parse_entry_selector,
+    replay_memory_entries,
     run_stages,
     select_memory_entries,
     stage_connect,
@@ -1179,3 +1180,25 @@ def test_select_memory_entries_default_and_filtered() -> None:
     assert exact == [(9, "LOCPOT", {"settings": {}})]
     with pytest.raises(ValueError):
         select_memory_entries(payload, ["9:Missing Field"])
+
+
+def test_replay_memory_entries_failing_entry_is_not_a_reproduce() -> None:
+    """An entry that fails to load counts as NOT reproducing (exit code 1)."""
+    import argparse
+
+    payload = {
+        "tool": "gba_topology2.viewer_memory",
+        "entries": {"1": {"LOCPOT": {"not": "a valid entry"}}},
+    }
+    args = argparse.Namespace(
+        entry=[],
+        overrides=[],
+        plt=None,
+        atom=None,
+        field=None,
+        only="geometry",
+        probe_all=False,
+        quiet=True,
+        out=None,
+    )
+    assert replay_memory_entries(payload, args) == 1

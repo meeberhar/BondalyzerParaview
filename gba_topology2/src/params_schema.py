@@ -445,14 +445,21 @@ DEFAULT_UI_STATE: dict[str, Any] = {
 # The overlay's geometry is deliberately NOT part of the snapshot -- it is a
 # separate artifact with its own schema version, and a params file that copied
 # ring coordinates would let one boundary have two sources of truth.
-PARAMS_SCHEMA_VERSION = 18
+#
+# Version 19 nests the payload into ``settings`` / ``input`` / ``output``
+# sections (controls + selection, run context + mesh descriptors, derived
+# metrics) so a per-atom/per-field viewer-memory entry reads as one coherent
+# record. v18 is admitted as legacy: ``normalize_payload_sections`` folds a
+# flat v18 payload into the v19 section names on load, so every old snapshot
+# stays restorable and diagnosable.
+PARAMS_SCHEMA_VERSION = 19
 
 # Older schema versions that still load, with absent controls defaulted. A
 # snapshot is a record of what was ON SCREEN, so refusing to read a file written
 # before a control was invented destroys the evidence. The current version stays
 # strict: a truncated CURRENT file is a bug to surface, not a gap to paper over.
 PARAM_LEGACY_SCHEMA_VERSIONS: frozenset[int] = frozenset(
-    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}
 )
 
 # Every editable control, in DEFAULT_UI_STATE's canonical order.
