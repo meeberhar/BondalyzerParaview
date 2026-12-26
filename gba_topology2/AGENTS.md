@@ -84,6 +84,19 @@ describes, and `uv run python gba_topology2/src/sphere_viewer.py <file>.plt
 viewer back into a known state without asking the operator to re-click
 through a dozen controls.
 
+**Per-atom/per-field settings memory (v19).** Besides explicit snapshots, the
+viewer keeps one entry per `(atom, field)` pair in
+`<stem>_viewer_memory.json` beside the `.plt` (owned by
+`src/viewer_memory.py`, atomically auto-saved on every change). Changing a
+control refreshes the entry for the pair on screen; switching atom or field
+captures the pair being left, then restores the incoming pair's stored entry —
+and a pair viewed for the first time inherits a copy of the previously viewed
+pair's *settings* (controls, selection, camera) while its `input`/`output`
+sections start empty, so outputs are always what THIS pair's pipeline
+recomputes. Startup without `--params` restores the launch pair from memory.
+`diagnose_params.py` accepts the memory file directly: it replays every stored
+entry, or a subset via `--entry ATOM` / `--entry ATOM:FIELD`.
+
 Snapshots are **always** written beside the `.plt`, never into the working
 directory: `default_params_path()` derives the path from the dataset, so the
 launch directory is irrelevant. `tests/test_sphere_viewer_params_export.py`
