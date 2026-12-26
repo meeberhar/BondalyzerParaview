@@ -1150,13 +1150,29 @@ def test_is_memory_payload_distinguishes_memory_from_snapshot() -> None:
 
 def test_parse_entry_selector_forms() -> None:
     """``ATOM`` selects the atom's fields; ``ATOM:FIELD`` one exact pair."""
-    assert parse_entry_selector("7") == (7, None)
-    assert parse_entry_selector("7:Electron Density (condensed)") == (
-        7,
+    assert parse_entry_selector("7") == ("7", None)
+    assert parse_entry_selector("C1") == ("C1", None)
+    assert parse_entry_selector("C1:Electron Density (condensed)") == (
+        "C1",
         "Electron Density (condensed)",
     )
     with pytest.raises(ValueError):
-        parse_entry_selector("not-an-atom")
+        parse_entry_selector(":FIELD")
+
+
+def test_select_memory_entries_supports_atom_display_names() -> None:
+    """``--entry`` matches by atom number or display name, case-insensitively."""
+    payload = {
+        "tool": "gba_topology2.viewer_memory",
+        "entries": {
+            "C1": {"atom_number": 1, "fields": {"LOCPOT": {"a": 1}}},
+            "O2": {"atom_number": 2, "fields": {"LOCPOT": {"b": 2}}},
+        },
+    }
+    by_name = select_memory_entries(payload, ["c1"])
+    assert by_name == [(1, "LOCPOT", {"a": 1})]
+    by_number = select_memory_entries(payload, ["2"])
+    assert by_number == [(2, "LOCPOT", {"b": 2})]
 
 
 def test_select_memory_entries_default_and_filtered() -> None:

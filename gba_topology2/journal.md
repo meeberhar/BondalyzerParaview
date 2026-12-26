@@ -10274,3 +10274,27 @@ tests: `tests/test_viewer_memory.py` (pure module),
 `tests/test_params_loader.py` / `test_sphere_viewer_params_export.py` (v19
 sections, v18 backward fold) and `tests/test_diagnose_params.py` (selector
 helpers).
+
+---
+
+## Entry 035 — Human-readable atom names in memory files and snapshot names (2026-07-29)
+
+**Why.** The viewer-memory JSON keyed atom sections by bare numbers
+(`"entries": {"1": ...}`) and snapshot files were named
+`<stem>_atom<N>_<stamp>_params.json`; both forced a lookup before you could
+tell which atom a record belonged to, while the viewer itself always shows
+`C1`/`Pd1`-style names.
+
+**What.** `viewer_memory.py` schema v2: each atom section is keyed by the
+display name and carries `{"atom_number": N, "fields": {...}}`; v1 files
+(numeric keys) still load and are migrated in memory. `ViewerMemory.put`
+records `atom_name`, and the viewer passes `session.atom_info["atom_name"]`.
+`params_schema.default_params_path`/`unique_params_path` accept an
+`atom_name` and name snapshots `<stem>_<atom_name>_<stamp>_params.json`,
+sanitized via `sanitize_atom_name` with an `atom<N>` fallback.
+`diagnose_params.py --entry` now accepts the atom number *or* display name
+(case-insensitive).
+
+tests: `tests/test_viewer_memory.py` (v2 layout, v1 migration, name fallback),
+`tests/test_sphere_viewer_params_export.py` (named snapshot paths,
+sanitization), `tests/test_diagnose_params.py` (name selectors).

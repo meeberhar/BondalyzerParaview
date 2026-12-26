@@ -878,8 +878,26 @@ def timestamp_slug(when: datetime) -> str:
     return when.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def sanitize_atom_name(atom_name: str, atom_num: int) -> str:
+    """Make an atom display name safe for a file name.
+
+    Args:
+        atom_name: Display name from the mesh, e.g. ``"C1"``.
+        atom_num: Target atom number, used when the name is empty or reduces
+            to nothing once sanitized.
+
+    Returns:
+        A path-safe slug, falling back to ``atom<N>``.
+    """
+    safe = "".join(c for c in str(atom_name) if c.isalnum() or c in "-_").strip()
+    return safe or f"atom{atom_num}"
+
+
 def default_params_path(
-    plt_path: str, atom_num: int, timestamp: datetime | None = None
+    plt_path: str,
+    atom_num: int,
+    timestamp: datetime | None = None,
+    atom_name: str = "",
 ) -> str:
     """Return the default output path for a saved parameter snapshot.
 
@@ -894,21 +912,29 @@ def default_params_path(
         plt_path: Path to the .plt file the viewer was launched with.
         atom_num: Target atom number (1-based).
         timestamp: Instant to name the file with. Defaults to now, in UTC.
+        atom_name: Atom display name (e.g. ``"C1"``). When given, the file is
+            named ``<stem>_<atom_name>_<stamp>_params.json`` so the file name
+            reads like the viewer's title; empty falls back to ``atom<N>``.
 
     Returns:
-        ``<plt_dir>/<plt_stem>_atom<atom_num>_<stamp>_params.json``, beside the
-        .plt. The directory is not created.
+        ``<plt_dir>/<plt_stem>_<atom_name>_`` (or ``atom<N>``) ``_<stamp>_params.json``,
+        beside the .plt. The directory is not created.
     """
     when = snapshot_timestamp() if timestamp is None else timestamp
     abs_plt = os.path.abspath(plt_path)
     directory = os.path.dirname(abs_plt)
     stem = os.path.splitext(os.path.basename(abs_plt))[0]
+    atom_slug = (
+        sanitize_atom_name(atom_name, atom_num) if atom_name else f"atom{atom_num}"
+    )
     return os.path.join(
-        directory, f"{stem}_atom{atom_num}_{timestamp_slug(when)}_params.json"
+        directory, f"{stem}_{atom_slug}_{timestamp_slug(when)}_params.json"
     )
 
 
-def unique_params_path(plt_path: str, atom_num: int, timestamp: datetime) -> str:
+def unique_params_path(
+    plt_path: str, atom_num: int, timestamp: datetime, atom_name: str = ""
+) -> str:
     """Return a snapshot path that does not clobber an existing file.
 
     A second-resolution stamp collides when two snapshots are saved inside the
@@ -919,12 +945,14 @@ def unique_params_path(plt_path: str, atom_num: int, timestamp: datetime) -> str
         plt_path: Path to the .plt file the viewer was launched with.
         atom_num: Target atom number (1-based).
         timestamp: Instant to name the file with.
+        atom_name: Atom display name forwarded to
+            :func:`default_params_path`.
 
     Returns:
         :func:`default_params_path` for ``timestamp``, with a ``_<n>`` suffix
         inserted before ``_params.json`` until the path is unused.
     """
-    base = default_params_path(plt_path, atom_num, timestamp)
+    base = default_params_path(plt_path, atom_num, timestamp, atom_name)
     candidate = base
     head = base[: -len("_params.json")]
     suffix = 2

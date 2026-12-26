@@ -33,6 +33,7 @@ from gba_topology2.src.params_schema import (
     make_arc_gradify_stats,
     make_trace_connector_stats,
     normalize_payload_sections,
+    sanitize_atom_name,
     timestamp_slug,
 )
 from gba_topology2.src.sphere_viewer import (
@@ -566,6 +567,23 @@ def test_default_params_path_naming(tmp_path: pathlib.Path) -> None:
     out = default_params_path(str(plt), 7, STAMP)
 
     assert out == str(tmp_path / "sub" / "Pd_20K_atom7_20261205T153350Z_params.json")
+
+
+def test_default_params_path_uses_the_atom_display_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With a display name the file reads like the viewer's title (``C1``)."""
+    plt = tmp_path / "sub" / "Pd_20K.plt"
+
+    out = default_params_path(str(plt), 7, STAMP, atom_name="C7")
+
+    assert out == str(tmp_path / "sub" / "Pd_20K_C7_20261205T153350Z_params.json")
+
+
+def test_atom_display_names_are_sanitized_for_file_names() -> None:
+    """Path separators and odd characters cannot smuggle a directory."""
+    assert sanitize_atom_name("C 1/../x", 7) == "C1x"
+    assert sanitize_atom_name("", 7) == "atom7"
 
 
 def test_the_stamp_defaults_to_now_in_utc(tmp_path: pathlib.Path) -> None:

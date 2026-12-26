@@ -3808,7 +3808,9 @@ def run_sphere_viewer(
         # field; the entry belongs to the pair being left, so pin it there.
         # Without this, restoring the entry would switch to the wrong field.
         entry["settings"]["params"]["strings"]["selected_field"] = memory_key[1]
-        viewer_memory.put(*memory_key, entry)
+        viewer_memory.put(
+            *memory_key, entry, atom_name=str(session.atom_info.get("atom_name", ""))
+        )
         memory_previous = entry
 
     def flush_viewer_memory() -> None:
@@ -7649,7 +7651,10 @@ def run_sphere_viewer(
             # derived_metrics automatically via state.basin_integration_results (synced by
             # _run_basin_integration).  No separate top-level injection needed.
             out_path = unique_params_path(
-                session.plt_path, session.atom_number, save_instant
+                session.plt_path,
+                session.atom_number,
+                save_instant,
+                atom_name=str(session.atom_info.get("atom_name", "")),
             )
             with open(out_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2, sort_keys=True)
