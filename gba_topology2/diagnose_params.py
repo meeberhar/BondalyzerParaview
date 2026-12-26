@@ -2512,6 +2512,100 @@ def dump_results(ctx: RunContext, path: str) -> None:
         raise RuntimeError(f"Failed to write results dump to {path!r}: {exc}") from exc
 
 
+def is_memory_payload(payload: dict[str, Any]) -> bool:
+    """True when the JSON is a per-atom/per-field viewer-memory file.
+
+    A single ``Save Parameters`` snapshot keeps the classic single-entry
+    replay path; a ``<stem>_viewer_memory.json`` written by the viewer's
+    settings memory is replayed entry by entry.
+    """
+    return (
+        isinstance(payload, dict)
+        and payload.get("tool") == "gba_topology2.viewer_memory"
+    )
+
+
+def parse_entry_selector(selector: str) -> tuple[int, str | None]:
+    """Parse one ``--entry`` value into ``(atom_number, field_or_None)``.
+
+    Args:
+        selector: ``ATOM`` (every field of that atom) or ``ATOM:FIELD``
+            (exactly one pair).
+
+    Returns:
+        The parsed selector.
+
+    Raises:
+        ValueError: If the atom part is not an integer.
+    """
+    atom_part, _, field_part = selector.partition(":")
+    try:
+        atom_number = int(atom_part.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"--entry expects ATOM or ATOM:FIELD, got {selector!r}"
+        ) from exc
+    return atom_number, field_part or None
+
+
+def select_memory_entries(
+    payload: dict[str, Any],
+    selectors: list[str],
+) -> list[tuple[int, str, dict[str, Any]]]:
+    """Pick the memory entries to replay, in deterministic order.
+
+    Args:
+        payload: A viewer-memory payload (``is_memory_payload`` true).
+        selectors: Parsed ``--entry`` values; empty means every stored entry.
+
+    Returns:
+        ``(atom_number, field_value, entry_payload)`` triples sorted by atom
+        then field.
+
+    Raises:
+        ValueError: If a selector names a pair the memory file does not store.
+    """
+    entries = load_memory_file_from_payload(payload)
+    if not selectors:
+        return [
+            (atom, field, entry) for (atom, field), entry in sorted(entries.items())
+        ]
+    selected: list[tuple[int, str, dict[str, Any]]] = []
+    for selector in selectors:
+        atom_number, field = parse_entry_selector(selector)
+        matches = [
+            (atom, field_value, entry)
+            for (atom, field_value), entry in sorted(entries.items())
+            if atom == atom_number and (field is None or field_value == field)
+        ]
+        if not matches:
+            available = ", ".join(
+                f"{a}:{f}" for (a, f) in sorted(entries) if a == atom_number
+            )
+            raise ValueError(
+                f"--entry {selector!r} matches no stored entry"
+                + (f" (atom {atom_number} has: {available})" if available else "")
+            )
+        selected.extend(matches)
+    return selected
+
+
+def load_memory_file_from_payload(
+    payload: dict[str, Any],
+) -> dict[tuple[int, str], dict[str, Any]]:
+    """Decode a memory payload's ``entries`` section into a flat map.
+
+    Mirrors :func:`gba_topology2.src.viewer_memory.load_memory_file` but on
+    an already-parsed dict, so ``diagnose_params`` reads the file once.
+    """
+    entries: dict[tuple[int, str], dict[str, Any]] = {}
+    for atom_key, fields in (payload.get("entries") or {}).items():
+        atom_number = int(atom_key)
+        for field_value, entry in fields.items():
+            entries[(atom_number, str(field_value))] = entry
+    return entries
+
+
 def main() -> int:
     """CLI entrypoint. Returns the process exit code.
 
@@ -2524,7 +2618,9 @@ def main() -> int:
         description='Re-run sphere_viewer analysis stages from a saved "Save '
         'Parameters" JSON.',
     )
-    parser.add_argument("params_json", help="Path to *_params.json")
+    parser.add_argument(
+        "params_json", help="Path to *_params.json or *_viewer_memory.json"
+    )
     parser.add_argument(
         "--only",
         choices=[name for name, _ in STAGES],
@@ -2542,6 +2638,14 @@ def main() -> int:
         metavar="KEY=VALUE",
         help="Override one control, e.g. --set k_pitch=3.0 (repeatable)",
     )
+    parser.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        metavar="ATOM[:FIELD]",
+        help="Memory file only: replay one atom (all its fields) or one exact "
+        "atom:field pair (repeatable). Default: every stored entry.",
+    )
     parser.add_argument("--out", default=None, help="Write detailed results to JSON")
     parser.add_argument(
         "--probe-all",
@@ -2558,6 +2662,11 @@ def main() -> int:
 
     with open(args.params_json, encoding="utf-8") as fh:
         payload = json.load(fh)
+
+    if is_memory_payload(payload):
+        return replay_memory_entries(payload, args)
+
+    payload = normalize_payload_sections(payload)
     params = load_params_from_dict(payload)
     apply_overrides(params, args.overrides)
 
@@ -2601,6 +2710,69 @@ def main() -> int:
         print(f"\n[diag] results written to: {os.path.abspath(args.out)}")
 
     return 1 if drift else 0
+
+
+def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> int:
+    """Replay every selected entry of a viewer-memory file, one after another.
+
+    Each entry goes through the same single-snapshot path (load -> build
+    context -> stages -> reproduce diff). The process exit code is 0 only
+    when every selected entry reproduces.
+    """
+    try:
+        selected = select_memory_entries(payload, args.entry)
+    except ValueError as exc:
+        print(f"[diag] {exc}")
+        return 1
+    if not selected:
+        print("[diag] The memory file stores no entries yet.")
+        return 0
+
+    aggregate: list[tuple[int, str, list[MetricDiff]]] = []
+    for atom_number, field_value, entry in selected:
+        print(
+            f"\n########## memory entry: atom {atom_number}  field "
+            f"{field_value!r} ##########"
+        )
+        entry = normalize_payload_sections(entry)
+        try:
+            params = load_params_from_dict(entry)
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"[diag] entry load failed: {exc}")
+            aggregate.append((atom_number, field_value, []))
+            continue
+        apply_overrides(params, args.overrides)
+        ctx = build_context(
+            params,
+            plt_path=args.plt,
+            atom_num=args.atom,
+            field_name=args.field,
+            selection=entry.get("selection"),
+        )
+        ctx.probe_all = bool(args.probe_all)
+        if not args.quiet:
+            print(f"[diag] {ctx.plt_path}  atom={ctx.atom_num}  field={ctx.field_name}")
+        try:
+            run_stages(ctx, stop_after=args.only)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"[diag] stage run failed: {exc}")
+            aggregate.append((atom_number, field_value, []))
+            continue
+        diffs = diff_metrics(entry.get("derived_metrics", {}), computed_metrics(ctx))
+        drift = [d for d in diffs if not d.matches]
+        print(f"  reproduce check: {len(diffs) - len(drift)}/{len(diffs)} match")
+        for d in drift:
+            print(f"  DRIFT  {d.path}: saved={d.saved!r} computed={d.computed!r}")
+        aggregate.append((atom_number, field_value, drift))
+
+    drifted = [item for item in aggregate if item[2]]
+    print(
+        f"\n=== memory summary: {len(aggregate) - len(drifted)}/{len(aggregate)} "
+        "entries reproduce ==="
+    )
+    for atom_number, field_value, _ in drifted:
+        print(f"  DRIFT  atom {atom_number} field {field_value!r}")
+    return 1 if drifted else 0
 
 
 if __name__ == "__main__":
