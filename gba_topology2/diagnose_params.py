@@ -174,6 +174,7 @@ from gba_topology2.src.morse_detector import (
     compute_discrete_morse_cps,
 )
 from gba_topology2.src.neutral_pair import NeutralPair
+from gba_topology2.src.params_schema import normalize_payload_sections
 from gba_topology2.src.point_locator import make_kdtree_nearest_finder
 from gba_topology2.src.polarity_detector import (
     classify_cluster_polarity,
@@ -2536,27 +2537,31 @@ def is_memory_payload(payload: dict[str, Any]) -> bool:
     )
 
 
-def parse_entry_selector(selector: str) -> tuple[int, str | None]:
-    """Parse one ``--entry`` value into ``(atom_number, field_or_None)``.
+def parse_entry_selector(selector: str) -> tuple[str, str | None]:
+    """Parse one ``--entry`` value into ``(atom_token, field_or_None)``.
 
     Args:
         selector: ``ATOM`` (every field of that atom) or ``ATOM:FIELD``
-            (exactly one pair).
+            (exactly one pair). ``ATOM`` is the atom number or its display
+            name (e.g. ``1`` or ``C1``); it is matched later.
 
     Returns:
-        The parsed selector.
+        The parsed selector parts.
 
     Raises:
-        ValueError: If the atom part is not an integer.
+        ValueError: If the atom part is empty.
     """
     atom_part, _, field_part = selector.partition(":")
-    try:
-        atom_number = int(atom_part.strip())
-    except ValueError as exc:
-        raise ValueError(
-            f"--entry expects ATOM or ATOM:FIELD, got {selector!r}"
-        ) from exc
-    return atom_number, field_part or None
+    if not atom_part.strip():
+        raise ValueError(f"--entry expects ATOM or ATOM:FIELD, got {selector!r}")
+    return atom_part.strip(), field_part or None
+
+
+def _selector_matches_atom(atom_token: str, atom_number: int, atom_name: str) -> bool:
+    """Match a selector atom token against an entry's number or display name."""
+    if atom_token.isdigit() and atom_number == int(atom_token):
+        return True
+    return bool(atom_name) and atom_token.casefold() == atom_name.casefold()
 
 
 def select_memory_entries(
@@ -2576,26 +2581,29 @@ def select_memory_entries(
     Raises:
         ValueError: If a selector names a pair the memory file does not store.
     """
-    entries = load_memory_file_from_payload(payload)
+    entries, atom_names = load_memory_file_from_payload(payload)
     if not selectors:
         return [
             (atom, field, entry) for (atom, field), entry in sorted(entries.items())
         ]
     selected: list[tuple[int, str, dict[str, Any]]] = []
     for selector in selectors:
-        atom_number, field = parse_entry_selector(selector)
+        atom_token, field = parse_entry_selector(selector)
         matches = [
             (atom, field_value, entry)
             for (atom, field_value), entry in sorted(entries.items())
-            if atom == atom_number and (field is None or field_value == field)
+            if _selector_matches_atom(atom_token, atom, atom_names.get(atom, ""))
+            and (field is None or field_value == field)
         ]
         if not matches:
             available = ", ".join(
-                f"{a}:{f}" for (a, f) in sorted(entries) if a == atom_number
+                f"{a}:{f}"
+                for (a, f) in sorted(entries)
+                if _selector_matches_atom(atom_token, a, atom_names.get(a, ""))
             )
             raise ValueError(
                 f"--entry {selector!r} matches no stored entry"
-                + (f" (atom {atom_number} has: {available})" if available else "")
+                + (f" (atom {atom_token} has: {available})" if available else "")
             )
         selected.extend(matches)
     return selected
@@ -2603,18 +2611,27 @@ def select_memory_entries(
 
 def load_memory_file_from_payload(
     payload: dict[str, Any],
-) -> dict[tuple[int, str], dict[str, Any]]:
+) -> tuple[dict[tuple[int, str], dict[str, Any]], dict[int, str]]:
     """Decode a memory payload's ``entries`` section into a flat map.
 
     Mirrors :func:`gba_topology2.src.viewer_memory.load_memory_file` but on
-    an already-parsed dict, so ``diagnose_params`` reads the file once.
+    an already-parsed dict, so ``diagnose_params`` reads the file once. Handles
+    v2 (name-keyed sections carrying ``atom_number``/``fields``) and legacy v1
+    (numeric-keyed) layouts.
     """
     entries: dict[tuple[int, str], dict[str, Any]] = {}
-    for atom_key, fields in (payload.get("entries") or {}).items():
-        atom_number = int(atom_key)
+    atom_names: dict[int, str] = {}
+    for atom_key, section in (payload.get("entries") or {}).items():
+        if "fields" in section:
+            atom_number = int(section["atom_number"])
+            atom_names[atom_number] = str(atom_key)
+            fields = section["fields"]
+        else:
+            atom_number = int(atom_key)
+            fields = section
         for field_value, entry in fields.items():
             entries[(atom_number, str(field_value))] = entry
-    return entries
+    return entries, atom_names
 
 
 def main() -> int:
@@ -2654,8 +2671,11 @@ def main() -> int:
         action="append",
         default=[],
         metavar="ATOM[:FIELD]",
-        help="Memory file only: replay one atom (all its fields) or one exact "
-        "atom:field pair (repeatable). Default: every stored entry.",
+        help=(
+            "Memory file only: replay one atom (all its fields, by number or "
+            "display name e.g. 1 or C1) or one exact atom:field pair "
+            "(repeatable). Default: every stored entry."
+        ),
     )
     parser.add_argument("--out", default=None, help="Write detailed results to JSON")
     parser.add_argument(

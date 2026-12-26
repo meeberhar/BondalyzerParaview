@@ -22,7 +22,7 @@ import os
 from datetime import datetime
 from typing import Any
 
-from gba_topology2.src.params_schema import snapshot_timestamp
+from gba_topology2.src.params_schema import sanitize_atom_name, snapshot_timestamp
 
 __all__ = [
     "MEMORY_SCHEMA_VERSION",
@@ -32,8 +32,12 @@ __all__ = [
 ]
 
 #: Version of the memory file layout. Bumped on any breaking change so a
-#: stale file is rejected rather than silently misread.
-MEMORY_SCHEMA_VERSION = 1
+#: stale file is rejected rather than silently misread. v2 keys each atom
+#: section by its display name (``"C1"``) instead of a bare number.
+MEMORY_SCHEMA_VERSION = 2
+
+#: Layouts :func:`load_memory_file` still understands (migrated in memory).
+MEMORY_LEGACY_SCHEMA_VERSIONS = frozenset({1})
 
 #: ``(atom_number, field_value)`` -- the pair an entry belongs to.
 EntryKey = tuple[int, str]
@@ -76,58 +80,98 @@ class ViewerMemory:
         """
         self.plt_path = os.path.abspath(plt_path)
         self.path = path or default_memory_path(plt_path)
-        self.entries: dict[EntryKey, dict[str, Any]] = load_memory_file(self.path)
+        self.entries, self.atom_names = load_memory_file(self.path)
 
     def get(self, atom_number: int, field_value: str) -> dict[str, Any] | None:
         """Return the stored entry for a pair, or ``None`` when unvisited."""
         return self.entries.get((int(atom_number), str(field_value)))
 
-    def put(self, atom_number: int, field_value: str, entry: dict[str, Any]) -> None:
-        """Store (or replace) the entry for one ``(atom, field)`` pair."""
+    def put(
+        self,
+        atom_number: int,
+        field_value: str,
+        entry: dict[str, Any],
+        atom_name: str = "",
+    ) -> None:
+        """Store (or replace) the entry for one ``(atom, field)`` pair.
+
+        Args:
+            atom_number: 1-based atom index.
+            field_value: Selected field name.
+            entry: v19 entry payload.
+            atom_name: Atom display name (e.g. ``"C1"``) recorded so the saved
+                file keys the atom section by a human-readable name.
+        """
         self.entries[(int(atom_number), str(field_value))] = entry
+        if atom_name:
+            self.atom_names[int(atom_number)] = str(atom_name)
 
     def save(self) -> None:
         """Flush the map to disk atomically."""
-        save_memory_file(self.path, self.plt_path, self.entries)
+        save_memory_file(self.path, self.plt_path, self.entries, self.atom_names)
 
 
-def load_memory_file(path: str) -> dict[EntryKey, dict[str, Any]]:
+def load_memory_file(
+    path: str,
+) -> tuple[dict[EntryKey, dict[str, Any]], dict[int, str]]:
     """Read a memory file into a ``(atom_number, field_value) -> entry`` map.
+
+    v2 files key each atom section by its display name and carry the numeric
+    index inside the section; v1 files (numeric keys) are still read and
+    migrated in memory.
 
     Args:
         path: Memory file path. A missing file is an empty memory, not an
             error -- entries are created lazily on first selection.
 
     Returns:
-        Mapping from entry key to the stored v19 entry payload.
+        ``(entries, atom_names)``: the entry map and the known
+        ``atom_number -> display name`` mapping.
 
     Raises:
         ValueError: If the file exists but is not a valid memory file
             (bad JSON, wrong schema version, malformed entries).
     """
     if not os.path.exists(path):
-        return {}
+        return {}, {}
     with open(path, encoding="utf-8") as fh:
         payload = json.load(fh)
     version = payload.get("schema_version")
-    if version != MEMORY_SCHEMA_VERSION:
+    if version not in ({MEMORY_SCHEMA_VERSION} | set(MEMORY_LEGACY_SCHEMA_VERSIONS)):
         raise ValueError(
             f"Unsupported viewer-memory schema_version {version!r} in {path!r}; "
-            f"expected {MEMORY_SCHEMA_VERSION}"
+            f"expected {MEMORY_SCHEMA_VERSION} (or legacy "
+            f"{sorted(MEMORY_LEGACY_SCHEMA_VERSIONS)})"
         )
     entries: dict[EntryKey, dict[str, Any]] = {}
+    atom_names: dict[int, str] = {}
     raw_entries = payload.get("entries") or {}
     if not isinstance(raw_entries, dict):
         raise TypeError(f"Viewer-memory 'entries' section must be a dict: {path!r}")
-    for atom_key, fields in raw_entries.items():
-        try:
-            atom_number = int(atom_key)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Viewer-memory atom key {atom_key!r} is not an integer"
-            ) from exc
-        if not isinstance(fields, dict):
+    for atom_key, section in raw_entries.items():
+        if not isinstance(section, dict):
             raise TypeError(f"Viewer-memory atom section {atom_key!r} must be a dict")
+        if version == MEMORY_SCHEMA_VERSION:
+            # v2: {"<atom_name>": {"atom_number": N, "fields": {...}}}
+            try:
+                atom_number = int(section["atom_number"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Viewer-memory atom section {atom_key!r} lacks a valid "
+                    "'atom_number'"
+                ) from exc
+            if str(atom_key).strip():
+                atom_names[atom_number] = str(atom_key)
+            fields = section.get("fields") or {}
+        else:
+            # v1: {"<N>": {"<field>": entry}}
+            try:
+                atom_number = int(atom_key)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Viewer-memory atom key {atom_key!r} is not an integer"
+                ) from exc
+            fields = section
         for field_value, entry in fields.items():
             if not isinstance(entry, dict):
                 raise TypeError(
@@ -135,13 +179,14 @@ def load_memory_file(path: str) -> dict[EntryKey, dict[str, Any]]:
                     "must be a dict"
                 )
             entries[(atom_number, str(field_value))] = entry
-    return entries
+    return entries, atom_names
 
 
 def save_memory_file(
     path: str,
     plt_path: str,
     entries: dict[EntryKey, dict[str, Any]],
+    atom_names: dict[int, str] | None = None,
     *,
     timestamp: datetime | None = None,
 ) -> None:
@@ -151,8 +196,12 @@ def save_memory_file(
         path: Memory file path.
         plt_path: Source dataset the entries belong to (recorded absolute).
         entries: Mapping produced by :class:`ViewerMemory`.
+        atom_names: Known ``atom_number -> display name`` mapping; each atom
+            section is keyed by the (sanitized) display name, falling back to
+            ``atom<N>``.
         timestamp: Instant recorded as ``updated_utc``. Defaults to now, UTC.
     """
+    names = atom_names or {}
     payload = {
         "schema_version": MEMORY_SCHEMA_VERSION,
         "tool": "gba_topology2.viewer_memory",
@@ -161,8 +210,11 @@ def save_memory_file(
         ).isoformat(),
         "plt_path": os.path.abspath(plt_path),
         "entries": {
-            str(atom_number): {
-                field_value: entry for field_value, entry in sorted(fields.items())
+            sanitize_atom_name(names.get(atom_number, ""), atom_number): {
+                "atom_number": atom_number,
+                "fields": {
+                    field_value: entry for field_value, entry in sorted(fields.items())
+                },
             }
             for atom_number, fields in _group_by_atom(entries).items()
         },

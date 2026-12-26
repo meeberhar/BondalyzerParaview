@@ -68,6 +68,7 @@ __all__ = [
     "make_ridge_probe_stats",
     "make_trace_connector_stats",
     "normalize_local_overrides",
+    "normalize_payload_sections",
     "save_params_to_dict",
     "snapshot_timestamp",
     "timestamp_slug",
@@ -961,8 +962,26 @@ def timestamp_slug(when: datetime) -> str:
     return when.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def sanitize_atom_name(atom_name: str, atom_num: int) -> str:
+    """Make an atom display name safe for a file name.
+
+    Args:
+        atom_name: Display name from the mesh, e.g. ``"C1"``.
+        atom_num: Target atom number, used when the name is empty or reduces
+            to nothing once sanitized.
+
+    Returns:
+        A path-safe slug, falling back to ``atom<N>``.
+    """
+    safe = "".join(c for c in str(atom_name) if c.isalnum() or c in "-_").strip()
+    return safe or f"atom{atom_num}"
+
+
 def default_params_path(
-    plt_path: str, atom_num: int, timestamp: datetime | None = None
+    plt_path: str,
+    atom_num: int,
+    timestamp: datetime | None = None,
+    atom_name: str = "",
 ) -> str:
     """Return the default output path for a saved parameter snapshot.
 
@@ -977,21 +996,29 @@ def default_params_path(
         plt_path: Path to the .plt file the viewer was launched with.
         atom_num: Target atom number (1-based).
         timestamp: Instant to name the file with. Defaults to now, in UTC.
+        atom_name: Atom display name (e.g. ``"C1"``). When given, the file is
+            named ``<stem>_<atom_name>_<stamp>_params.json`` so the file name
+            reads like the viewer's title; empty falls back to ``atom<N>``.
 
     Returns:
-        ``<plt_dir>/<plt_stem>_atom<atom_num>_<stamp>_params.json``, beside the
-        .plt. The directory is not created.
+        ``<plt_dir>/<plt_stem>_<atom_name>_`` (or ``atom<N>``) ``_<stamp>_params.json``,
+        beside the .plt. The directory is not created.
     """
     when = snapshot_timestamp() if timestamp is None else timestamp
     abs_plt = os.path.abspath(plt_path)
     directory = os.path.dirname(abs_plt)
     stem = os.path.splitext(os.path.basename(abs_plt))[0]
+    atom_slug = (
+        sanitize_atom_name(atom_name, atom_num) if atom_name else f"atom{atom_num}"
+    )
     return os.path.join(
-        directory, f"{stem}_atom{atom_num}_{timestamp_slug(when)}_params.json"
+        directory, f"{stem}_{atom_slug}_{timestamp_slug(when)}_params.json"
     )
 
 
-def unique_params_path(plt_path: str, atom_num: int, timestamp: datetime) -> str:
+def unique_params_path(
+    plt_path: str, atom_num: int, timestamp: datetime, atom_name: str = ""
+) -> str:
     """Return a snapshot path that does not clobber an existing file.
 
     A second-resolution stamp collides when two snapshots are saved inside the
@@ -1002,12 +1029,14 @@ def unique_params_path(plt_path: str, atom_num: int, timestamp: datetime) -> str
         plt_path: Path to the .plt file the viewer was launched with.
         atom_num: Target atom number (1-based).
         timestamp: Instant to name the file with.
+        atom_name: Atom display name forwarded to
+            :func:`default_params_path`.
 
     Returns:
         :func:`default_params_path` for ``timestamp``, with a ``_<n>`` suffix
         inserted before ``_params.json`` until the path is unused.
     """
-    base = default_params_path(plt_path, atom_num, timestamp)
+    base = default_params_path(plt_path, atom_num, timestamp, atom_name)
     candidate = base
     head = base[: -len("_params.json")]
     suffix = 2
@@ -1197,15 +1226,8 @@ def save_params_to_dict(
         ),
     }
 
-    payload: dict[str, Any] = {
-        "schema_version": PARAMS_SCHEMA_VERSION,
-        "tool": "gba_topology2.sphere_viewer",
-        "timestamp_utc": (
-            snapshot_timestamp() if timestamp is None else timestamp
-        ).isoformat(),
+    settings: dict[str, Any] = {
         "params": {"bools": bools, "floats": floats, "strings": strings},
-        "context": context,
-        "derived_metrics": metrics,
         "selection": selection,
     }
     if camera is not None:
@@ -1213,10 +1235,60 @@ def save_params_to_dict(
             raise ValueError(
                 "A camera snapshot requires the nucleus it was captured around"
             )
-        payload[PARAM_CAMERA_SECTION] = camera_section_to_dict(camera, camera_center)
+        settings[PARAM_CAMERA_SECTION] = camera_section_to_dict(camera, camera_center)
     raw_overrides = getattr(state_like, PARAM_LOCAL_OVERRIDES_SECTION, None)
+    payload: dict[str, Any] = {
+        "schema_version": PARAMS_SCHEMA_VERSION,
+        "tool": "gba_topology2.sphere_viewer",
+        "timestamp_utc": (
+            snapshot_timestamp() if timestamp is None else timestamp
+        ).isoformat(),
+        "settings": settings,
+        "input": context,
+        "output": metrics,
+    }
+    # v20's manual-override layer stays a top-level section beside the v21
+    # grouping: it is neither a control snapshot nor a pipeline result.
     payload[PARAM_LOCAL_OVERRIDES_SECTION] = normalize_local_overrides(raw_overrides)
     return payload
+
+
+def normalize_payload_sections(payload: dict[str, Any]) -> dict[str, Any]:
+    """Map a v21 ``settings``/``input``/``output`` payload onto flat sections.
+
+    A v18 (or older) flat payload is returned unchanged. A grouped (v19+/v21)
+    payload is rewritten onto the flat section names every downstream consumer
+    reads -- ``params``/``context``/``derived_metrics``/``selection``/``camera``
+    -- while the top-level ``local_overrides`` section (v20) is carried over
+    verbatim, so the viewer restore path, :mod:`params_loader` and
+    ``diagnose_params.py`` see one shape regardless of the file version.
+
+    Args:
+        payload: Dict loaded from a params snapshot or a viewer-memory entry.
+
+    Returns:
+        The payload with flat section names (a new dict when the input was
+        grouped-shaped, the same object otherwise).
+    """
+    settings = payload.get("settings")
+    if not isinstance(settings, dict):
+        return payload
+    normalized: dict[str, Any] = {
+        "schema_version": payload.get("schema_version"),
+        "tool": payload.get("tool"),
+        "timestamp_utc": payload.get("timestamp_utc"),
+        "params": settings.get("params", {}),
+        "context": payload.get("input", {}),
+        "derived_metrics": payload.get("output", {}),
+        "selection": settings.get("selection", {}),
+    }
+    if PARAM_CAMERA_SECTION in settings:
+        normalized[PARAM_CAMERA_SECTION] = settings[PARAM_CAMERA_SECTION]
+    if PARAM_LOCAL_OVERRIDES_SECTION in payload:
+        normalized[PARAM_LOCAL_OVERRIDES_SECTION] = payload[
+            PARAM_LOCAL_OVERRIDES_SECTION
+        ]
+    return normalized
 
 
 def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1246,6 +1318,7 @@ def load_params_from_dict(payload: dict[str, Any]) -> dict[str, Any]:
         KeyError: If any required control key is absent at the current version.
         TypeError: If any value has the wrong type.
     """
+    payload = normalize_payload_sections(payload)
     version = payload.get("schema_version")
     strict = version == PARAMS_SCHEMA_VERSION
     if not strict and version not in PARAM_LEGACY_SCHEMA_VERSIONS:

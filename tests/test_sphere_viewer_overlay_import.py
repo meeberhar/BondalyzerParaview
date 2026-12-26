@@ -596,7 +596,9 @@ class TestOverlaySurvivesThePipeline:
         )
 
         assert payload["schema_version"] == PARAMS_SCHEMA_VERSION
-        assert payload["params"]["strings"]["overlay_last_imported_path"] == ""
+        assert (
+            payload["settings"]["params"]["strings"]["overlay_last_imported_path"] == ""
+        )
 
     def test_the_restore_plan_carries_the_overlay_path(self) -> None:
         """The plan resolves it; the viewer loads it.

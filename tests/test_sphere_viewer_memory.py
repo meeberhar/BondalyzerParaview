@@ -69,7 +69,7 @@ def test_capture_writes_under_the_viewed_pair_not_the_live_field() -> None:
     off ``memory_key`` (the pair on screen), never ``state.selected_field`` --
     otherwise an A->B switch overwrites B's stored entry with A's settings."""
     body = _body_src("capture_memory_entry")
-    assert "viewer_memory.put(*memory_key, entry)" in body
+    assert "viewer_memory.put(\n            *memory_key, entry, atom_name=" in body
     assert "viewer_memory.put(session.atom_number, state.selected_field" not in body
 
 
