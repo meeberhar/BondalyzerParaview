@@ -2746,7 +2746,10 @@ def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> 
             params,
             plt_path=args.plt,
             atom_num=args.atom,
-            field_name=args.field,
+            # The memory key's field is the entry's own field: use it as the
+            # fallback so an entry saved before a field was chosen still
+            # replays the pair it belongs to.
+            field_name=args.field or field_value,
             selection=entry.get("selection"),
         )
         ctx.probe_all = bool(args.probe_all)
