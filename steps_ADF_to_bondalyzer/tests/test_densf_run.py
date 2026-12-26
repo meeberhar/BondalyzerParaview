@@ -6,17 +6,27 @@ import os
 from pathlib import Path
 
 import pytest
-from boxviewer.densf_run import DENSF_TEMPLATE_PATH, write_densf_run
+from boxviewer.densf_run import write_densf_run
+
+
+def _make_template(tmp_path: Path) -> Path:
+    """Write a synthetic 12-line densf template (the real ``Examp_Densf.run``
+    is operator-supplied ADF data and must not be a test dependency)."""
+    template = tmp_path / "template.run"
+    lines = [f"template line {index}\n" for index in range(1, 13)]
+    template.write_text("".join(lines), encoding="utf-8")
+    return template
 
 
 def test_write_densf_run_replaces_grid_lines_and_preserves_template(
     tmp_path: Path,
 ) -> None:
     """Only template lines 7–11 change and use current grid/vector data."""
-    template = DENSF_TEMPLATE_PATH.read_text(encoding="utf-8").splitlines(keepends=True)
+    template_path = _make_template(tmp_path)
+    template = template_path.read_text(encoding="utf-8").splitlines(keepends=True)
     output = write_densf_run(
-        DENSF_TEMPLATE_PATH,
-        tmp_path,
+        template_path,
+        tmp_path / "out",
         (1.5, -2.0, 0.25),
         0.1,
         (101, 41, 23),
@@ -24,8 +34,8 @@ def test_write_densf_run_replaces_grid_lines_and_preserves_template(
     )
 
     written = output.read_text(encoding="utf-8").splitlines(keepends=True)
-    assert output == tmp_path / "densf.run"
-    assert os.access(output, os.X_OK) == os.access(DENSF_TEMPLATE_PATH, os.X_OK)
+    assert output == tmp_path / "out" / "densf.run"
+    assert os.access(output, os.X_OK) == os.access(template_path, os.X_OK)
     assert written[:6] == template[:6]
     assert written[6:11] == [
         " 1.5 -2 0.25\n",
@@ -45,7 +55,7 @@ def test_write_densf_run_uses_first_available_numbered_name(
     (tmp_path / "densf_1.run").write_text("keep first", encoding="utf-8")
 
     output = write_densf_run(
-        DENSF_TEMPLATE_PATH,
+        _make_template(tmp_path),
         tmp_path,
         (0.0, 0.0, 0.0),
         0.1,
@@ -85,7 +95,7 @@ def test_write_densf_run_rejects_invalid_grid_data(
     """Invalid origin, spacing, point counts, and vectors are rejected."""
     with pytest.raises(ValueError, match=message):
         write_densf_run(
-            DENSF_TEMPLATE_PATH,
+            _make_template(tmp_path),
             tmp_path,
             origin,
             spacing,
