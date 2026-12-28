@@ -10806,3 +10806,34 @@ sanitized via `sanitize_atom_name` with an `atom<N>` fallback.
 tests: `tests/test_viewer_memory.py` (v2 layout, v1 migration, name fallback),
 `tests/test_sphere_viewer_params_export.py` (named snapshot paths,
 sanitization), `tests/test_diagnose_params.py` (name selectors).
+### [Entry 24] Occlusion & 45° bearing gates with gradient-trace fallback in `basin_vertex`
+
+**Problem.** On `Image1_atom21_20261228T031340Z_params.json`, `SAD_361`
+(`MC19`) was assigned `E-MAX_MC9` (bearing `146.55°`) and `E-MIN_MC2` (bearing
+`85.95°`) because `_distance_only_targets` picked the `k=2` closest extrema
+without checking whether the great circle was occluded or pointed opposite the
+launch seed, and `_repair_alternation` passed because the four targets still
+interleaved around the saddle.
+
+**Changes.**
+- `basin_vertex._is_great_circle_occluded`: checks every other CP in
+  `connection_pool` (excluding source saddle and target) against the
+  saddle-to-target great circle using `target_frame_angles`,
+  `radius_toward`, and `disc_entry_angle` (skipping point CPs with `rho <= 0`).
+- `basin_vertex._trace_flagged_target`: for any branch flagged by
+  `bearing_deg > BAD_ANGLE_DEG` (`45.0°`) or great-circle occlusion, traces
+  uphill (`trace_uphill`) or downhill (`trace_downhill`) from
+  `branch.launch_position` across the full pool and adopts the arrived
+  matching-polarity CP (`status="gradient"`, `decider="gradient"`), falling back
+  to `_cone_target` when no field is supplied or the trace stalls.
+- `basin_vertex.designate_basin_vertices`: accepts optional `bad_angle_deg`,
+  `mesh_pts`, `f_vals`, `delta_theta_mesh_rad`, `find_k_nearest`, and
+  `excision_regions`, wired from `sphere_viewer.py` and `diagnose_params.py`.
+- `tests/test_basin_vertex.py`: added occlusion, `> 45°` gradient trace, and
+  no-field cone fallback tests; updated `VERTEX_STATUSES` assertion.
+
+**Measured on `Image1_atom21_20261228T031340Z_params.json` (`SAD_361`).**
+- `ascent[0]`: `E-MAX_MC9` (`146.55°`) → `MAX_4357` (`gradient`, `48.83°`)
+- `ascent[1]`: `MAX_3553` (`unique`, `8.35°`)
+- `descent[0]`: `E-MIN_MC2` (`85.95°`) → `MIN_31` (`gradient`, `26.16°`)
+- `descent[1]`: `MIN_1977` (`unique`, `5.02°`)

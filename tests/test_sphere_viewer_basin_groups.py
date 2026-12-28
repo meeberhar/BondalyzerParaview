@@ -1275,7 +1275,7 @@ class TestRefinementLevel2:
         """A smoothed boundary from the previous parameter set is a lie."""
         src = SOURCE.read_text(encoding="utf-8")
         site = src.index("runtime_vertex_targets = designate_basin_vertices")
-        window = src[site : site + 4200]
+        window = src[site : site + 4600]
         assert "runtime_connection_smoothed.clear()" in window
 
     def test_the_smoothing_stats_are_exported(self) -> None:

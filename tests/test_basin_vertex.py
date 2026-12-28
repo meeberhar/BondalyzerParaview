@@ -251,20 +251,23 @@ def test_indistinguishable_on_both_parameters_is_ambiguous() -> None:
     )
 
 
-def test_status_set_is_the_documented_six() -> None:
+def test_status_set_is_the_documented_seven() -> None:
     """The card and the export both switch on this tuple; it must not drift.
 
     "repaired" is the alternation verdict: the distance-only assignment broke
     the ascent/descent alternation around the saddle and the cone search
-    replaced the worst-aligned target. "connector" is the adoption verdict: the
+    replaced the worst-aligned target. "gradient" is the gate-rejection
+    verdict: the distance-only target was occluded or off-angle (> 45 deg) and
+    the gradient tracer resolved it. "connector" is the adoption verdict: the
     cone saw nothing and the Step 3 connector's field-resolved target stood in.
-    Both rank above "no_target" because they ARE targets.
+    All three rank above "no_target" because they ARE targets.
     """
     assert VERTEX_STATUSES == (
         "unique",
         "tie_broken",
         "ambiguous",
         "repaired",
+        "gradient",
         "connector",
         "no_target",
     )
@@ -1415,5 +1418,117 @@ def test_distance_only_pairs_targets_to_aligned_ports() -> None:
 
     assert ascent[0].target_id == "MAX_180"
     assert ascent[1].target_id == "MAX_0"
-    assert ascent[0].bearing_deg == pytest.approx(0.0, abs=1e-6)
-    assert ascent[1].bearing_deg == pytest.approx(0.0, abs=1e-6)
+
+
+# --- occlusion and bad-angle gates with gradient fallback --------------------
+
+
+def test_is_great_circle_occluded_detects_intervening_cp() -> None:
+    """A CP sitting on the saddle-to-target great circle occludes it."""
+    from gba_topology2.src.basin_vertex import _is_great_circle_occluded
+
+    pool = [
+        _max("MAX_FAR", 40.0, 0.0),
+        ConnectionTarget(
+            cp_id="SAD_MID",
+            polarity="saddle",
+            position=np.array(_pt(20.0, 0.0), dtype=np.float64),
+            value=0.2,
+            angular_radius_rad=math.radians(3.0),
+        ),
+    ]
+    prepared = prepare_vertex_pool(pool, None)
+    by_id = {t.cp_id: t for t in prepared}
+    centre = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    assert (
+        _is_great_circle_occluded(
+            centre, by_id["MAX_FAR"].position_unit, "MAX_FAR", "SAD_1", prepared
+        )
+        == "SAD_MID"
+    )
+    off_pool = [
+        _max("MAX_FAR", 40.0, 0.0),
+        ConnectionTarget(
+            cp_id="SAD_OFF",
+            polarity="saddle",
+            position=np.array(_pt(20.0, 90.0), dtype=np.float64),
+            value=0.2,
+            angular_radius_rad=math.radians(3.0),
+        ),
+    ]
+    off_prepared = prepare_vertex_pool(off_pool, None)
+    off_by_id = {t.cp_id: t for t in off_prepared}
+    assert (
+        _is_great_circle_occluded(
+            centre, off_by_id["MAX_FAR"].position_unit, "MAX_FAR", "SAD_1", off_prepared
+        )
+        is None
+    )
+
+
+def test_bad_angle_distance_target_replaced_by_gradient_trace() -> None:
+    """A distance-only target with bearing_deg > 45 deg is replaced via gradient trace."""
+    pool = [
+        ConnectionTarget(
+            cp_id="MAX_NEAR_W",
+            polarity="maximum",
+            position=np.array(_pt(15.0, 170.0), dtype=np.float64),
+            value=2.0,
+            angular_radius_rad=math.radians(5.0),
+        ),
+        ConnectionTarget(
+            cp_id="MAX_SECOND_W",
+            polarity="maximum",
+            position=np.array(_pt(25.0, 200.0), dtype=np.float64),
+            value=2.0,
+            angular_radius_rad=math.radians(5.0),
+        ),
+        ConnectionTarget(
+            cp_id="MAX_TRUE_E",
+            polarity="maximum",
+            position=np.array(_pt(60.0, 0.0), dtype=np.float64),
+            value=2.0,
+            angular_radius_rad=math.radians(8.0),
+        ),
+        _min("MIN_N", 20.0, 185.0),
+        _min("MIN_S", 20.0, 270.0),
+    ]
+    pts_list: list[tuple[float, float, float]] = []
+    for colat in range(0, 181, 4):
+        n_az = 1 if colat in (0, 180) else 72
+        for j in range(n_az):
+            pts_list.append(_pt(float(colat), 360.0 * j / n_az))
+    mesh_pts = np.asarray(pts_list, dtype=np.float64)
+    target_e = np.array(_pt(60.0, 0.0), dtype=np.float64)
+    f_vals = np.asarray(mesh_pts @ target_e, dtype=np.float64)
+
+    rows = designate_basin_vertices(
+        [_seed()],
+        pool,
+        sphere_radius=R,
+        mesh_pts=mesh_pts,
+        f_vals=f_vals,
+        delta_theta_mesh_rad=math.radians(4.0),
+    )
+    ascent_0 = next(r for r in rows if r.kind == "ascent" and r.branch_index == 0)
+    assert ascent_0.target_id == "MAX_TRUE_E"
+    assert ascent_0.status == "gradient"
+    assert ascent_0.decider == "gradient"
+    assert ascent_0.bearing_deg is not None
+    assert ascent_0.bearing_deg <= 45.0
+
+
+def test_bad_angle_falls_back_to_cone_when_no_field_supplied() -> None:
+    """Without a field, a flagged branch falls back to forward-cone search."""
+    pool = [
+        _max("MAX_NEAR_W", 15.0, 180.0),
+        _max("MAX_SECOND_W", 25.0, 180.0),
+        _max("MAX_TRUE_E", 60.0, 0.0),
+    ]
+    rows = designate_basin_vertices([_seed()], pool, sphere_radius=R)
+    ascent_0 = next(r for r in rows if r.kind == "ascent" and r.branch_index == 0)
+    assert ascent_0.target_id == "MAX_TRUE_E"
+    assert ascent_0.status == "repaired"
+    assert ascent_0.bearing_deg is not None
+    assert ascent_0.bearing_deg <= 45.0

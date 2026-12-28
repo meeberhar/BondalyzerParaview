@@ -186,6 +186,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from gba_topology2.src.excision_boundary import KNearestFinder
 from gba_topology2.src.max_connection import (
     ARC_SAMPLES,
     ConnectionRay,
@@ -195,12 +196,18 @@ from gba_topology2.src.max_connection import (
     bearing_angle,
     connection_ray,
     directional_support_radius,
+    disc_entry_angle,
     target_frame_angles,
 )
 from gba_topology2.src.saddle_launch import LaunchBranch, SaddleLaunchSeed
 from gba_topology2.src.separation_matrix import (
     SeparationMatrix,
     build_separation_matrix,
+)
+from gba_topology2.src.separatrix_tracer import (
+    ExcisionRegion,
+    trace_downhill,
+    trace_uphill,
 )
 from gba_topology2.src.sphere_frame import (
     angular_distance,
@@ -213,6 +220,7 @@ from gba_topology2.src.sphere_frame import (
 )
 
 __all__ = [
+    "BAD_ANGLE_DEG",
     "DIRECTION_CONE_DEG",
     "POOL_SIZE",
     "SEPARATION_EPS_DEG",
@@ -277,6 +285,11 @@ SEPARATION_EPS_DEG = 0.05
 # nothing. Re-measure both Pd systems before changing it.
 DIRECTION_CONE_DEG = 45.0
 
+# Maximum allowed saddle-centre bearing (degrees) between a launch seed's
+# direction and the great circle to its distance-only target before the target
+# is rejected as off-angle and resolved by gradient tracing.
+BAD_ANGLE_DEG = 45.0
+
 
 # The verdicts a branch can receive, in decreasing order of confidence.
 # "connector" sits above "no_target" because it is a target the FIELD resolved
@@ -287,6 +300,7 @@ VERTEX_STATUSES: tuple[str, ...] = (
     "tie_broken",
     "ambiguous",
     "repaired",
+    "gradient",
     "connector",
     "no_target",
 )
@@ -300,6 +314,7 @@ _DECIDER_DISTANCE = "distance"
 _DECIDER_SEPARATION = "separation"
 _DECIDER_CONNECTOR = "connector"
 _DECIDER_ALTERNATION = "alternation"
+_DECIDER_GRADIENT = "gradient"
 
 
 @dataclass(frozen=True)
@@ -1555,6 +1570,191 @@ def _repair_alternation(
     return repaired, record
 
 
+def _is_great_circle_occluded(
+    centre_unit: npt.NDArray[np.float64],
+    target_unit: npt.NDArray[np.float64],
+    target_id: str,
+    saddle_id: str,
+    prepared: Sequence[_PreparedTarget],
+) -> str | None:
+    """Return the id of the first CP occluding the saddle-to-target great circle.
+
+    Tests every other CP in ``prepared`` (excluding ``saddle_id`` and
+    ``target_id``) against the great-circle segment from ``centre_unit`` to
+    ``target_unit``. A CP occludes the path when its centre lies strictly
+    between the saddle and target along the arc (``0 < along < span``) and the
+    great circle enters its directional excision disc.
+
+    Args:
+        centre_unit: Unit radial of the saddle centre, centred frame.
+        target_unit: Unit radial of the designated target, centred frame.
+        target_id: Identifier of the designated target (excluded).
+        saddle_id: Identifier of the source saddle (excluded).
+        prepared: Centred pool of all visible CPs.
+
+    Returns:
+        The ``cp_id`` of the closest occluding CP along the arc, or ``None``
+        when the great circle is clear.
+    """
+    span = angular_distance(centre_unit, target_unit)
+    if span <= 1e-12:
+        return None
+    direction = unit(tangent_project(target_unit, centre_unit))
+    if direction is None:
+        return None
+    pole = unit(np.cross(centre_unit, direction))
+    if pole is None:
+        return None
+    ray = ConnectionRay(
+        origin_unit=centre_unit,
+        direction_unit=direction,
+        pole_unit=pole,
+    )
+    blockers: list[tuple[float, str]] = []
+    for cand in prepared:
+        if cand.cp_id == saddle_id or cand.cp_id == target_id:
+            continue
+        along, cross = target_frame_angles(cand.position_unit, ray)
+        if along <= 0.0 or along >= span:
+            continue
+        rho = cand.radius_toward(direction)
+        if rho <= 0.0:
+            continue
+        entry = disc_entry_angle(along, cross, rho)
+        if entry is not None and 0.0 < entry < span:
+            blockers.append((entry, cand.cp_id))
+    if not blockers:
+        return None
+    blockers.sort(key=lambda item: (item[0], item[1]))
+    return blockers[0][1]
+
+
+def _trace_flagged_target(
+    seed: SaddleLaunchSeed,
+    branch: LaunchBranch,
+    row: VertexTarget,
+    prepared: Sequence[_PreparedTarget],
+    raw_targets: Sequence[ConnectionTarget],
+    mesh_pts: npt.NDArray[np.float64] | None,
+    f_vals: npt.NDArray[np.float64] | None,
+    sphere_radius: float,
+    delta_theta_mesh_rad: float | None,
+    center: tuple[float, float, float] | None,
+    find_k_nearest: KNearestFinder | None,
+    excision_regions: Sequence[ExcisionRegion],
+    cone_deg: float,
+) -> VertexTarget:
+    """Resolve a flagged branch via gradient tracing, or cone search if no field.
+
+    When ``mesh_pts``, ``f_vals``, and ``delta_theta_mesh_rad`` are supplied,
+    traces uphill (``ascent``) or downhill (``descent``) from the launch port
+    across the full ``raw_targets`` pool. If the trace arrives at a matching-
+    polarity CP in ``prepared``, returns a ``status="gradient"`` row with the
+    traced polyline (bridged from the saddle centre through the port). When no
+    field is provided or the trace does not arrive, falls back to
+    :func:`_cone_target` and returns the cone hit if found, or the original
+    ``row`` otherwise.
+    """
+    centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+    by_id = {t.cp_id: t for t in prepared}
+
+    if (
+        centre_unit is not None
+        and mesh_pts is not None
+        and f_vals is not None
+        and delta_theta_mesh_rad is not None
+    ):
+        centred_targets = [
+            replace(t, position=by_id[t.cp_id].position_unit)
+            for t in raw_targets
+            if t.cp_id in by_id
+        ]
+        outcome = (
+            trace_uphill(
+                start_position=branch.launch_position,
+                targets=centred_targets,
+                mesh_pts=mesh_pts,
+                f_vals=f_vals,
+                sphere_radius=sphere_radius,
+                delta_theta_mesh_rad=delta_theta_mesh_rad,
+                center=center,
+                find_k_nearest=find_k_nearest,
+                excision_regions=excision_regions,
+            )
+            if row.kind == "ascent"
+            else trace_downhill(
+                start_position=branch.launch_position,
+                targets=centred_targets,
+                mesh_pts=mesh_pts,
+                f_vals=f_vals,
+                sphere_radius=sphere_radius,
+                delta_theta_mesh_rad=delta_theta_mesh_rad,
+                center=center,
+                find_k_nearest=find_k_nearest,
+                excision_regions=excision_regions,
+            )
+        )
+        if (
+            outcome.status == "arrived"
+            and outcome.max_id is not None
+            and outcome.max_id in by_id
+        ):
+            chosen = by_id[outcome.max_id]
+            if chosen.polarity == row.polarity:
+                distance_deg = math.degrees(
+                    angular_distance(centre_unit, chosen.position_unit)
+                )
+                ray = connection_ray(seed, branch, "chord", 1.0)
+                bearing_deg: float | None = None
+                cross_track_deg: float | None = None
+                if ray is not None:
+                    bearing_deg = math.degrees(bearing_angle(chosen.position_unit, ray))
+                    cross_track_deg = math.degrees(
+                        target_frame_angles(chosen.position_unit, ray)[1]
+                    )
+                port_unit = unit(np.asarray(branch.launch_position, dtype=np.float64))
+                if port_unit is not None and outcome.path:
+                    bridge = _vertex_arc(centre_unit, port_unit, sphere_radius, center)
+                    arc_points = bridge[:-1] + outcome.path
+                else:
+                    arc_points = (
+                        outcome.path
+                        if outcome.path
+                        else _vertex_arc(
+                            centre_unit, chosen.position_unit, sphere_radius, center
+                        )
+                    )
+                return replace(
+                    row,
+                    target_id=chosen.cp_id,
+                    status="gradient",
+                    decider=_DECIDER_GRADIENT,
+                    distance_deg=distance_deg,
+                    separation_deg=distance_deg,
+                    cross_track_deg=cross_track_deg,
+                    bearing_deg=bearing_deg,
+                    target_value=chosen.value,
+                    arc_points=arc_points,
+                    seed_direction=(
+                        float(branch.tangent_direction[0]),
+                        float(branch.tangent_direction[1]),
+                        float(branch.tangent_direction[2]),
+                    ),
+                    connection_direction=connection_direction(
+                        centre_unit, chosen.position_unit
+                    ),
+                )
+
+    cone_hit = _cone_target(seed, branch, prepared, cone_deg, sphere_radius, center)
+    if cone_hit is not None:
+        return replace(
+            cone_hit,
+            branch_index=row.branch_index,
+            port_azimuth_deg=row.port_azimuth_deg,
+        )
+    return row
+
+
 def designate_basin_vertices(
     seeds: Sequence[SaddleLaunchSeed],
     targets: Sequence[ConnectionTarget],
@@ -1564,13 +1764,23 @@ def designate_basin_vertices(
     tie_margin_deg: float = TIE_MARGIN_DEG,
     cone_deg: float = DIRECTION_CONE_DEG,
     connectors: Sequence[MaxConnection | MinConnection] | None = None,
+    *,
+    bad_angle_deg: float = BAD_ANGLE_DEG,
+    mesh_pts: npt.NDArray[np.float64] | None = None,
+    f_vals: npt.NDArray[np.float64] | None = None,
+    delta_theta_mesh_rad: float | None = None,
+    find_k_nearest: KNearestFinder | None = None,
+    excision_regions: Sequence[ExcisionRegion] = (),
 ) -> list[VertexTarget]:
     """Designate the basin vertex of every launch branch of every saddle.
 
-    The designation is DISTANCE-ONLY: the separation matrix supplies the ``k``
-    nearest maxima and ``k`` nearest minima for each saddle (``k`` = fold
-    order), and the branches of each polarity are matched to those candidates
-    one-to-one, nearest first. The old bearing-cone gate is not applied here.
+    The primary designation is DISTANCE-ONLY: the separation matrix supplies the
+    ``k`` nearest maxima and ``k`` nearest minima for each saddle (``k`` = fold
+    order), and the branches of each polarity are paired to those candidates by
+    azimuthal port alignment. Any assigned branch whose great circle is occluded
+    by another CP in ``targets`` or whose saddle-centre ``bearing_deg`` exceeds
+    ``bad_angle_deg`` is resolved by gradient tracing from its launch port (or
+    forward-cone search when no field is supplied).
 
     Every branch of every seed is answered, ascent and descent alike, in seed
     order and then branch order, so the table is stable across rebuilds and a
@@ -1583,26 +1793,32 @@ def designate_basin_vertices(
         targets: The visible critical points -- maxima, minima and saddles --
             as built by
             :func:`gba_topology2.src.max_connection.build_connection_pool`.
-            Only the extrema of the matching polarity are candidates; saddles
-            in the pool are ignored, because a vertex is an extremum.
+            Extrema of the matching polarity are candidates; all CPs in the
+            pool participate in the great-circle occlusion check.
         sphere_radius: Atom sphere radius.
         center: World-frame nucleus when ``targets`` carry world positions.
         pool_size: How many nearest same-polarity extrema to pool per branch.
         tie_margin_deg: Distance gap that makes a nearest candidate a decision.
         cone_deg: Forward-cone half-angle of "the general direction".
         connectors: The Step 3 connector tables (ascent and descent
-            concatenated). When supplied, a branch the cone leaves
-            ``"no_target"`` adopts that branch's connected connector target as
-            ``status="connector"`` -- the field's verdict outranks the cone's
-            silence. None (the default) keeps the pure cone rule, which is what
-            the geodesic unit tests pin.
+            concatenated). When supplied, a branch left ``"no_target"`` adopts
+            that branch's connected connector target as ``status="connector"``.
+        bad_angle_deg: Maximum allowed ``bearing_deg`` before a distance-only
+            target is rejected as off-angle and resolved by gradient tracing.
+        mesh_pts: (N, 3) mesh vertices in centred frame for gradient tracing.
+        f_vals: (N,) field values on ``mesh_pts`` for gradient tracing.
+        delta_theta_mesh_rad: Intrinsic mesh pitch (radians) for gradient tracing.
+        find_k_nearest: Spatial index over ``mesh_pts`` for gradient tracing.
+        excision_regions: Excision regions the gradient tracer may transit
+            without terminating inside.
 
     Returns:
         One :class:`VertexTarget` per (seed, branch), in input order.
         Deterministic: the target depends only on the candidate SET and, when
-        supplied, the connector table.
+        supplied, the field / connector table.
     """
     prepared = prepare_vertex_pool(targets, center)
+    by_id = {t.cp_id: t for t in prepared}
     matrix = build_separation_matrix(seeds, targets, center=center)
     adopted = _connector_lookup(connectors) if connectors is not None else {}
     out: list[VertexTarget] = []
@@ -1611,7 +1827,48 @@ def designate_basin_vertices(
         rows, _record = _repair_alternation(
             seed, rows, prepared, sphere_radius, center, cone_deg
         )
+        centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
+        checked: list[VertexTarget] = []
         for target in rows:
+            if (
+                target.target_id is not None
+                and target.target_id in by_id
+                and centre_unit is not None
+            ):
+                bad_angle = (
+                    target.bearing_deg is not None
+                    and target.bearing_deg > bad_angle_deg
+                )
+                occluded = (
+                    _is_great_circle_occluded(
+                        centre_unit,
+                        by_id[target.target_id].position_unit,
+                        target.target_id,
+                        seed.saddle_id,
+                        prepared,
+                    )
+                    is not None
+                )
+                if bad_angle or occluded:
+                    branch = _branch_for_row(seed, target)
+                    if branch is not None:
+                        target = _trace_flagged_target(
+                            seed,
+                            branch,
+                            target,
+                            prepared,
+                            targets,
+                            mesh_pts,
+                            f_vals,
+                            sphere_radius,
+                            delta_theta_mesh_rad,
+                            center,
+                            find_k_nearest,
+                            excision_regions,
+                            cone_deg,
+                        )
+            checked.append(target)
+        for target in checked:
             if target.status == "no_target":
                 target = _adopt_connector(target, seed, prepared, center, adopted)
             out.append(target)

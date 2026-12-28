@@ -1384,11 +1384,17 @@ def stage_vertices(ctx: RunContext) -> dict[str, Any]:
     """
     if not ctx.connection_stats:
         raise RuntimeError("the 'connect' stage must run before 'vertices'")
+    regions = excision_regions([u.as_cluster for u in ctx.units])
     ctx.vertex_targets = designate_basin_vertices(
         seeds=[*ctx.seeds, *ctx.unverified_seeds],
         targets=ctx.connection_pool,
         sphere_radius=ctx.sphere_radius,
         center=ctx.center,
+        mesh_pts=ctx.pts,
+        f_vals=ctx.f_vals,
+        delta_theta_mesh_rad=ctx.delta_theta_rad,
+        find_k_nearest=ctx.locator,
+        excision_regions=regions,
     )
     ctx.vertex_stats = summarize_vertex_targets(ctx.vertex_targets)
     return dict(ctx.vertex_stats)

@@ -5120,6 +5120,11 @@ def run_sphere_viewer(
             # atom 9: SAD_8294 descent 1 was gate "behind" for the ray, the
             # gradient fall reached E-MIN_MC4, and the cone drew nothing.
             connectors=[*runtime_max_connections, *runtime_min_connections],
+            mesh_pts=session.pts_np,
+            f_vals=f_vals_np,
+            delta_theta_mesh_rad=dtheta,
+            find_k_nearest=session.locator,
+            excision_regions=connection_regions,
         )
         state.basin_vertex_stats = summarize_vertex_targets(runtime_vertex_targets)
         state.basin_vertex_list = [
