@@ -1532,3 +1532,201 @@ def test_bad_angle_falls_back_to_cone_when_no_field_supplied() -> None:
     assert ascent_0.status == "repaired"
     assert ascent_0.bearing_deg is not None
     assert ascent_0.bearing_deg <= 45.0
+
+
+def test_crossing_branch_keys_flags_same_polarity_crossings() -> None:
+    """Two crossing same-polarity arcs are flagged; non-crossing/opposite-polarity are not."""
+    from gba_topology2.src.basin_vertex import _crossing_branch_keys
+
+    # Two ascent arcs crossing at the pole (0, 0, 1):
+    #   SAD_A[0]: (-10, 0) -> (+10, 0)
+    #   SAD_B[0]: (0, -10) -> (0, +10)
+    # One descent arc crossing both, which must NOT trigger a crossing with ascent.
+    rows = [
+        VertexTarget(
+            saddle_id="SAD_A",
+            branch_index=0,
+            kind="ascent",
+            polarity="maximum",
+            target_id="MAX_A",
+            status="unique",
+            arc_points=(_pt(10.0, 180.0), _pt(10.0, 0.0)),
+        ),
+        VertexTarget(
+            saddle_id="SAD_B",
+            branch_index=0,
+            kind="ascent",
+            polarity="maximum",
+            target_id="MAX_B",
+            status="unique",
+            arc_points=(_pt(10.0, 270.0), _pt(10.0, 90.0)),
+        ),
+        VertexTarget(
+            saddle_id="SAD_C",
+            branch_index=0,
+            kind="descent",
+            polarity="minimum",
+            target_id="MIN_C",
+            status="unique",
+            arc_points=(_pt(10.0, 225.0), _pt(10.0, 45.0)),
+        ),
+    ]
+    flagged = _crossing_branch_keys(rows, center=None)
+    assert flagged == {("SAD_A", 0, "ascent"), ("SAD_B", 0, "ascent")}
+
+
+def test_crossing_same_polarity_arcs_resolved_by_gradient_trace() -> None:
+    """Crossing same-polarity distance-only arcs are re-resolved via gradient trace."""
+
+    def _north_seed(sid: str, pos: tuple[float, float, float]) -> SaddleLaunchSeed:
+        p = np.array(pos, dtype=np.float64)
+        north = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        t_n = north - float(np.dot(north, p)) * p
+        t_n /= float(np.linalg.norm(t_n))
+        t_e = np.cross(p, t_n)
+        t_e /= float(np.linalg.norm(t_e))
+        ring = math.radians(RING_DEG)
+
+        def _mk(idx: int, d: np.ndarray, kind: str) -> LaunchBranch:
+            lp = math.cos(ring) * p + math.sin(ring) * d
+            return LaunchBranch(
+                kind=kind,
+                sector_index=idx,
+                tangent_direction=(float(d[0]), float(d[1]), float(d[2])),
+                launch_position=(float(lp[0]), float(lp[1]), float(lp[2])),
+                sector_width_rad=math.radians(60.0),
+                sector_centroid_value=1.0,
+            )
+
+        return SaddleLaunchSeed(
+            saddle_id=sid,
+            saddle_position=pos,
+            saddle_value=0.5,
+            vertex_id=-1,
+            multiplicity=1,
+            fold_order=2,
+            index_agrees=True,
+            ascent_branches=[_mk(0, t_n, "ascent"), _mk(1, -t_n, "ascent")],
+            descent_branches=[_mk(0, t_e, "descent"), _mk(1, -t_e, "descent")],
+            ring_radius_rad=ring,
+        )
+
+    # SAD_A at (35, 340) and SAD_B at (35, 20):
+    # MAX_1 at (18, 25) is ~24 deg from SAD_A and ~18 deg from SAD_B.
+    # MAX_2 at (18, 335) is ~18 deg from SAD_A and ~24 deg from SAD_B.
+    # Wait: if MAX_1 is closer to SAD_B, and MAX_2 is closer to SAD_A, they wouldn't cross!
+    # To make them CROSS: SAD_A (at 35, 340) must get MAX_1 (at 18, 25), and SAD_B (at 35, 20)
+    # must get MAX_2 (at 18, 335). That happens when MAX_1 and MAX_2 are the ONLY two
+    # maxima within ~40 deg, and SAD_A's port 0 points toward MAX_1? No, both ports point north.
+    # Wait: if SAD_A has ONLY MAX_1 (24 deg) and MAX_S (140 deg) and MAX_NORTH (50 deg)? No, MAX_2 is 18 deg.
+    # Simpler: put SAD_A at (30, 340) with MAX_1 at (15, 20) and MAX_2 at (15, 340) —
+    # NO, SAD_A at (30, 340) is closer to MAX_2 (15 deg) than MAX_1 (32 deg).
+    # Instead, give SAD_A a second saddle? No, just make MAX_B_ONLY at (10, 340) and MAX_A_ONLY at (10, 20)?
+    # Even simpler: MAX_CROSS_E at (30, 30) and MAX_CROSS_W at (30, 330) are closer to SAD_B and SAD_A,
+    # UNLESS SAD_A's port 0 points to (30, 30) and SAD_B's port 0 points to (30, 330), while
+    # MAX_NORTH at (0, 0) is further (35 deg)!
+    # Let's check: SAD_A at (30, 350), port 0 points to az=10 -> toward (15, 30) where MAX_1 sits (21 deg).
+    # SAD_B at (30, 10), port 0 points to az=350 -> toward (15, 330) where MAX_2 sits (21 deg).
+    # Wait: if MAX_1 is at (15, 30) and MAX_2 is at (15, 330), distance from SAD_A(30,350) to MAX_2(15,330)
+    # is ~21 deg and to MAX_1(15,30) is ~29 deg! So distance-only picks both MAX_1 and MAX_2 for SAD_A
+    # (k=2), and pairs them by port azimuth! If SAD_A's port 0 points toward MAX_1 (az_gap small) and
+    # port 1 points south (180 deg), port 0 takes MAX_1 (crossed) and port 1 takes MAX_2!
+    # Yes! Put MAX_1 at (15, 30) and MAX_2 at (15, 330), with MAX_SOUTH at (120, 0) far away.
+    # For SAD_A(30, 350): port 0 points NE (toward MAX_1, bearing ~20 deg), port 1 points SW.
+    # For SAD_B(30, 10): port 0 points NW (toward MAX_2, bearing ~20 deg), port 1 points SE.
+    # Both saddles pick {MAX_1, MAX_2} as their 2 nearest maxima, and port 0 of SAD_A pairs with MAX_1,
+    # port 0 of SAD_B pairs with MAX_2 — so SAD_A[0]->MAX_1 and SAD_B[0]->MAX_2 CROSS at (22, 0)!
+    def _aimed_seed(
+        sid: str, pos: tuple[float, float, float], aim_pos: tuple[float, float, float]
+    ) -> SaddleLaunchSeed:
+        p = np.array(pos, dtype=np.float64)
+        a = np.array(aim_pos, dtype=np.float64)
+        t_a = a - float(np.dot(a, p)) * p
+        t_a /= float(np.linalg.norm(t_a))
+        t_e = np.cross(p, t_a)
+        t_e /= float(np.linalg.norm(t_e))
+        ring = math.radians(RING_DEG)
+
+        def _mk(idx: int, d: np.ndarray, kind: str) -> LaunchBranch:
+            lp = math.cos(ring) * p + math.sin(ring) * d
+            return LaunchBranch(
+                kind=kind,
+                sector_index=idx,
+                tangent_direction=(float(d[0]), float(d[1]), float(d[2])),
+                launch_position=(float(lp[0]), float(lp[1]), float(lp[2])),
+                sector_width_rad=math.radians(60.0),
+                sector_centroid_value=1.0,
+            )
+
+        return SaddleLaunchSeed(
+            saddle_id=sid,
+            saddle_position=pos,
+            saddle_value=0.5,
+            vertex_id=-1,
+            multiplicity=1,
+            fold_order=2,
+            index_agrees=True,
+            ascent_branches=[_mk(0, t_a, "ascent"), _mk(1, -t_a, "ascent")],
+            descent_branches=[_mk(0, t_e, "descent"), _mk(1, -t_e, "descent")],
+            ring_radius_rad=ring,
+        )
+
+    pool = [
+        ConnectionTarget(
+            cp_id="MAX_1",
+            polarity="maximum",
+            position=np.array(_pt(15.0, 30.0), dtype=np.float64),
+            value=2.0,
+            angular_radius_rad=math.radians(5.0),
+        ),
+        ConnectionTarget(
+            cp_id="MAX_2",
+            polarity="maximum",
+            position=np.array(_pt(15.0, 330.0), dtype=np.float64),
+            value=2.0,
+            angular_radius_rad=math.radians(5.0),
+        ),
+        ConnectionTarget(
+            cp_id="MAX_NORTH",
+            polarity="maximum",
+            position=np.array(_pt(0.0, 0.0), dtype=np.float64),
+            value=3.0,
+            angular_radius_rad=math.radians(8.0),
+        ),
+    ]
+    pts_list: list[tuple[float, float, float]] = []
+    for colat in range(0, 181, 4):
+        n_az = 1 if colat in (0, 180) else 72
+        for j in range(n_az):
+            pts_list.append(_pt(float(colat), 360.0 * j / n_az))
+    mesh_pts = np.asarray(pts_list, dtype=np.float64)
+    # Field peaks at +z (MAX_NORTH) so +grad from both ascent[0] ports climbs to MAX_NORTH.
+    f_vals = np.asarray(mesh_pts[:, 2], dtype=np.float64)
+
+    rows = designate_basin_vertices(
+        [
+            _aimed_seed("SAD_A", _pt(30.0, 350.0), _pt(15.0, 30.0)),
+            _aimed_seed("SAD_B", _pt(30.0, 10.0), _pt(15.0, 330.0)),
+        ],
+        pool,
+        sphere_radius=R,
+        mesh_pts=mesh_pts,
+        f_vals=f_vals,
+        delta_theta_mesh_rad=math.radians(4.0),
+    )
+    a0 = next(
+        r
+        for r in rows
+        if r.saddle_id == "SAD_A" and r.kind == "ascent" and r.branch_index == 0
+    )
+    b0 = next(
+        r
+        for r in rows
+        if r.saddle_id == "SAD_B" and r.kind == "ascent" and r.branch_index == 0
+    )
+    # Both crossing branches are re-resolved by gradient tracing (status == "gradient"),
+    # and neither keeps its crossed distance-only assignment (SAD_A -> MAX_1, SAD_B -> MAX_2).
+    assert a0.status == "gradient"
+    assert b0.status == "gradient"
+    assert a0.target_id != "MAX_1"
+    assert b0.target_id != "MAX_2"

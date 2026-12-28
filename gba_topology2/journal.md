@@ -10837,3 +10837,15 @@ interleaved around the saddle.
 - `ascent[1]`: `MAX_3553` (`unique`, `8.35°`)
 - `descent[0]`: `E-MIN_MC2` (`85.95°`) → `MIN_31` (`gradient`, `26.16°`)
 - `descent[1]`: `MIN_1977` (`unique`, `5.02°`)
+
+### [Entry 25] Same-polarity crossing resolution via gradient tracing in `basin_vertex`
+
+**Problem.** On `Image1_atom21_20261228T043340Z_params.json`, `E-SAD_MC8 descent[1] -> E-MIN_MC2` had `bearing_deg = 19.68° <= 45°` and passed `2.0°` clear of `E-MAX_MC13`'s excision disc (`cross = 5.64° > rho = 3.64°`), so neither the angle gate nor the occlusion gate flagged it — even though it crossed `SAD_361 descent[0] -> MIN_31` at `86.03°`.
+
+**Changes.**
+- `basin_vertex._crossing_branch_keys`: runs `arc_crossings.find_crossings` per polarity (`ascent`, `descent`) on the designated `VertexTarget` arcs and returns the `(saddle_id, branch_index, kind)` keys of every arc participating in a `category == "crossing"` intersection.
+- `basin_vertex.designate_basin_vertices`: when field inputs (`mesh_pts`, `f_vals`, `delta_theta_mesh_rad`) are supplied, re-resolves every crossing branch (not already `status == "gradient"`) via `_trace_flagged_target`. `_is_great_circle_occluded` is retained because crossing detection only catches same-polarity intersections, whereas occlusion catches opposite-polarity CPs blocking a straight connector.
+- `tests/test_basin_vertex.py`: added `_crossing_branch_keys` and crossing gradient-resolution tests.
+
+**Measured on `Image1_atom21_20261228T043340Z_params.json`.**
+- `E-SAD_MC8 descent[1]`: `E-MIN_MC2` (`91.07°`) → `MIN_31` (`gradient`, `20.72°`), eliminating the crossing with `SAD_361[0] -> MIN_31`.

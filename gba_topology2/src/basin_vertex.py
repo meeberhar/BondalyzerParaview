@@ -186,6 +186,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from gba_topology2.src.arc_crossings import Arc, find_crossings
 from gba_topology2.src.excision_boundary import KNearestFinder
 from gba_topology2.src.max_connection import (
     ARC_SAMPLES,
@@ -1755,6 +1756,49 @@ def _trace_flagged_target(
     return row
 
 
+def _crossing_branch_keys(
+    rows: Sequence[VertexTarget],
+    center: tuple[float, float, float] | None,
+) -> set[tuple[str, int, str]]:
+    """Return ``(saddle_id, branch_index, kind)`` for every crossing same-polarity arc.
+
+    Separatrices of the same polarity (ascent-ascent or descent-descent) cannot
+    cross on a planar sphere. Any pair flagged as ``category == "crossing"`` by
+    :func:`gba_topology2.src.arc_crossings.find_crossings` is returned so both
+    branches can be re-resolved by gradient tracing.
+    """
+    flagged: set[tuple[str, int, str]] = set()
+    for kind in ("ascent", "descent"):
+        arcs: list[Arc] = []
+        key_by_id: dict[str, tuple[str, int, str]] = {}
+        for row in rows:
+            if row.kind != kind or not row.has_target or len(row.arc_points) < 2:
+                continue
+            pts = (
+                tuple(to_local(pt, center) for pt in row.arc_points)
+                if center is not None
+                else row.arc_points
+            )
+            arc_id = f"{row.saddle_id}[{row.branch_index}]"
+            key_by_id[arc_id] = (row.saddle_id, row.branch_index, row.kind)
+            arcs.append(
+                Arc(
+                    arc_id=arc_id,
+                    source_id=row.saddle_id,
+                    target_id=row.target_id,
+                    points=pts,
+                )
+            )
+        for crossing in find_crossings(arcs):
+            if not crossing.is_crossing:
+                continue
+            if crossing.a_id in key_by_id:
+                flagged.add(key_by_id[crossing.a_id])
+            if crossing.b_id in key_by_id:
+                flagged.add(key_by_id[crossing.b_id])
+    return flagged
+
+
 def designate_basin_vertices(
     seeds: Sequence[SaddleLaunchSeed],
     targets: Sequence[ConnectionTarget],
@@ -1819,6 +1863,7 @@ def designate_basin_vertices(
     """
     prepared = prepare_vertex_pool(targets, center)
     by_id = {t.cp_id: t for t in prepared}
+    seed_by_id = {s.saddle_id: s for s in seeds}
     matrix = build_separation_matrix(seeds, targets, center=center)
     adopted = _connector_lookup(connectors) if connectors is not None else {}
     out: list[VertexTarget] = []
@@ -1828,7 +1873,6 @@ def designate_basin_vertices(
             seed, rows, prepared, sphere_radius, center, cone_deg
         )
         centre_unit = unit(np.asarray(seed.saddle_position, dtype=np.float64))
-        checked: list[VertexTarget] = []
         for target in rows:
             if (
                 target.target_id is not None
@@ -1867,11 +1911,48 @@ def designate_basin_vertices(
                             excision_regions,
                             cone_deg,
                         )
-            checked.append(target)
-        for target in checked:
-            if target.status == "no_target":
-                target = _adopt_connector(target, seed, prepared, center, adopted)
             out.append(target)
+
+    # Same-polarity arcs cannot cross on a planar sphere. When a field is
+    # available, re-resolve every branch involved in a same-polarity crossing
+    # via gradient tracing from its launch port.
+    if mesh_pts is not None and f_vals is not None and delta_theta_mesh_rad is not None:
+        crossing_keys = _crossing_branch_keys(out, center)
+        if crossing_keys:
+            resolved: list[VertexTarget] = []
+            for target in out:
+                key = (target.saddle_id, target.branch_index, target.kind)
+                if key in crossing_keys and target.status != "gradient":
+                    seed_opt = seed_by_id.get(target.saddle_id)
+                    branch = (
+                        _branch_for_row(seed_opt, target)
+                        if seed_opt is not None
+                        else None
+                    )
+                    if seed_opt is not None and branch is not None:
+                        target = _trace_flagged_target(
+                            seed_opt,
+                            branch,
+                            target,
+                            prepared,
+                            targets,
+                            mesh_pts,
+                            f_vals,
+                            sphere_radius,
+                            delta_theta_mesh_rad,
+                            center,
+                            find_k_nearest,
+                            excision_regions,
+                            cone_deg,
+                        )
+                resolved.append(target)
+            out = resolved
+
+    for idx, target in enumerate(out):
+        if target.status == "no_target":
+            seed_opt = seed_by_id.get(target.saddle_id)
+            if seed_opt is not None:
+                out[idx] = _adopt_connector(target, seed_opt, prepared, center, adopted)
     return out
 
 
