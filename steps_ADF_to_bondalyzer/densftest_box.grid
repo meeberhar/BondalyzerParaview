@@ -1,7 +1,7 @@
-# from Arwen_TS.run | atom list = B23, C26, C28, C30 | atoms B23 C26 C28 C30 | pad = 1.00000000
+# from CH3Br_geom.run | atom list = all | atoms C1 H2 H3 H4 Br5 | pad = 2.50000000
 # BoxMaker box: origin and edge lengths in angstrom.
 # Each direction row is 'ux uy uz length' with (ux, uy, uz) a unit vector.
-ORIGIN  -1.00000000   -1.00000000   -1.00000000
-  1.00000000    0.00000000    0.00000000    4.20954395
-  0.00000000    1.00000000    0.00000000    3.85440580
-  0.00000000    0.00000000    1.00000000    3.22090121
+ORIGIN  -3.13236781   -3.13236781   -3.13236781
+  1.00000000    0.00000000    0.00000000    6.74345950
+  0.00000000    1.00000000    0.00000000    6.74345950
+  0.00000000    0.00000000    1.00000000    6.74345950
