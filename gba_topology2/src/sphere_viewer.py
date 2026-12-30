@@ -334,6 +334,7 @@ from gba_topology2.src.string_aggregator import (
     MacroString,
     aggregate_cluster_strings,
 )
+from gba_topology2.src.topology_validator import validate_basin_topology
 from gba_topology2.src.viewer_memory import ViewerMemory
 from gba_topology2.src.wedge_scene import (
     INNER_COLOR,
@@ -3882,6 +3883,11 @@ def run_sphere_viewer(
     _connection_graph = None
     state.minimum_basins = None
     state.maximum_basins = None
+    # Basin-boundary validity report (topology_validator): merged per-polarity
+    # verdicts plus a global ``valid`` flag, refreshed whenever either side's
+    # basins are (re)computed. ``topology_validation_text`` is the drawer chip.
+    state.topology_validation = None
+    state.topology_validation_text = "not assessed yet"
     # Absolute path of the most recent "Save Parameters" JSON, for the
     # drawer confirmation chip. Export-only: deliberately absent from
     # DEFAULT_UI_STATE and the @state.change decorator (it triggers no
@@ -5399,6 +5405,8 @@ def run_sphere_viewer(
         _connection_graph = None
         state.minimum_basins = None
         state.maximum_basins = None
+        state.topology_validation = None
+        state.topology_validation_text = "not assessed yet"
         # The basin overlay is drawn from the tables that just went away, so it
         # goes with them -- both groups, in both their switches' states. The
         # selection refresh below redraws the side that is still selected.
@@ -7721,6 +7729,8 @@ def run_sphere_viewer(
         state.sphere_total_integrals = {}
         state.minimum_basins = None
         state.maximum_basins = None
+        state.topology_validation = None
+        state.topology_validation_text = "not assessed yet"
         state.selected_cp = None
         state.selected_cluster = None
         state.selected_catastrophe = None
@@ -8063,6 +8073,8 @@ def run_sphere_viewer(
         state.sphere_total_integrals = {}
         state.minimum_basins = None
         state.maximum_basins = None
+        state.topology_validation = None
+        state.topology_validation_text = "not assessed yet"
         state.params_last_loaded_path = os.path.abspath(path)
         print(f"[sphere_viewer] Parameters loaded from: {os.path.abspath(path)}")
 
@@ -9008,6 +9020,38 @@ def run_sphere_viewer(
             ),
         }
 
+    def _publish_topology_validation(polarity: str, side_report: dict) -> None:
+        """Merge one polarity's validation verdicts into the viewer state.
+
+        Args:
+            polarity: ``"minimum"`` or ``"maximum"`` -- the side being
+                refreshed (the other side keeps its last verdicts).
+            side_report: One polarity section of
+                :func:`validate_basin_topology`'s report.
+        """
+        current = dict(state.topology_validation or {})
+        empty: dict = {"n_basins": 0, "n_valid": 0, "per_basin": {}}
+        current.setdefault("minimum", empty)
+        current.setdefault("maximum", empty)
+        current[polarity] = side_report
+        current["valid"] = all(
+            side["n_valid"] == side["n_basins"]
+            for side in (current["minimum"], current["maximum"])
+        )
+        state.topology_validation = current
+        min_side, max_side = current["minimum"], current["maximum"]
+        state.topology_validation_text = (
+            f"{'VALID' if current['valid'] else 'INVALID'} -- "
+            f"min {min_side['n_valid']}/{min_side['n_basins']}, "
+            f"max {max_side['n_valid']}/{max_side['n_basins']}"
+        )
+        for basin_id, verdict in side_report["per_basin"].items():
+            if not verdict["valid"]:
+                for reason in verdict["reasons"]:
+                    print(
+                        f"[sphere_viewer] Invalid {polarity} basin {basin_id}: {reason}"
+                    )
+
     def _ensure_maximum_basins() -> dict[str, MaximumBasin]:
         """Fill and return the maximum-basin cache without painting.
 
@@ -9047,6 +9091,20 @@ def run_sphere_viewer(
             # minimum side's export is left to compute_and_show_basin, which
             # already owns it; only the new key is written here.
             state.maximum_basins = serialize_maximum_basins(_maximum_basins_cache)
+            # Validate the hill-side topology just computed against the SAME
+            # effective tables the render draws from; failures print per-basin
+            # reasons and refresh the drawer verdict line.
+            try:
+                _report = validate_basin_topology(
+                    {},
+                    _maximum_basins_cache,
+                    conn_eff,
+                    descent_eff,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                print(f"[sphere_viewer] topology validation failed: {exc}")
+            else:
+                _publish_topology_validation("maximum", _report["maximum"])
         return _maximum_basins_cache or {}
 
     @ctrl.add("compute_and_show_max_basin")
@@ -9141,6 +9199,19 @@ def run_sphere_viewer(
                 build_connection_graph(conn_objs)
             )
             state.minimum_basins = serialize_minimum_basins(_minimum_basins_cache)
+            # Validate the valley-side topology just computed against the SAME
+            # effective tables the render draws from.
+            try:
+                _report = validate_basin_topology(
+                    _minimum_basins_cache,
+                    {},
+                    conn_eff,
+                    descent_eff,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                print(f"[sphere_viewer] topology validation failed: {exc}")
+            else:
+                _publish_topology_validation("minimum", _report["minimum"])
         return _minimum_basins_cache or {}
 
     @ctrl.add("compute_and_show_basin")
@@ -12685,6 +12756,16 @@ def run_sphere_viewer(
                                         classes="text-warning text-caption",
                                     ):
                                         html.Div("{{ w }}")
+
+                            # Whole-topology validity verdict (topology_validator):
+                            # one line over BOTH polarities -- every minimum basin
+                            # boundary must be a closed alternating saddle/maxima
+                            # cycle and every maximum one over saddles/minima, with
+                            # the closure (drain/ascent) consistency checked too.
+                            html.Div(
+                                "Topology: {{ topology_validation_text }}",
+                                classes="mt-1 pa-2 rounded surface text-caption",
+                            )
 
                             with html.Div(v_if="show_max_saddle_arcs"):
                                 with html.Div(classes="mt-2 pa-2 rounded surface"):

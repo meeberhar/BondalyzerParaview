@@ -629,6 +629,10 @@ PARAM_METRIC_KEYS: tuple[str, ...] = (
     # find_maximum_basins consumes the two tables stage_minimum_basins already
     # builds. Saved with them, a ring on a hill is citable from the file.
     "maximum_basins",
+    # Live basin-boundary validity verdicts (topology_validator): closed
+    # alternating saddle cycles per basin plus the global flag. Saved so a
+    # snapshot that showed INVALID rings replays to the same verdicts.
+    "topology_validation",
     # basin v10: the descent drain table (the adjacency) and its summary.
     # Absent in a v9-era file -- the feature did not exist, never computed-empty.
     "min_connections_list",
