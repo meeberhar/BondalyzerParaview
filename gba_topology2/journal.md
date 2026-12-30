@@ -10736,3 +10736,73 @@ boundary.
   - `cd46f3a`: aim angle (`bearing_deg`) and `seed_direction` / `connection_direction` on `VertexTarget`, `connection_refine` gating on `bearing_deg` with `cross_track_deg` fallback, and direction maps staged in viewer / `diagnose_params`.
   - `033bc35`: port-aligned distance pairing in `_distance_only_targets` and 1-to-1 correspondence checks in `refinement_coverage`.
   - `f4c99ef` & `634a910`: wedge Zone 0 `resolve_zone0_field` / `_wedge_zone0_field` updated to always trace `Electron Density` regardless of `selected_field`.
+
+## 2026-07-28 — Per-atom/per-field viewer settings memory (params schema v19)
+
+**Feature.** The viewer now remembers settings per `(atom, field)` pair. One
+entry per viewed pair lives in `<stem>_viewer_memory.json` beside the `.plt`
+(auto-saved atomically on every change); switching atom or field captures the
+pair being left and restores the pair being entered. A first-time pair inherits
+a copy of the previously viewed pair's *settings* — controls, selection id and
+camera — while its `input`/`output` sections start empty, so outputs are always
+what the current pair's pipeline recomputes, never a copy of another pair's.
+Startup without `--params` restores the launch pair from memory.
+
+**Schema v19.** `save_params_to_dict` nests the payload into three sections —
+`input` (run context + mesh/geometry descriptors, copied from the live
+session), `settings.params` (the full control dict; `selection` and `camera`
+fold in as settings sub-sections) and `output` (the derived metrics).
+`PARAMS_SCHEMA_VERSION` is 19 and v18 joins
+`PARAM_LEGACY_SCHEMA_VERSIONS`: `params_schema.normalize_payload_sections`
+maps a v19 payload back onto the flat v18 section names
+(`params`/`context`/`derived_metrics`/`selection`/`camera`) at read time, so
+the viewer restore path, `params_loader` and older files all see one shape;
+`diagnose_params.py` normalizes on read, so its flat
+`payload["derived_metrics"]` diff works unchanged.
+
+**Memory module.** `src/viewer_memory.py` is pure and headless:
+`ViewerMemory(plt_path)` lazily loads, keys entries `(int atom, str field)`,
+`put`/`save` deep-copy and write atomically (tmp + `os.replace`).
+`default_memory_path` follows the companion-file convention.
+
+**Wiring** (`sphere_viewer.py`): control changes refresh the current entry
+(cheap control-key copy); `selected_field` switches, atom adoption, explicit
+snapshot saves and startup flush the memory; restore goes through the existing
+`resolve_restore_plan`/`apply_restore_plan` path, so a stored entry from
+another file/atom reloads correctly.
+
+**Diagnose.** `diagnose_params.py` accepts a memory file directly:
+`select_memory_entries(payload, selectors)` plus `--entry ATOM[:FIELD]`
+(repeatable) replay selected entries sequentially, printing a per-entry
+reproduce check and a summary; exit code 0 only when all selected entries
+reproduce.
+
+tests: `tests/test_viewer_memory.py` (pure module),
+`tests/test_sphere_viewer_memory.py` (wiring + inheritance contract), extended
+`tests/test_params_loader.py` / `test_sphere_viewer_params_export.py` (v19
+sections, v18 backward fold) and `tests/test_diagnose_params.py` (selector
+helpers).
+
+---
+
+## Entry 035 — Human-readable atom names in memory files and snapshot names (2026-07-29)
+
+**Why.** The viewer-memory JSON keyed atom sections by bare numbers
+(`"entries": {"1": ...}`) and snapshot files were named
+`<stem>_atom<N>_<stamp>_params.json`; both forced a lookup before you could
+tell which atom a record belonged to, while the viewer itself always shows
+`C1`/`Pd1`-style names.
+
+**What.** `viewer_memory.py` schema v2: each atom section is keyed by the
+display name and carries `{"atom_number": N, "fields": {...}}`; v1 files
+(numeric keys) still load and are migrated in memory. `ViewerMemory.put`
+records `atom_name`, and the viewer passes `session.atom_info["atom_name"]`.
+`params_schema.default_params_path`/`unique_params_path` accept an
+`atom_name` and name snapshots `<stem>_<atom_name>_<stamp>_params.json`,
+sanitized via `sanitize_atom_name` with an `atom<N>` fallback.
+`diagnose_params.py --entry` now accepts the atom number *or* display name
+(case-insensitive).
+
+tests: `tests/test_viewer_memory.py` (v2 layout, v1 migration, name fallback),
+`tests/test_sphere_viewer_params_export.py` (named snapshot paths,
+sanitization), `tests/test_diagnose_params.py` (name selectors).

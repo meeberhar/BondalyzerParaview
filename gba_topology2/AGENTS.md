@@ -61,7 +61,8 @@ investigated.
    `uv run python gba_topology2/src/sphere_viewer.py <file>.plt`, set the
    controls that expose the problem, and observe it.
 2. **User clicks "Save Parameters"** (toolbar button). This writes
-   `<stem>_atom<N>_<stamp>_params.json` (e.g. `Pd_atom1_20261205T153350Z_params.json`)
+   `<stem>_<atom_name>_<stamp>_params.json` (e.g. `Pd_C1_20261205T153350Z_params.json`;
+   `atom<N>` is used when the mesh carries no display name)
    **next to the `.plt`** — i.e. into
    `../Data/PLT/`, not the workspace root — and echoes the absolute
    path to the terminal and to a confirmation chip in the drawer. The
@@ -69,7 +70,7 @@ investigated.
    list), the view camera, and the derived metrics.
 3. **User describes the issue** and **points the agent at the exported
    params file** (the path the viewer echoed, typically
-   `../Data/PLT/<stem>_atom<N>_<stamp>_params.json`). The stamp is the save
+   `../Data/PLT/<stem>_<atom_name>_<stamp>_params.json`). The stamp is the save
    instant in UTC, and a same-second collision gains a `_2`/`_3` suffix, so a
    save never overwrites an earlier snapshot — keep every observation you make.
 4. **Agent investigates with `gba_topology2/diagnose_params.py`**, which
@@ -83,6 +84,20 @@ describes, and `uv run python gba_topology2/src/sphere_viewer.py <file>.plt
 --params <snapshot>.json` does the same at startup. Use this to put the
 viewer back into a known state without asking the operator to re-click
 through a dozen controls.
+
+**Per-atom/per-field settings memory (v19).** Besides explicit snapshots, the
+viewer keeps one entry per `(atom, field)` pair in
+`<stem>_viewer_memory.json` beside the `.plt` (owned by
+`src/viewer_memory.py`, atomically auto-saved on every change). Changing a
+control refreshes the entry for the pair on screen; switching atom or field
+captures the pair being left, then restores the incoming pair's stored entry —
+and a pair viewed for the first time inherits a copy of the previously viewed
+pair's *settings* (controls, selection, camera) while its `input`/`output`
+sections start empty, so outputs are always what THIS pair's pipeline
+recomputes. Startup without `--params` restores the launch pair from memory.
+`diagnose_params.py` accepts the memory file directly: it replays every stored
+entry, or a subset via `--entry ATOM` / `--entry ATOM:FIELD`, where `ATOM` is
+the atom number or its display name (e.g. `1` or `C1`).
 
 Snapshots are **always** written beside the `.plt`, never into the working
 directory: `default_params_path()` derives the path from the dataset, so the

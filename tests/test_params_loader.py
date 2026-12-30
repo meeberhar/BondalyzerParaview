@@ -33,6 +33,7 @@ from gba_topology2.src.params_loader import resolve_restore_plan
 from gba_topology2.src.params_schema import (
     DEFAULT_UI_STATE,
     load_params_from_dict,
+    normalize_payload_sections,
     save_params_to_dict,
 )
 
@@ -111,13 +112,15 @@ def _export(
     Returns:
         The exported payload.
     """
-    return save_params_to_dict(
-        _make_state(**state_overrides),
-        plt_path=PLT,
-        atom_info=_atom_info(),
-        atom_num=1,
-        camera=camera,
-        camera_center=camera_center,
+    return normalize_payload_sections(
+        save_params_to_dict(
+            _make_state(**state_overrides),
+            plt_path=PLT,
+            atom_info=_atom_info(),
+            atom_num=1,
+            camera=camera,
+            camera_center=camera_center,
+        )
     )
 
 

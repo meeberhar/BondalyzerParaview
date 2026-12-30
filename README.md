@@ -81,6 +81,12 @@ uv run sphere-viewer --params ../Data/PLT/ethene4_atom1_20261205T153350Z_params.
                                                         # restore a saved snapshot
 ```
 
+The viewer keeps a **per-atom/per-field settings memory** (schema v19,
+`<stem>_viewer_memory.json` beside the `.plt`): switching atom or field
+restores that pair's stored settings, a first-time pair inherits the previous
+pair's settings, and `diagnose_params.py` can replay the whole memory file or
+selected pairs (`--entry ATOM[:FIELD]`). See `gba_topology2/AGENTS.md` §3.
+
 **`box-viewer`** — two stages on the path to a Bondalyzer input file: view an
 ADF/AMS `.run` with the BoxMaker box around the `densfsetup` subset and write
 a `densf` run script; or (`--t41`) review a TAPE41 molecule/mesh and pick the

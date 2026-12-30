@@ -14,6 +14,7 @@ or:
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -333,6 +334,7 @@ from gba_topology2.src.string_aggregator import (
     MacroString,
     aggregate_cluster_strings,
 )
+from gba_topology2.src.viewer_memory import ViewerMemory
 from gba_topology2.src.wedge_scene import (
     INNER_COLOR,
     REASON_COLORS,
@@ -4024,6 +4026,119 @@ def run_sphere_viewer(
     # otherwise rebuild the whole pipeline 19 times.
     suppress_param_change = False
 
+    # ------------------------------------------------------------------
+    # Per-atom / per-field settings memory.
+    # One entry per (atom_number, selected_field) pair, auto-saved to
+    # ``<stem>_viewer_memory.json`` beside the .plt. The pair currently on
+    # screen gains an entry the moment it is viewed; switching atom or field
+    # captures the outgoing pair, then restores the incoming pair's stored
+    # entry -- or, for a first-time pair, inherits a copy of the previously
+    # viewed pair's settings. Outputs are never faked by a copy: they are
+    # what the incoming pair's pipeline recomputes.
+    # ------------------------------------------------------------------
+    viewer_memory = ViewerMemory(session.plt_path)
+    memory_key: tuple[int, str] = (session.atom_number, str(state.selected_field))
+    memory_previous: dict[str, Any] | None = None
+
+    def capture_memory_entry() -> None:
+        """Snapshot the live state into the memory entry for the viewed pair."""
+        nonlocal memory_previous
+        try:
+            entry = save_params_to_dict(
+                state,
+                plt_path=session.plt_path,
+                atom_info={
+                    **session.atom_info,
+                    "field_items": session.field_items,
+                },
+                atom_num=session.atom_number,
+                camera=capture_current_camera(),
+                camera_center=session.center,
+            )
+        except (AttributeError, TypeError, ValueError) as exc:
+            print(f"[sphere_viewer] Settings-memory capture skipped: {exc}")
+            return
+        # Write under ``memory_key`` -- the pair that is ON SCREEN -- not the
+        # live state's field: trame fires @state.change AFTER the state has
+        # flipped to the new field, so reading state.selected_field here would
+        # overwrite the incoming pair with the outgoing pair's settings.
+        # The live state's selected_field has ALREADY flipped to the incoming
+        # field; the entry belongs to the pair being left, so pin it there.
+        # Without this, restoring the entry would switch to the wrong field.
+        entry["settings"]["params"]["strings"]["selected_field"] = memory_key[1]
+        viewer_memory.put(
+            *memory_key, entry, atom_name=str(session.atom_info.get("atom_name", ""))
+        )
+        memory_previous = entry
+
+    def flush_viewer_memory() -> None:
+        """Persist the settings memory, printing (never raising) write failures."""
+        try:
+            viewer_memory.save()
+        except OSError as exc:
+            print(f"[sphere_viewer] Settings-memory save failed: {exc}")
+
+    def refresh_memory_settings() -> None:
+        """Keep the current entry's control values in sync after a change.
+
+        A cheap dict copy of the control keys -- the full metrics/camera
+        serialization happens on switch and on explicit save, not per click.
+        """
+        entry = viewer_memory.get(*memory_key)
+        if entry is None:
+            capture_memory_entry()
+            return
+        params = entry["settings"]["params"]
+        for key in PARAM_BOOL_KEYS:
+            params["bools"][key] = getattr(state, key)
+        for key in PARAM_FLOAT_KEYS:
+            params["floats"][key] = getattr(state, key)
+        for key in PARAM_STRING_KEYS:
+            params["strings"][key] = getattr(state, key)
+
+    def restore_memory_entry() -> bool:
+        """Restore the stored entry for the viewed pair, or inherit one.
+
+        A first-time pair copies the previously viewed pair's entry: its
+        ``input`` and ``output`` sections are reset (the input is rewritten
+        from the live session on the next capture, and the output is what
+        THIS pair's pipeline recomputes), while the settings -- controls,
+        selection ids and camera -- are applied verbatim.
+
+        Returns:
+            True when an entry was applied (the pipeline was rebuilt by
+            :func:`apply_restore_plan`), False when the live state stands.
+        """
+        nonlocal memory_key, memory_previous
+        memory_key = (session.atom_number, str(state.selected_field))
+        stored = viewer_memory.get(*memory_key)
+        if stored is None:
+            if memory_previous is None:
+                return False
+            stored = copy.deepcopy(memory_previous)
+            stored["input"] = {}
+            stored["output"] = {}
+            viewer_memory.put(*memory_key, stored)
+        try:
+            params = load_params_from_dict(stored)
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"[sphere_viewer] Settings-memory entry ignored: {exc}")
+            return False
+        # The entry's recorded field may predate a capture-time flip; the
+        # memory key is the authority on which field this entry belongs to.
+        params["selected_field"] = memory_key[1]
+        plan = resolve_restore_plan(
+            params,
+            current_plt_path=session.plt_path,
+            current_atom_number=session.atom_number,
+            source_path=viewer_memory.path,
+        )
+        apply_restore_plan(plan)
+        # The applied entry becomes the inheritance source for the next
+        # first-time pair, so a B -> C switch copies B's restored settings.
+        memory_previous = stored
+        return True
+
     def update_topology() -> None:
         global _minimum_basins_cache, _maximum_basins_cache, _connection_graph
         nonlocal runtime_cps, runtime_clusters, runtime_catastrophes
@@ -7556,6 +7671,16 @@ def run_sphere_viewer(
     def on_param_change(**kwargs: Any) -> None:
         if suppress_param_change:
             return
+        # A field switch is a memory switch: capture the pair being left,
+        # then load the pair being entered (stored entry, or a copy of the
+        # previous pair's settings on first visit). restore_memory_entry()
+        # rebuilds through apply_restore_plan, so the normal path is skipped.
+        if "selected_field" in kwargs:
+            capture_memory_entry()
+            flush_viewer_memory()
+            if restore_memory_entry():
+                _refresh_basin_overlays()
+                return
         # Basin toggles are a pure overlay: they re-render the arc actor from the
         # connections already computed, so they must NOT trigger a pipeline
         # rebuild. update_field() -> update_topology() reruns the whole Morse
@@ -7567,9 +7692,11 @@ def run_sphere_viewer(
         # every rebuild re-applies the overlay on top of the fresh arcs.
         if is_basin_only_change(kwargs):
             _refresh_basin_overlays()
+            refresh_memory_settings()
             return
         update_field()
         _refresh_basin_overlays()
+        refresh_memory_settings()
 
     def clear_analysis_visuals() -> None:
         """Hide every analysis overlay and drop the selections that index them.
@@ -7800,6 +7927,10 @@ def run_sphere_viewer(
         if target_atom == session.atom_number:
             return
 
+        # The atom being LEFT is still the live session here: capture its
+        # settings memory before the swap destroys the state it describes.
+        capture_memory_entry()
+
         try:
             adopt_session(build_viewer_session(session.plt_path, target_atom))
         except (OSError, ValueError, RuntimeError) as exc:
@@ -7821,8 +7952,10 @@ def run_sphere_viewer(
                 state.selected_field = available[0]
         finally:
             suppress_param_change = False
+        flush_viewer_memory()
 
-        update_field()
+        if not restore_memory_entry():
+            update_field()
         # Re-frame on the NEW atom. Without this the camera keeps the previous
         # atom's focal point and the freshly loaded atom swings around it.
         frame_on_atom()
@@ -7980,7 +8113,10 @@ def run_sphere_viewer(
             # derived_metrics automatically via state.basin_integration_results (synced by
             # _run_basin_integration).  No separate top-level injection needed.
             out_path = unique_params_path(
-                session.plt_path, session.atom_number, save_instant
+                session.plt_path,
+                session.atom_number,
+                save_instant,
+                atom_name=str(session.atom_info.get("atom_name", "")),
             )
             with open(out_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2, sort_keys=True)
@@ -7989,6 +8125,10 @@ def run_sphere_viewer(
             print(f"[sphere_viewer] Parameters saved to: {out_path}")
         except OSError as exc:
             print(f"[sphere_viewer] Parameter save failed: {exc}")
+        else:
+            # The memory entry for the pair on screen travels with the save.
+            capture_memory_entry()
+            flush_viewer_memory()
 
     @ctrl.add("export_boundary_overlay")
     def export_boundary_overlay() -> None:
@@ -13161,7 +13301,9 @@ def run_sphere_viewer(
 
     # Optional startup restore. The snapshot may name a different file, atom
     # or field than the command line asked for; the snapshot wins, because it
-    # is the more specific description of the state to reproduce.
+    # is the more specific description of the state to reproduce. Without an
+    # explicit snapshot, the per-atom/per-field memory restores the pair the
+    # viewer launched on -- and the launch records that pair's entry.
     if params_path:
         try:
             load_params_from_file(params_path)
@@ -13169,6 +13311,10 @@ def run_sphere_viewer(
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             state.params_load_error = str(exc)
             print(f"[sphere_viewer] Parameter load failed: {exc}")
+    else:
+        restore_memory_entry()
+        capture_memory_entry()
+        flush_viewer_memory()
 
     print(
         f"\n[gba_topology2] Starting Sphere Viewer for {session.atom_info['atom_name']} "

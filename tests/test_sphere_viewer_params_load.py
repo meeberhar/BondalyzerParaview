@@ -228,6 +228,8 @@ def test_the_viewer_exports_a_real_camera() -> None:
         camera_center=session.center,
     )
 
-    assert payload["camera"]["position"] == pytest.approx([1.0, 2.0, 3.0])
-    assert payload["camera"]["atom_center"] == pytest.approx(list(session.center))
+    assert payload["settings"]["camera"]["position"] == pytest.approx([1.0, 2.0, 3.0])
+    assert payload["settings"]["camera"]["atom_center"] == pytest.approx(
+        list(session.center)
+    )
     assert json.dumps(payload)

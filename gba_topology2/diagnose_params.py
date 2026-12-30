@@ -174,6 +174,7 @@ from gba_topology2.src.morse_detector import (
     compute_discrete_morse_cps,
 )
 from gba_topology2.src.neutral_pair import NeutralPair
+from gba_topology2.src.params_schema import normalize_payload_sections
 from gba_topology2.src.point_locator import make_kdtree_nearest_finder
 from gba_topology2.src.polarity_detector import (
     classify_cluster_polarity,
@@ -2336,12 +2337,12 @@ def computed_metrics(ctx: RunContext) -> dict[str, Any]:
     return metrics
 
 
-def dump_results(ctx: RunContext, path: str) -> None:
-    """Write per-entity results to a JSON file for programmatic diffing.
+def dump_results_payload(ctx: RunContext) -> dict[str, Any]:
+    """Build the per-entity results dict for a finished run context.
 
-    Args:
-        ctx: Finished run context.
-        path: Destination path.
+    Returns:
+        JSON-serializable per-entity results (shared by ``--out`` single-file
+        and memory multi-entry dumps).
     """
     payload = {
         "plt_path": ctx.plt_path,
@@ -2504,12 +2505,133 @@ def dump_results(ctx: RunContext, path: str) -> None:
     # on a single consistent key path (derived_metrics.basin_integration_results)
     # rather than hunting across two different locations.
     payload["derived_metrics"] = computed_metrics(ctx)
+    return payload
+
+
+def dump_results(ctx: RunContext, path: str) -> None:
+    """Write per-entity results to a JSON file for programmatic diffing.
+
+    Args:
+        ctx: Finished run context.
+        path: Destination path.
+    """
+    payload = dump_results_payload(ctx)
     try:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")
     except OSError as exc:
         raise RuntimeError(f"Failed to write results dump to {path!r}: {exc}") from exc
+
+
+def is_memory_payload(payload: dict[str, Any]) -> bool:
+    """True when the JSON is a per-atom/per-field viewer-memory file.
+
+    A single ``Save Parameters`` snapshot keeps the classic single-entry
+    replay path; a ``<stem>_viewer_memory.json`` written by the viewer's
+    settings memory is replayed entry by entry.
+    """
+    return (
+        isinstance(payload, dict)
+        and payload.get("tool") == "gba_topology2.viewer_memory"
+    )
+
+
+def parse_entry_selector(selector: str) -> tuple[str, str | None]:
+    """Parse one ``--entry`` value into ``(atom_token, field_or_None)``.
+
+    Args:
+        selector: ``ATOM`` (every field of that atom) or ``ATOM:FIELD``
+            (exactly one pair). ``ATOM`` is the atom number or its display
+            name (e.g. ``1`` or ``C1``); it is matched later.
+
+    Returns:
+        The parsed selector parts.
+
+    Raises:
+        ValueError: If the atom part is empty.
+    """
+    atom_part, _, field_part = selector.partition(":")
+    if not atom_part.strip():
+        raise ValueError(f"--entry expects ATOM or ATOM:FIELD, got {selector!r}")
+    return atom_part.strip(), field_part or None
+
+
+def _selector_matches_atom(atom_token: str, atom_number: int, atom_name: str) -> bool:
+    """Match a selector atom token against an entry's number or display name."""
+    if atom_token.isdigit() and atom_number == int(atom_token):
+        return True
+    return bool(atom_name) and atom_token.casefold() == atom_name.casefold()
+
+
+def select_memory_entries(
+    payload: dict[str, Any],
+    selectors: list[str],
+) -> list[tuple[int, str, dict[str, Any]]]:
+    """Pick the memory entries to replay, in deterministic order.
+
+    Args:
+        payload: A viewer-memory payload (``is_memory_payload`` true).
+        selectors: Parsed ``--entry`` values; empty means every stored entry.
+
+    Returns:
+        ``(atom_number, field_value, entry_payload)`` triples sorted by atom
+        then field.
+
+    Raises:
+        ValueError: If a selector names a pair the memory file does not store.
+    """
+    entries, atom_names = load_memory_file_from_payload(payload)
+    if not selectors:
+        return [
+            (atom, field, entry) for (atom, field), entry in sorted(entries.items())
+        ]
+    selected: list[tuple[int, str, dict[str, Any]]] = []
+    for selector in selectors:
+        atom_token, field = parse_entry_selector(selector)
+        matches = [
+            (atom, field_value, entry)
+            for (atom, field_value), entry in sorted(entries.items())
+            if _selector_matches_atom(atom_token, atom, atom_names.get(atom, ""))
+            and (field is None or field_value == field)
+        ]
+        if not matches:
+            available = ", ".join(
+                f"{a}:{f}"
+                for (a, f) in sorted(entries)
+                if _selector_matches_atom(atom_token, a, atom_names.get(a, ""))
+            )
+            raise ValueError(
+                f"--entry {selector!r} matches no stored entry"
+                + (f" (atom {atom_token} has: {available})" if available else "")
+            )
+        selected.extend(matches)
+    return selected
+
+
+def load_memory_file_from_payload(
+    payload: dict[str, Any],
+) -> tuple[dict[tuple[int, str], dict[str, Any]], dict[int, str]]:
+    """Decode a memory payload's ``entries`` section into a flat map.
+
+    Mirrors :func:`gba_topology2.src.viewer_memory.load_memory_file` but on
+    an already-parsed dict, so ``diagnose_params`` reads the file once. Handles
+    v2 (name-keyed sections carrying ``atom_number``/``fields``) and legacy v1
+    (numeric-keyed) layouts.
+    """
+    entries: dict[tuple[int, str], dict[str, Any]] = {}
+    atom_names: dict[int, str] = {}
+    for atom_key, section in (payload.get("entries") or {}).items():
+        if "fields" in section:
+            atom_number = int(section["atom_number"])
+            atom_names[atom_number] = str(atom_key)
+            fields = section["fields"]
+        else:
+            atom_number = int(atom_key)
+            fields = section
+        for field_value, entry in fields.items():
+            entries[(atom_number, str(field_value))] = entry
+    return entries, atom_names
 
 
 def main() -> int:
@@ -2524,7 +2646,9 @@ def main() -> int:
         description='Re-run sphere_viewer analysis stages from a saved "Save '
         'Parameters" JSON.',
     )
-    parser.add_argument("params_json", help="Path to *_params.json")
+    parser.add_argument(
+        "params_json", help="Path to *_params.json or *_viewer_memory.json"
+    )
     parser.add_argument(
         "--only",
         choices=[name for name, _ in STAGES],
@@ -2542,6 +2666,17 @@ def main() -> int:
         metavar="KEY=VALUE",
         help="Override one control, e.g. --set k_pitch=3.0 (repeatable)",
     )
+    parser.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        metavar="ATOM[:FIELD]",
+        help=(
+            "Memory file only: replay one atom (all its fields, by number or "
+            "display name e.g. 1 or C1) or one exact atom:field pair "
+            "(repeatable). Default: every stored entry."
+        ),
+    )
     parser.add_argument("--out", default=None, help="Write detailed results to JSON")
     parser.add_argument(
         "--probe-all",
@@ -2558,6 +2693,11 @@ def main() -> int:
 
     with open(args.params_json, encoding="utf-8") as fh:
         payload = json.load(fh)
+
+    if is_memory_payload(payload):
+        return replay_memory_entries(payload, args)
+
+    payload = normalize_payload_sections(payload)
     params = load_params_from_dict(payload)
     apply_overrides(params, args.overrides)
 
@@ -2601,6 +2741,106 @@ def main() -> int:
         print(f"\n[diag] results written to: {os.path.abspath(args.out)}")
 
     return 1 if drift else 0
+
+
+def replay_memory_entries(payload: dict[str, Any], args: argparse.Namespace) -> int:
+    """Replay every selected entry of a viewer-memory file, one after another.
+
+    Each entry goes through the same single-snapshot path (load -> build
+    context -> stages -> reproduce diff). An entry that fails to load or run
+    counts as NOT reproducing. The process exit code is 0 only when every
+    selected entry reproduces.
+    """
+    try:
+        selected = select_memory_entries(payload, args.entry)
+    except ValueError as exc:
+        print(f"[diag] {exc}")
+        return 1
+    if not selected:
+        print("[diag] The memory file stores no entries yet.")
+        return 0
+
+    aggregate: list[dict[str, Any]] = []
+    dumps: list[dict[str, Any]] = []
+    for atom_number, field_value, entry in selected:
+        print(
+            f"\n########## memory entry: atom {atom_number}  field "
+            f"{field_value!r} ##########"
+        )
+        entry = normalize_payload_sections(entry)
+        record: dict[str, Any] = {"atom_number": atom_number, "field": field_value}
+        aggregate.append(record)
+        try:
+            params = load_params_from_dict(entry)
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"[diag] entry load failed: {exc}")
+            record["status"] = f"load failed: {exc}"
+            record["drift"] = []
+            continue
+        apply_overrides(params, args.overrides)
+        try:
+            ctx = build_context(
+                params,
+                plt_path=args.plt,
+                atom_num=args.atom,
+                # The memory key's field is the entry's own field: use it as
+                # the fallback so an entry saved before a field was chosen
+                # still replays the pair it belongs to.
+                field_name=args.field or field_value,
+                selection=entry.get("selection"),
+            )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"[diag] context build failed: {exc}")
+            record["status"] = f"context failed: {exc}"
+            record["drift"] = []
+            continue
+        ctx.probe_all = bool(args.probe_all)
+        if not args.quiet:
+            print(f"[diag] {ctx.plt_path}  atom={ctx.atom_num}  field={ctx.field_name}")
+        try:
+            run_stages(ctx, stop_after=args.only)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"[diag] stage run failed: {exc}")
+            record["status"] = f"run failed: {exc}"
+            record["drift"] = []
+            continue
+        diffs = diff_metrics(entry.get("derived_metrics", {}), computed_metrics(ctx))
+        drift = [d for d in diffs if not d.matches]
+        print(f"  reproduce check: {len(diffs) - len(drift)}/{len(diffs)} match")
+        for d in drift:
+            print(f"  DRIFT  {d.path}: saved={d.saved!r} computed={d.computed!r}")
+        record["status"] = "ok" if not drift else "drift"
+        record["drift"] = [
+            {"path": d.path, "saved": d.saved, "computed": d.computed} for d in drift
+        ]
+        if args.out:
+            dump = dump_results_payload(ctx)
+            dump["memory_atom_number"] = atom_number
+            dump["memory_field"] = field_value
+            dumps.append(dump)
+
+    if args.out:
+        out_path = os.path.abspath(args.out)
+        try:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump({"entries": dumps, "summary": aggregate}, fh, indent=2)
+                fh.write("\n")
+        except OSError as exc:
+            print(f"[diag] results dump failed: {exc}")
+        else:
+            print(f"\n[diag] results written to: {out_path}")
+
+    not_reproduced = [item for item in aggregate if item["status"] != "ok"]
+    print(
+        f"\n=== memory summary: {len(aggregate) - len(not_reproduced)}"
+        f"/{len(aggregate)} entries reproduce ==="
+    )
+    for item in not_reproduced:
+        print(
+            f"  {item['status'].upper()}  atom {item['atom_number']} "
+            f"field {item['field']!r}"
+        )
+    return 1 if not_reproduced else 0
 
 
 if __name__ == "__main__":
