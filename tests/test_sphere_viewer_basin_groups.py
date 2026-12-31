@@ -1349,7 +1349,7 @@ class TestViewerWiring:
     def test_the_rebuild_refreshes_the_pair(self) -> None:
         """v10's fix, widened: refreshing one group from a rebuild is half a
         refresh the moment two groups order against each other."""
-        calls = _calls_in("update_topology")
+        calls = _calls_in("update_basin_discovery")
         assert "_refresh_basin_overlays" in calls
         assert "compute_and_show_basin" not in calls
         assert "compute_and_show_max_basin" not in calls

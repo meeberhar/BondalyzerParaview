@@ -38,8 +38,8 @@ def test_field_switch_captures_then_restores() -> None:
     handler = src[src.index("def on_param_change(") :]
     handler = handler[: handler.index("def clear_analysis_visuals")]
     assert len(handler) < 4000, "handler slice ran past the watcher"
-    assert 'if "selected_field" in kwargs:' in handler
-    switch_block = handler[handler.index('if "selected_field" in kwargs:') :]
+    assert "if field_switched:" in handler
+    switch_block = handler[handler.index("if field_switched:") :]
     switch_block = switch_block[: switch_block.index("if is_basin_only_change")]
     assert switch_block.index("capture_memory_entry()") < switch_block.index(
         "restore_memory_entry()"

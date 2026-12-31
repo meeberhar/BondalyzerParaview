@@ -243,6 +243,8 @@ from gba_topology2.src.locator_workflow import (
     SHOW_ALL_BUTTON_LABEL,
     WedgeSelection,
     all_boundary_switch_keys,
+    is_basin_mode,
+    is_topology_mode,
     is_wedge_mode,
     normalize_mode,
     select_wedge_for_viewing,
@@ -672,6 +674,28 @@ BASIN_ONLY_TOGGLES: frozenset[str] = frozenset(
         "show_overlay_cps",
     }
 )
+
+
+ENABLE_VIEWER_MEMORY: bool = False
+
+
+def _pick_default_field(field_items: Sequence[dict[str, str]]) -> str:
+    """Return the default field name, preferring Electron Density when present.
+
+    Args:
+        field_items: Discovered ``{"title": ..., "value": ...}`` field entries.
+
+    Returns:
+        The ``value`` of the Electron Density condensed field if present, else
+        the first discovered field, or ``"Electron Density"`` when empty.
+    """
+    if not field_items:
+        return "Electron Density"
+    for item in field_items:
+        val = str(item.get("value", ""))
+        if "electron density" in val.lower():
+            return val
+    return str(field_items[0]["value"])
 
 
 def is_basin_only_change(changed: Iterable[str]) -> bool:
@@ -3611,7 +3635,7 @@ def run_sphere_viewer(
     # Initial state. The Vuetify theme is not set here: ``trame__theme`` is read
     # by nothing in trame, so the palette is supplied to ``createVuetify()``
     # through ``vuetify_config=`` on the layout below.
-    default_field = field_items[0]["value"] if field_items else "Electron Density"
+    default_field = _pick_default_field(field_items)
     # The workflow mode, the very top of the drawer: "Assign Topology" shows
     # the topology tools, "Discover Basins" shows the basin tools, and
     # "View Wedges" collapses both and shows the wedge panel.
@@ -3883,9 +3907,12 @@ def run_sphere_viewer(
     _connection_graph = None
     state.minimum_basins = None
     state.maximum_basins = None
-    # Basin-boundary validity report (topology_validator): merged per-polarity
-    # verdicts plus a global ``valid`` flag, refreshed whenever either side's
+    # Basin-boundary validity report (topology_validator): opt-in via
+    # ``validate_basin_topology_enabled`` (default off so parameter changes do
+    # not pay for validation unless requested).  Merged per-polarity verdicts
+    # plus a global ``valid`` flag, refreshed when enabled and either side's
     # basins are (re)computed. ``topology_validation_text`` is the drawer chip.
+    state.validate_basin_topology_enabled = False
     state.topology_validation = None
     state.topology_validation_text = "not assessed yet"
     # Absolute path of the most recent "Save Parameters" JSON, for the
@@ -4027,6 +4054,17 @@ def run_sphere_viewer(
     # reduction declared to be that CP, and a leg is connected when it enters it.
     runtime_refine_inputs: dict[str, Any] = {}
 
+    # Workflow staging: Stage 1 (Assign Topology: Steps 1-8) vs Stage 2
+    # (Discover Basins: Steps 9-10b + basin overlays). While in Assign Topology
+    # on a fresh (atom, field) pair, Stage 2 is deferred until the user enters
+    # Discover Basins (or View Wedges). Once visited for the current pair,
+    # returning to Assign Topology keeps Stage 2 live so overlays such as vertex
+    # targets stay interactive during topology adjustments.
+    runtime_stage1_context: dict[str, Any] = {}
+    basins_dirty: bool = True
+    has_visited_find_basins: bool = False
+    active_field_name: str = str(state.selected_field or "")
+
     # Re-entrancy latch for bulk state writes (see reset_defaults). Trame fires a
     # @state.change callback per changed key, so a 19-key batched reset would
     # otherwise rebuild the whole pipeline 19 times.
@@ -4146,15 +4184,17 @@ def run_sphere_viewer(
         return True
 
     def update_topology() -> None:
+        nonlocal runtime_stage1_context, basins_dirty, has_visited_find_basins
+        update_topology_assignment()
+        if not is_topology_mode(state.locator_mode) or has_visited_find_basins:
+            update_basin_discovery()
+
+    def update_topology_assignment() -> None:
+        """Stage 1: Morse detection, micro-clustering, catastrophes, reduction, and basin centers."""
         global _minimum_basins_cache, _maximum_basins_cache, _connection_graph
         nonlocal runtime_cps, runtime_clusters, runtime_catastrophes
         nonlocal runtime_effective_cps, runtime_hidden_vertex_ids
-        nonlocal runtime_max_connections
-        nonlocal runtime_traced_connections
-        nonlocal runtime_seed_ids
-        nonlocal runtime_seeds
-        nonlocal runtime_vertex_targets
-        nonlocal runtime_refine_inputs
+        nonlocal runtime_stage1_context, basins_dirty
         cur_field = _state_str(state.selected_field, "selected_field")
         pd = session.sphere_poly.GetPointData()
         # The field name comes from state and is typed Any|None; an unset selection
@@ -4614,18 +4654,22 @@ def run_sphere_viewer(
 
         annihilated_unit_ids: set[str] = set()
         irreducible_unit_ids: set[str] = set()
+        neutral_pair_ids: set[str] = {p.pair_id for p in neutral_pairs}
 
-        if reduce_clusts or local_combined_ids:
+        if reduce_clusts or local_combined_ids or neutral_pair_ids:
             for unit in units:
                 if len(unit.members) <= 1:
                     continue
                 is_local_combine = unit.unit_id in local_combined_ids
-                if not reduce_clusts and not is_local_combine:
+                is_neutral_pair = unit.unit_id in neutral_pair_ids
+                if not reduce_clusts and not is_local_combine and not is_neutral_pair:
                     continue
                 # A local combine is the operator's explicit judgement, so the
                 # automatic catastrophe claim-skip does not strand it.
-                if not is_local_combine and any(
-                    oid in cat_cluster_ids for oid in unit.origin_ids
+                if (
+                    not is_local_combine
+                    and not is_neutral_pair
+                    and any(oid in cat_cluster_ids for oid in unit.origin_ids)
                 ):
                     continue
                 eff = classify_cluster_polarity(
@@ -4884,6 +4928,104 @@ def run_sphere_viewer(
                 select_basin_center(matching_bc)
             else:
                 select_basin_center(None)
+
+        n_raw_hidden = len(hidden_vertex_ids)
+        state.display_counts = {
+            "minima": n_disp_min,
+            "maxima": n_disp_max,
+            "saddles": n_disp_sad,
+            "euler": index_sum,
+            "valid": index_sum == 2,
+        }
+        state.reduction_stats = {
+            "n_catastrophes_reduced": n_cats_reduced,
+            "n_clusters_reduced": n_clusts_reduced,
+            "n_clusters_annihilated": n_clusts_annihilated,
+            "n_clusters_irreducible": n_clusts_irreducible,
+            "n_clusters_bridged": n_bridged,
+            "n_neutral_pairs": len(neutral_pairs),
+            "n_local_combines": sum(1 for r in local_combine_results if r.applied),
+            "local_combines": [
+                r.to_dict(session.center) for r in local_combine_results
+            ],
+            "n_local_moves": len(
+                local_move_map(local_moves) if isinstance(local_moves, list) else {}
+            ),
+            "n_effective_cps": len(effective_cps_ui),
+            "n_raw_cps_hidden": n_raw_hidden,
+            "n_nudged": len(nudge_degs) if do_nudge else 0,
+            "max_nudge_deg": max(nudge_degs) if (do_nudge and nudge_degs) else 0.0,
+            "mean_nudge_deg": (sum(nudge_degs) / len(nudge_degs))
+            if (do_nudge and nudge_degs)
+            else 0.0,
+            "n_ports_perfected": n_ports_perfected if do_perfect else 0,
+        }
+
+        # Clear stale Stage 2 caches & actors; Stage 2 will run lazily when
+        # entering Discover Basins (or immediately if already visited).
+        _minimum_basins_cache = None
+        _maximum_basins_cache = None
+        _connection_graph = None
+        state.minimum_basins = None
+        state.maximum_basins = None
+        state.topology_validation = None
+        state.topology_validation_text = "not assessed yet"
+        state.min_basin_arcs = []
+        state.max_basin_arcs = []
+        state.active_min_basins = []
+        state.active_max_basins = []
+        _set_basin_visible("minimum", [])
+        _set_basin_visible("maximum", [])
+        launch_ascent_actor.SetVisibility(False)
+        launch_descent_actor.SetVisibility(False)
+        launch_unv_ascent_actor.SetVisibility(False)
+        launch_unv_descent_actor.SetVisibility(False)
+        max_arc_actor.SetVisibility(False)
+        gradient_arc_actor.SetVisibility(False)
+        ridge_knot_actor.SetVisibility(False)
+        ridge_probe_actor.SetVisibility(False)
+        ridge_tick_actor.SetVisibility(False)
+        ridge_refuse_actor.SetVisibility(False)
+        vertex_max_actor.SetVisibility(False)
+        vertex_min_actor.SetVisibility(False)
+        vertex_ambig_actor.SetVisibility(False)
+        loop_max_actor.SetVisibility(False)
+        loop_min_actor.SetVisibility(False)
+        refine_connector_actor.SetVisibility(False)
+        loop_done_max_actor.SetVisibility(False)
+        loop_done_min_actor.SetVisibility(False)
+        conn_all_max_actor.SetVisibility(False)
+        conn_all_min_actor.SetVisibility(False)
+        runtime_stage1_context = {
+            "f_vals_np": f_vals_np,
+            "morse_res": morse_res,
+            "clusters": clusters,
+            "units": units,
+            "effective_cps_ui": effective_cps_ui,
+            "hidden_vertex_ids": hidden_vertex_ids,
+            "eff_ring_radius": eff_ring_radius,
+            "eff_disc_geometry": eff_disc_geometry,
+            "basin_centers": basin_centers,
+        }
+        basins_dirty = True
+
+    def update_basin_discovery() -> None:
+        """Stage 2: Saddle launch seeds, connectors, vertex targets, and basin overlays."""
+        global _minimum_basins_cache, _maximum_basins_cache, _connection_graph
+        nonlocal runtime_max_connections, runtime_traced_connections
+        nonlocal runtime_seed_ids, runtime_seeds
+        nonlocal runtime_vertex_targets, runtime_refine_inputs, basins_dirty
+        if not runtime_stage1_context:
+            return
+        f_vals_np = runtime_stage1_context["f_vals_np"]
+        morse_res = runtime_stage1_context["morse_res"]
+        clusters = runtime_stage1_context["clusters"]
+        units = runtime_stage1_context["units"]
+        effective_cps_ui = runtime_stage1_context["effective_cps_ui"]
+        hidden_vertex_ids = runtime_stage1_context["hidden_vertex_ids"]
+        eff_ring_radius = runtime_stage1_context["eff_ring_radius"]
+        eff_disc_geometry = runtime_stage1_context["eff_disc_geometry"]
+        basin_centers = runtime_stage1_context["basin_centers"]
 
         # 9. Saddle separatrix launch seeds (Basin Locator - Step 2)
         # Extracted for every saddle the operator can actually see: the raw
@@ -5431,38 +5573,7 @@ def run_sphere_viewer(
         # recompute leaves the rings of the previous parameter set on screen,
         # which is exactly the failure v10 spent a release eliminating.
         _refresh_basin_overlays()
-
-        n_raw_hidden = len(hidden_vertex_ids)
-        state.display_counts = {
-            "minima": n_disp_min,
-            "maxima": n_disp_max,
-            "saddles": n_disp_sad,
-            "euler": index_sum,
-            "valid": index_sum == 2,
-        }
-        state.reduction_stats = {
-            "n_catastrophes_reduced": n_cats_reduced,
-            "n_clusters_reduced": n_clusts_reduced,
-            "n_clusters_annihilated": n_clusts_annihilated,
-            "n_clusters_irreducible": n_clusts_irreducible,
-            "n_clusters_bridged": n_bridged,
-            "n_neutral_pairs": len(neutral_pairs),
-            "n_local_combines": sum(1 for r in local_combine_results if r.applied),
-            "local_combines": [
-                r.to_dict(session.center) for r in local_combine_results
-            ],
-            "n_local_moves": len(
-                local_move_map(local_moves) if isinstance(local_moves, list) else {}
-            ),
-            "n_effective_cps": len(effective_cps_ui),
-            "n_raw_cps_hidden": n_raw_hidden,
-            "n_nudged": len(nudge_degs) if do_nudge else 0,
-            "max_nudge_deg": max(nudge_degs) if (do_nudge and nudge_degs) else 0.0,
-            "mean_nudge_deg": (sum(nudge_degs) / len(nudge_degs))
-            if (do_nudge and nudge_degs)
-            else 0.0,
-            "n_ports_perfected": n_ports_perfected if do_perfect else 0,
-        }
+        basins_dirty = False
 
     def update_field() -> None:
         cur_field = _state_str(state.selected_field, "selected_field")
@@ -7217,6 +7328,62 @@ def run_sphere_viewer(
         state.wedge_selection = WedgeSelection().to_dict()
         state.wedge_status = PICK_SHOWN_ALL_MESSAGE
 
+    @state.change("validate_basin_topology_enabled")
+    def on_validate_basin_topology_toggle(
+        validate_basin_topology_enabled: bool = False, **kwargs: Any
+    ) -> None:
+        """Run (or clear) basin-boundary topology validation when toggled.
+
+        When turned off, clear the cached verdict and drawer readout without
+        recomputing basins.  When turned on, validate any basins already in
+        cache (or compute them if missing? — only validate cached sides, and
+        also run on future basin computations).
+        """
+        if not validate_basin_topology_enabled:
+            state.topology_validation = None
+            state.topology_validation_text = "not assessed yet"
+            return
+        if _maximum_basins_cache is not None:
+            conn_objs = _rehydrate_ascent_rows()
+            descent_objs = _rehydrate_descent_rows()
+            conn_eff, descent_eff = effective_boundary_tables(
+                conn_objs,
+                descent_objs,
+                _refined_connections("ascent"),
+                _refined_connections("descent"),
+            )
+            try:
+                _report = validate_basin_topology(
+                    {},
+                    _maximum_basins_cache,
+                    conn_eff,
+                    descent_eff,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                print(f"[sphere_viewer] topology validation failed: {exc}")
+            else:
+                _publish_topology_validation("maximum", _report["maximum"])
+        if _minimum_basins_cache is not None:
+            conn_objs = _rehydrate_ascent_rows()
+            descent_objs = _rehydrate_descent_rows()
+            conn_eff, descent_eff = effective_boundary_tables(
+                conn_objs,
+                descent_objs,
+                _refined_connections("ascent"),
+                _refined_connections("descent"),
+            )
+            try:
+                _report = validate_basin_topology(
+                    _minimum_basins_cache,
+                    {},
+                    conn_eff,
+                    descent_eff,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                print(f"[sphere_viewer] topology validation failed: {exc}")
+            else:
+                _publish_topology_validation("minimum", _report["minimum"])
+
     @state.change("integrate_basins_enabled")
     def on_integrate_basins_toggle(
         integrate_basins_enabled: bool = False, **kwargs: Any
@@ -7257,11 +7424,16 @@ def run_sphere_viewer(
             locator_mode: The mode the front end sent.
             **kwargs: Unused trame change payload.
         """
-        nonlocal wedge_handoff
+        nonlocal wedge_handoff, has_visited_find_basins
         mode = normalize_mode(locator_mode)
         if mode != locator_mode:
             state.locator_mode = mode
         if is_wedge_mode(mode):
+            has_visited_find_basins = True
+            if basins_dirty:
+                update_basin_discovery()
+                render_window.Render()
+                request_view_update()
             if wedge_handoff is None:
                 wedge_handoff = _snapshot_wedge_handoff()
         else:
@@ -7273,6 +7445,12 @@ def run_sphere_viewer(
             # locator's own "show for selected" behaviour. "Show all" clears it
             # the same way.
             state.wedge_selection = WedgeSelection().to_dict()
+            if is_basin_mode(mode):
+                has_visited_find_basins = True
+                if basins_dirty:
+                    update_basin_discovery()
+                    render_window.Render()
+                    request_view_update()
         state.wedge_status = wedge_status_message(
             WedgeSelection.from_dict(state.wedge_selection)
         )
@@ -7682,17 +7860,34 @@ def run_sphere_viewer(
         "show_overlay_cps",
     )
     def on_param_change(**kwargs: Any) -> None:
+        nonlocal suppress_param_change, has_visited_find_basins, basins_dirty
+        nonlocal active_field_name
         if suppress_param_change:
             return
-        # A field switch is a memory switch: capture the pair being left,
-        # then load the pair being entered (stored entry, or a copy of the
-        # previous pair's settings on first visit). restore_memory_entry()
-        # rebuilds through apply_restore_plan, so the normal path is skipped.
-        if "selected_field" in kwargs:
-            capture_memory_entry()
-            flush_viewer_memory()
-            if restore_memory_entry():
-                _refresh_basin_overlays()
+        # Trame passes every watched key in kwargs to @state.change handlers,
+        # not just the key that was modified. Detect a real field switch by
+        # comparing state.selected_field against active_field_name.
+        current_field = str(state.selected_field or "")
+        field_switched = current_field != active_field_name
+        if field_switched:
+            active_field_name = current_field
+            if ENABLE_VIEWER_MEMORY:
+                capture_memory_entry()
+                flush_viewer_memory()
+                if restore_memory_entry():
+                    _refresh_basin_overlays()
+                    return
+            else:
+                suppress_param_change = True
+                try:
+                    clear_analysis_visuals()
+                    state.update(dict(DEFAULT_UI_STATE))
+                    state.locator_mode = LOCATOR_DEFAULT_MODE
+                    has_visited_find_basins = False
+                    basins_dirty = True
+                finally:
+                    suppress_param_change = False
+                update_field()
                 return
         # Basin toggles are a pure overlay: they re-render the arc actor from the
         # connections already computed, so they must NOT trigger a pipeline
@@ -7705,11 +7900,14 @@ def run_sphere_viewer(
         # every rebuild re-applies the overlay on top of the fresh arcs.
         if is_basin_only_change(kwargs):
             _refresh_basin_overlays()
-            refresh_memory_settings()
+            if ENABLE_VIEWER_MEMORY:
+                refresh_memory_settings()
             return
         update_field()
-        _refresh_basin_overlays()
-        refresh_memory_settings()
+        if not is_topology_mode(state.locator_mode) or has_visited_find_basins:
+            _refresh_basin_overlays()
+        if ENABLE_VIEWER_MEMORY:
+            refresh_memory_settings()
 
     def clear_analysis_visuals() -> None:
         """Hide every analysis overlay and drop the selections that index them.
@@ -7928,7 +8126,8 @@ def run_sphere_viewer(
         watcher rebuilds the pipeline from the CURRENT mesh, which is the mesh
         being replaced.
         """
-        nonlocal suppress_param_change
+        nonlocal suppress_param_change, has_visited_find_basins, basins_dirty
+        nonlocal active_field_name
 
         if suppress_param_change:
             return
@@ -7944,7 +8143,8 @@ def run_sphere_viewer(
 
         # The atom being LEFT is still the live session here: capture its
         # settings memory before the swap destroys the state it describes.
-        capture_memory_entry()
+        if ENABLE_VIEWER_MEMORY:
+            capture_memory_entry()
 
         try:
             adopt_session(build_viewer_session(session.plt_path, target_atom))
@@ -7962,14 +8162,22 @@ def run_sphere_viewer(
         suppress_param_change = True
         try:
             clear_analysis_visuals()
+            if not ENABLE_VIEWER_MEMORY:
+                state.update(dict(DEFAULT_UI_STATE))
+                state.locator_mode = LOCATOR_DEFAULT_MODE
+                has_visited_find_basins = False
+                basins_dirty = True
             available = [f["value"] for f in session.field_items]
             if state.selected_field not in available and available:
-                state.selected_field = available[0]
+                state.selected_field = _pick_default_field(session.field_items)
+            active_field_name = str(state.selected_field or "")
         finally:
             suppress_param_change = False
-        flush_viewer_memory()
-
-        if not restore_memory_entry():
+        if ENABLE_VIEWER_MEMORY:
+            flush_viewer_memory()
+            if not restore_memory_entry():
+                update_field()
+        else:
             update_field()
         # Re-frame on the NEW atom. Without this the camera keeps the previous
         # atom's focal point and the freshly loaded atom swings around it.
@@ -7989,7 +8197,7 @@ def run_sphere_viewer(
         Args:
             plan: The plan to apply.
         """
-        nonlocal suppress_param_change
+        nonlocal suppress_param_change, active_field_name
 
         needs_reload = plan.plt_path is not None or plan.atom_number is not None
         if needs_reload:
@@ -8017,6 +8225,7 @@ def run_sphere_viewer(
                 state.selected_field = plan.selected_field
             elif available:
                 state.selected_field = available[0]
+        active_field_name = str(state.selected_field or "")
 
         # The camera is captured relative to the nucleus it was taken around;
         # the plan re-based it onto the origin, so applying it re-bases it
@@ -8103,6 +8312,10 @@ def run_sphere_viewer(
         """
         global _minimum_basins_cache, _maximum_basins_cache, _connection_graph
         try:
+            # Ensure Stage 2 basin discovery has run before exporting derived
+            # metrics so snapshots saved from Assign Topology remain complete.
+            if basins_dirty:
+                update_basin_discovery()
             # Clear the Python-object caches before serialization. They hold
             # MinimumBasin/MaximumBasin class instances that are not JSON-safe;
             # the serialized versions (state.minimum_basins, state.maximum_basins)
@@ -9097,19 +9310,21 @@ def run_sphere_viewer(
             # already owns it; only the new key is written here.
             state.maximum_basins = serialize_maximum_basins(_maximum_basins_cache)
             # Validate the hill-side topology just computed against the SAME
-            # effective tables the render draws from; failures print per-basin
-            # reasons and refresh the drawer verdict line.
-            try:
-                _report = validate_basin_topology(
-                    {},
-                    _maximum_basins_cache,
-                    conn_eff,
-                    descent_eff,
-                )
-            except Exception as exc:  # pragma: no cover - defensive
-                print(f"[sphere_viewer] topology validation failed: {exc}")
-            else:
-                _publish_topology_validation("maximum", _report["maximum"])
+            # effective tables the render draws from when the opt-in toggle is
+            # enabled; failures print per-basin reasons and refresh the drawer
+            # verdict line.
+            if state.validate_basin_topology_enabled:
+                try:
+                    _report = validate_basin_topology(
+                        {},
+                        _maximum_basins_cache,
+                        conn_eff,
+                        descent_eff,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive
+                    print(f"[sphere_viewer] topology validation failed: {exc}")
+                else:
+                    _publish_topology_validation("maximum", _report["maximum"])
         return _maximum_basins_cache or {}
 
     @ctrl.add("compute_and_show_max_basin")
@@ -9205,18 +9420,20 @@ def run_sphere_viewer(
             )
             state.minimum_basins = serialize_minimum_basins(_minimum_basins_cache)
             # Validate the valley-side topology just computed against the SAME
-            # effective tables the render draws from.
-            try:
-                _report = validate_basin_topology(
-                    _minimum_basins_cache,
-                    {},
-                    conn_eff,
-                    descent_eff,
-                )
-            except Exception as exc:  # pragma: no cover - defensive
-                print(f"[sphere_viewer] topology validation failed: {exc}")
-            else:
-                _publish_topology_validation("minimum", _report["minimum"])
+            # effective tables the render draws from when the opt-in toggle is
+            # enabled.
+            if state.validate_basin_topology_enabled:
+                try:
+                    _report = validate_basin_topology(
+                        _minimum_basins_cache,
+                        {},
+                        conn_eff,
+                        descent_eff,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive
+                    print(f"[sphere_viewer] topology validation failed: {exc}")
+                else:
+                    _publish_topology_validation("minimum", _report["minimum"])
         return _minimum_basins_cache or {}
 
     @ctrl.add("compute_and_show_basin")
@@ -10204,6 +10421,14 @@ def run_sphere_viewer(
                     v3.VDivider()
                     with v3.VCardText(classes="pt-2 pb-2"):
                         v3.VSwitch(
+                            label="Reduce Multi-CP Clusters to Effective Extrema",
+                            v_model=("reduce_multi_clusters",),
+                            density="compact",
+                            color="warning",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        v3.VSwitch(
                             label="Show Cluster Boundary Rings",
                             v_model=("show_rings",),
                             density="compact",
@@ -10482,167 +10707,6 @@ def run_sphere_viewer(
                             classes="mt-1",
                         )
 
-                        v3.VDivider(classes="my-2")
-                        v3.VSwitch(
-                            label="Annihilate Neutral Pairs (chi = 0)",
-                            v_model=("reduce_neutral_pairs",),
-                            density="compact",
-                            color="grey",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        html.Div(
-                            "Pairs nearby opposite-index standalone units by "
-                            "distance alone (k_pair · δθ). Bridged corridors are "
-                            "owned by bridging and are never split.",
-                            classes="text-caption text-medium-emphasis mb-2",
-                        )
-
-                        with html.Div(
-                            classes="d-flex justify-space-between align-center mt-1"
-                        ):
-                            html.Div(
-                                "Pair Radius (k · δθ)",
-                                classes="text-caption font-weight-bold text-medium-emphasis",
-                            )
-                            html.Div(
-                                "{{ Number(k_pair).toFixed(1) }}x ({{ (k_pair * geom_info.mesh_pitch_deg).toFixed(1) }}°)",
-                                classes="text-caption font-weight-bold text-grey",
-                            )
-
-                        v3.VSlider(
-                            min=1.0,
-                            max=6.0,
-                            step=0.25,
-                            v_model=("k_pair",),
-                            density="compact",
-                            thumb_label=False,
-                            color="grey",
-                            classes="mt-1",
-                        )
-
-                # Local Overrides Card: the operator's manual layer beside the
-                # automatic topology.  Local combines fuse designated units into
-                # LC# units; local moves place raw/effective CPs by click.  Both
-                # are recorded in the snapshot's local_overrides section and are
-                # applied after the automatic stages, so removing them restores
-                # the automatic topology exactly.
-                with v3.VCard(
-                    v_if="locator_mode === 'assign_topology'",
-                    elevation=2,
-                    classes="mb-3",
-                    color="surface-variant",
-                ):
-                    with v3.VCardItem():
-                        with v3.VCardTitle(
-                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
-                        ):
-                            html.Span("Local Overrides (Manual)")
-                            v3.VChip(
-                                "{{ reduction_stats.n_local_combines || 0 }} combine(s)",
-                                size="x-small",
-                                color="purple",
-                            )
-                    v3.VDivider()
-                    with v3.VCardText(classes="pt-2 pb-2"):
-                        html.Div(
-                            "Designate two or more clusters (from the Step 2 "
-                            "table or the Inspector) and combine them into one "
-                            "LC# unit; the result follows the same net-index "
-                            "rule as automatic reduction. Non-neutral results "
-                            "are allowed with a warning. Moves place the "
-                            "selected CP on the clicked point of the sphere.",
-                            classes="text-caption text-medium-emphasis mb-2",
-                        )
-                        with html.Div(
-                            classes="d-flex flex-wrap align-center ga-2 mb-2",
-                        ):
-                            v3.VBtn(
-                                "Designate Selected Cluster",
-                                size="small",
-                                variant="tonal",
-                                color="purple",
-                                click=ctrl.toggle_combine_designation,
-                            )
-                            v3.VBtn(
-                                "Combine Designated ({{ override_selection.length }})",
-                                size="small",
-                                variant="tonal",
-                                color="purple",
-                                disabled=("override_selection.length < 2",),
-                                click=ctrl.combine_designated_units,
-                            )
-                            v3.VBtn(
-                                "Clear All Overrides",
-                                size="small",
-                                variant="text",
-                                click=ctrl.clear_local_overrides,
-                            )
-                        with html.Div(
-                            v_if="override_selection.length > 0",
-                            classes="d-flex flex-wrap ga-1 mb-2",
-                        ):
-                            with v3.VChip(
-                                v_for="uid in override_selection",
-                                key="uid",
-                                size="x-small",
-                                color="purple",
-                                closable=True,
-                                click=(ctrl.toggle_combine_designation, "[uid]"),
-                            ):
-                                html.Span("{{ uid }}")
-                        html.Div(
-                            "{{ override_message }}",
-                            v_if="override_message",
-                            classes="text-caption text-info mb-1",
-                        )
-                        with html.Div(
-                            v_for="spec in reduction_stats.local_combines",
-                            key="spec.id",
-                            classes="text-caption font-mono d-flex justify-space-between align-center mb-1",
-                        ):
-                            html.Span(
-                                "{{ spec.id }} = {{ spec.unit_ids.join(' + ') }} (chi {{ spec.local_euler_index }})"
-                            )
-                            v3.VChip(
-                                "{{ spec.warning ? 'warning' : 'applied' }}",
-                                size="x-small",
-                                color="deep-orange",
-                            )
-                            v3.VBtn(
-                                icon="mdi-close",
-                                size="x-small",
-                                variant="text",
-                                click=(ctrl.remove_local_combine, "[spec.id]"),
-                            )
-                        with html.Div(
-                            v_for="mv in local_overrides.moves",
-                            key="mv.target_id",
-                            classes="text-caption font-mono d-flex justify-space-between align-center mb-1",
-                        ):
-                            html.Span("{{ mv.target_id }} moved")
-                            v3.VBtn(
-                                icon="mdi-close",
-                                size="x-small",
-                                variant="text",
-                                click=(ctrl.remove_local_move, "[mv.target_id]"),
-                            )
-                        with html.Div(
-                            v_if="move_target_id",
-                            classes="d-flex align-center ga-2 mt-1",
-                        ):
-                            v3.VChip(
-                                "Placing {{ move_target_id }} — click the sphere",
-                                size="x-small",
-                                color="amber-darken-2",
-                            )
-                            v3.VBtn(
-                                "Cancel",
-                                size="x-small",
-                                variant="text",
-                                click=ctrl.cancel_move,
-                            )
-
                 # Step 5: Catastrophes (Monkey & Octupolar Saddles) & Boundary Ports Card
                 with v3.VCard(
                     v_if="locator_mode === 'assign_topology'",
@@ -10663,6 +10727,14 @@ def run_sphere_viewer(
 
                     v3.VDivider()
                     with v3.VCardText(classes="pt-2 pb-2"):
+                        v3.VSwitch(
+                            label="Reduce Catastrophes to Effective Saddles",
+                            v_model=("reduce_catastrophes",),
+                            density="compact",
+                            color="purple",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
                         v3.VSwitch(
                             label="Show Catastrophe Rings (Purple)",
                             v_model=("show_catastrophes",),
@@ -10889,22 +10961,6 @@ def run_sphere_viewer(
                     v3.VDivider()
                     with v3.VCardText(classes="pt-2 pb-2"):
                         v3.VSwitch(
-                            label="Reduce Catastrophes to Effective Saddles",
-                            v_model=("reduce_catastrophes",),
-                            density="compact",
-                            color="purple",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        v3.VSwitch(
-                            label="Reduce Multi-CP Clusters to Effective Extrema",
-                            v_model=("reduce_multi_clusters",),
-                            density="compact",
-                            color="warning",
-                            hide_details=True,
-                            classes="mb-1",
-                        )
-                        v3.VSwitch(
                             label="Harmonic Nudge CP Positions",
                             v_model=("nudge_cp_positions",),
                             density="compact",
@@ -10941,6 +10997,45 @@ def run_sphere_viewer(
                             density="compact",
                             thumb_label=False,
                             color="teal",
+                            classes="mt-1",
+                        )
+
+                        v3.VDivider(classes="my-2")
+                        v3.VSwitch(
+                            label="Annihilate Neutral Pairs (chi = 0)",
+                            v_model=("reduce_neutral_pairs",),
+                            density="compact",
+                            color="grey",
+                            hide_details=True,
+                            classes="mb-1",
+                        )
+                        html.Div(
+                            "Pairs nearby opposite-index standalone units by "
+                            "distance alone (k_pair · δθ). Bridged corridors are "
+                            "owned by bridging and are never split.",
+                            classes="text-caption text-medium-emphasis mb-2",
+                        )
+
+                        with html.Div(
+                            classes="d-flex justify-space-between align-center mt-1"
+                        ):
+                            html.Div(
+                                "Pair Radius (k · δθ)",
+                                classes="text-caption font-weight-bold text-medium-emphasis",
+                            )
+                            html.Div(
+                                "{{ Number(k_pair).toFixed(1) }}x ({{ (k_pair * geom_info.mesh_pitch_deg).toFixed(1) }}°)",
+                                classes="text-caption font-weight-bold text-grey",
+                            )
+
+                        v3.VSlider(
+                            min=1.0,
+                            max=6.0,
+                            step=0.25,
+                            v_model=("k_pair",),
+                            density="compact",
+                            thumb_label=False,
+                            color="grey",
                             classes="mt-1",
                         )
 
@@ -11068,6 +11163,129 @@ def run_sphere_viewer(
                                             "{{ ecp.nudge ? ecp.nudge.displacement_ang_deg.toFixed(2) + '°' : '-' }}",
                                             classes="text-right text-caption font-mono",
                                         )
+
+                # Step 7: Local Overrides (Manual) Card: the operator's manual
+                # layer beside the automatic topology.  Local combines fuse
+                # designated units into LC# units; local moves place
+                # raw/effective CPs by click.  Both are recorded in the
+                # snapshot's local_overrides section and are applied after the
+                # automatic stages, so removing them restores the automatic
+                # topology exactly.
+                with v3.VCard(
+                    v_if="locator_mode === 'assign_topology'",
+                    elevation=2,
+                    classes="mb-3",
+                    color="surface-variant",
+                ):
+                    with v3.VCardItem():
+                        with v3.VCardTitle(
+                            classes="text-subtitle-2 font-weight-bold d-flex align-center justify-space-between"
+                        ):
+                            html.Span("Step 7: Local Overrides (Manual)")
+                            v3.VChip(
+                                "{{ reduction_stats.n_local_combines || 0 }} combine(s)",
+                                size="x-small",
+                                color="purple",
+                            )
+                    v3.VDivider()
+                    with v3.VCardText(classes="pt-2 pb-2"):
+                        html.Div(
+                            "Designate two or more clusters (from the Step 2 "
+                            "table or the Inspector) and combine them into one "
+                            "LC# unit; the result follows the same net-index "
+                            "rule as automatic reduction. Non-neutral results "
+                            "are allowed with a warning. Moves place the "
+                            "selected CP on the clicked point of the sphere.",
+                            classes="text-caption text-medium-emphasis mb-2",
+                        )
+                        with html.Div(
+                            classes="d-flex flex-wrap align-center ga-2 mb-2",
+                        ):
+                            v3.VBtn(
+                                "Designate Selected Cluster",
+                                size="small",
+                                variant="tonal",
+                                color="purple",
+                                click=ctrl.toggle_combine_designation,
+                            )
+                            v3.VBtn(
+                                "Combine Designated ({{ override_selection.length }})",
+                                size="small",
+                                variant="tonal",
+                                color="purple",
+                                disabled=("override_selection.length < 2",),
+                                click=ctrl.combine_designated_units,
+                            )
+                            v3.VBtn(
+                                "Clear All Overrides",
+                                size="small",
+                                variant="text",
+                                click=ctrl.clear_local_overrides,
+                            )
+                        with html.Div(
+                            v_if="override_selection.length > 0",
+                            classes="d-flex flex-wrap ga-1 mb-2",
+                        ):
+                            with v3.VChip(
+                                v_for="uid in override_selection",
+                                key="uid",
+                                size="x-small",
+                                color="purple",
+                                closable=True,
+                                click=(ctrl.toggle_combine_designation, "[uid]"),
+                            ):
+                                html.Span("{{ uid }}")
+                        html.Div(
+                            "{{ override_message }}",
+                            v_if="override_message",
+                            classes="text-caption text-info mb-1",
+                        )
+                        with html.Div(
+                            v_for="spec in reduction_stats.local_combines",
+                            key="spec.id",
+                            classes="text-caption font-mono d-flex justify-space-between align-center mb-1",
+                        ):
+                            html.Span(
+                                "{{ spec.id }} = {{ spec.unit_ids.join(' + ') }} (chi {{ spec.local_euler_index }})"
+                            )
+                            v3.VChip(
+                                "{{ spec.warning ? 'warning' : 'applied' }}",
+                                size="x-small",
+                                color="deep-orange",
+                            )
+                            v3.VBtn(
+                                icon="mdi-close",
+                                size="x-small",
+                                variant="text",
+                                click=(ctrl.remove_local_combine, "[spec.id]"),
+                            )
+                        with html.Div(
+                            v_for="mv in local_overrides.moves",
+                            key="mv.target_id",
+                            classes="text-caption font-mono d-flex justify-space-between align-center mb-1",
+                        ):
+                            html.Span("{{ mv.target_id }} moved")
+                            v3.VBtn(
+                                icon="mdi-close",
+                                size="x-small",
+                                variant="text",
+                                click=(ctrl.remove_local_move, "[mv.target_id]"),
+                            )
+                        with html.Div(
+                            v_if="move_target_id",
+                            classes="d-flex align-center ga-2 mt-1",
+                        ):
+                            v3.VChip(
+                                "Placing {{ move_target_id }} — click the sphere",
+                                size="x-small",
+                                color="amber-darken-2",
+                            )
+                            v3.VBtn(
+                                "Cancel",
+                                size="x-small",
+                                variant="text",
+                                click=ctrl.cancel_move,
+                            )
 
                 # Inspector Card: Selected Critical Point
                 with v3.VCard(
@@ -12763,12 +12981,22 @@ def run_sphere_viewer(
                                         html.Div("{{ w }}")
 
                             # Whole-topology validity verdict (topology_validator):
-                            # one line over BOTH polarities -- every minimum basin
-                            # boundary must be a closed alternating saddle/maxima
-                            # cycle and every maximum one over saddles/minima, with
-                            # the closure (drain/ascent) consistency checked too.
+                            # opt-in toggle (default off) + one-line verdict over
+                            # BOTH polarities -- every minimum basin boundary must
+                            # be a closed alternating saddle/maxima cycle and every
+                            # maximum one over saddles/minima, with the closure
+                            # (drain/ascent) consistency checked too.
+                            v3.VSwitch(
+                                label="Check Valid Basins",
+                                v_model=("validate_basin_topology_enabled",),
+                                density="compact",
+                                color="teal",
+                                hide_details=True,
+                                classes="mt-1 mb-1",
+                            )
                             html.Div(
                                 "Topology: {{ topology_validation_text }}",
+                                v_if="validate_basin_topology_enabled",
                                 classes="mt-1 pa-2 rounded surface text-caption",
                             )
 
@@ -13397,10 +13625,12 @@ def run_sphere_viewer(
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             state.params_load_error = str(exc)
             print(f"[sphere_viewer] Parameter load failed: {exc}")
-    else:
+    elif ENABLE_VIEWER_MEMORY:
         restore_memory_entry()
         capture_memory_entry()
         flush_viewer_memory()
+    else:
+        update_field()
 
     print(
         f"\n[gba_topology2] Starting Sphere Viewer for {session.atom_info['atom_name']} "

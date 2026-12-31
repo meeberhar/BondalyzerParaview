@@ -228,3 +228,53 @@ class TestAggregator:
         assert report["minimum"]["per_basin"]["MIN_A"]["valid"] is True
         assert report["maximum"]["n_basins"] == 0
         assert report["valid"] is True
+
+
+class TestSphereViewerOptInToggle:
+    """The viewer's ``Check Valid Basins`` toggle defaults to off and gates validation."""
+
+    def test_viewer_toggle_defaults_off_and_gates_validation(self) -> None:
+        import ast
+        import pathlib
+
+        src = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / "gba_topology2"
+            / "src"
+            / "sphere_viewer.py"
+        ).read_text(encoding="utf-8")
+
+        assert "state.validate_basin_topology_enabled = False" in src
+        assert "state.validate_basin_topology_enabled = True" not in src
+        assert 'v_model=("validate_basin_topology_enabled",)' in src
+        assert 'v_if="validate_basin_topology_enabled"' in src
+
+        # Both _ensure_maximum_basins and _ensure_minimum_basins must gate
+        # validate_basin_topology(...) behind ``if state.validate_basin_topology_enabled:``.
+        tree = ast.parse(src)
+        for fn_name in ("_ensure_maximum_basins", "_ensure_minimum_basins"):
+            fn = next(
+                (
+                    n
+                    for n in ast.walk(tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == fn_name
+                ),
+                None,
+            )
+            assert fn is not None, f"{fn_name} not found"
+            guarded = any(
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Attribute)
+                and node.test.attr == "validate_basin_topology_enabled"
+                and any(
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id == "validate_basin_topology"
+                    for call in ast.walk(node)
+                )
+                for node in ast.walk(fn)
+            )
+            assert guarded, (
+                f"{fn_name} must gate validate_basin_topology() on "
+                "state.validate_basin_topology_enabled"
+            )

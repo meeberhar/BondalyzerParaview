@@ -237,7 +237,7 @@ def test_export_types_match_widgets() -> None:
     assert all(isinstance(v, str) for v in strings.values())
     # num_contours is an int slider default; it must widen to float in JSON.
     assert isinstance(floats["num_contours"], float)
-    assert floats["num_contours"] == 15.0
+    assert floats["num_contours"] == 20.0
     assert bools["reduce_catastrophes"] is False
     assert strings["selected_field"] == "Electron Density (condensed)"
 

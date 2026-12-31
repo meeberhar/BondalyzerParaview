@@ -173,17 +173,22 @@ def test_default_ui_state_values_are_the_documented_baseline() -> None:
     assert DEFAULT_UI_STATE["cat_barrier_tol"] == 0.005
     assert DEFAULT_UI_STATE["cat_angular_tol_mult"] == 4.0
     assert DEFAULT_UI_STATE["nudge_max_pitch"] == 1.5
-    assert DEFAULT_UI_STATE["num_contours"] == 15
-    assert DEFAULT_UI_STATE["cp_glyph_scale"] == 1.0
+    assert DEFAULT_UI_STATE["num_contours"] == 20
+    assert DEFAULT_UI_STATE["cp_glyph_scale"] == 0.5
+    assert DEFAULT_UI_STATE["show_flood"] is True
+    assert DEFAULT_UI_STATE["show_contours"] is True
+    assert DEFAULT_UI_STATE["show_rings"] is True
+    assert DEFAULT_UI_STATE["show_catastrophes"] is False
+    assert DEFAULT_UI_STATE["show_ports"] is False
+    assert DEFAULT_UI_STATE["reduce_multi_clusters"] is True
 
-    reduction_toggles = (
+    off_toggles = (
         "reduce_catastrophes",
-        "reduce_multi_clusters",
         "reduce_neutral_pairs",
         "nudge_cp_positions",
         "perfect_port_angles",
     )
-    for key in reduction_toggles:
+    for key in off_toggles:
         assert DEFAULT_UI_STATE[key] is False, f"{key} must default to off"
 
 
@@ -192,7 +197,7 @@ def test_default_ui_state_is_not_mutated_by_callers() -> None:
     snapshot = dict(DEFAULT_UI_STATE)
     working = dict(DEFAULT_UI_STATE)
     working["k_pitch"] = 4.0
-    working["reduce_multi_clusters"] = True
+    working["reduce_multi_clusters"] = False
 
     assert DEFAULT_UI_STATE == snapshot
     assert DEFAULT_UI_STATE["k_pitch"] == 2.0

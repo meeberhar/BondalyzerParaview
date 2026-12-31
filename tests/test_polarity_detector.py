@@ -206,3 +206,101 @@ def test_effective_reduction_decision_fold_order_relation() -> None:
     for chi in (-1, -2, -3):
         assert effective_reduction_decision(chi) == "E-SAD"
         assert 1 - chi >= 2
+
+
+def test_classify_cluster_polarity_dominant_interior_peak_in_shallow_moat() -> None:
+    """A sharp central peak inside a shallow moat with positive outer slope is E-MAX."""
+    pts = _generate_synthetic_sphere_points(1000, radius=1.0)
+    # Outer terrain rises away from North Pole (positive slope), while the
+    # cluster contains a sharp peak (4.0) and shallow moat minima (1.78).
+    theta = np.arccos(np.clip(pts[:, 2], -1.0, 1.0))
+    f_vals = 1.80 + 0.25 * theta
+
+    member_cps = [
+        CriticalPoint(
+            vertex_id=100, cp_type="maximum", value=4.0, position=(0.0, 0.0, 1.0)
+        ),
+        CriticalPoint(
+            vertex_id=101, cp_type="saddle", value=1.80, position=(0.05, 0.0, 0.9987)
+        ),
+        CriticalPoint(
+            vertex_id=102, cp_type="minimum", value=1.78, position=(0.08, 0.0, 0.9968)
+        ),
+    ]
+    cluster = MicroCluster(
+        cluster_id="MC_MOAT_PEAK",
+        members=member_cps,
+        centroid=(0.0, 0.0, 1.0),
+        centroid_unit=(0.0, 0.0, 1.0),
+        angular_radius_rad=0.10,
+        angular_radius_deg=math.degrees(0.10),
+        angular_diameter_rad=0.16,
+        angular_diameter_deg=math.degrees(0.16),
+        spatial_diameter=0.16,
+        n_maxima=1,
+        n_minima=1,
+        n_saddles=1,
+        total_saddle_index=1,
+        local_euler_index=1,
+        is_multi_cp=True,
+    )
+
+    eff = classify_cluster_polarity(
+        cluster=cluster,
+        mesh_pts=pts,
+        f_vals=f_vals,
+        delta_theta_mesh_rad=0.05,
+        sphere_radius=1.0,
+    )
+
+    assert eff.radial_slope > 0.0
+    assert eff.extremum_type == "E-MAX"
+    assert eff.effective_value == 4.0
+
+
+def test_classify_cluster_polarity_dominant_interior_pit_on_falling_slope() -> None:
+    """A deep central pit inside a slight rim with negative outer slope is E-MIN."""
+    pts = _generate_synthetic_sphere_points(1000, radius=1.0)
+    theta = np.arccos(np.clip(pts[:, 2], -1.0, 1.0))
+    f_vals = 2.00 - 0.25 * theta
+
+    member_cps = [
+        CriticalPoint(
+            vertex_id=200, cp_type="minimum", value=0.20, position=(0.0, 0.0, 1.0)
+        ),
+        CriticalPoint(
+            vertex_id=201, cp_type="saddle", value=2.00, position=(0.05, 0.0, 0.9987)
+        ),
+        CriticalPoint(
+            vertex_id=202, cp_type="maximum", value=2.02, position=(0.08, 0.0, 0.9968)
+        ),
+    ]
+    cluster = MicroCluster(
+        cluster_id="MC_RIM_PIT",
+        members=member_cps,
+        centroid=(0.0, 0.0, 1.0),
+        centroid_unit=(0.0, 0.0, 1.0),
+        angular_radius_rad=0.10,
+        angular_radius_deg=math.degrees(0.10),
+        angular_diameter_rad=0.16,
+        angular_diameter_deg=math.degrees(0.16),
+        spatial_diameter=0.16,
+        n_maxima=1,
+        n_minima=1,
+        n_saddles=1,
+        total_saddle_index=1,
+        local_euler_index=1,
+        is_multi_cp=True,
+    )
+
+    eff = classify_cluster_polarity(
+        cluster=cluster,
+        mesh_pts=pts,
+        f_vals=f_vals,
+        delta_theta_mesh_rad=0.05,
+        sphere_radius=1.0,
+    )
+
+    assert eff.radial_slope < 0.0
+    assert eff.extremum_type == "E-MIN"
+    assert eff.effective_value == 0.20

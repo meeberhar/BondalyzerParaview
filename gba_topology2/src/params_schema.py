@@ -155,13 +155,13 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     "show_flood": True,
     "show_contours": True,
     "show_sphere_wire": False,
-    "num_contours": 15,
+    "num_contours": 20,
     # Step 1: Morse detection
     "show_cps": True,
     "show_maxima": True,
     "show_minima": True,
     "show_saddles": True,
-    "cp_glyph_scale": 1.0,
+    "cp_glyph_scale": 0.5,
     # Step 2: Micro-clustering
     "k_pitch": 2.0,
     "show_rings": True,
@@ -174,13 +174,13 @@ DEFAULT_UI_STATE: dict[str, Any] = {
     "reduce_neutral_pairs": False,
     "k_pair": 2.5,
     # Step 5: Catastrophes & excision boundary ports
-    "show_catastrophes": True,
-    "show_ports": True,
+    "show_catastrophes": False,
+    "show_ports": False,
     "cat_barrier_tol": 0.005,
     "cat_angular_tol_mult": 4.0,
     # Step 6: Effective CP reduction & harmonic nudge
     "reduce_catastrophes": False,
-    "reduce_multi_clusters": False,
+    "reduce_multi_clusters": True,
     "nudge_cp_positions": False,
     "perfect_port_angles": False,
     "nudge_max_pitch": 1.5,

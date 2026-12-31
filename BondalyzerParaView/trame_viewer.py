@@ -2056,7 +2056,14 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
 
         # Only apply molecular VOI trimming for non-periodic molecules with multiple atoms
         # that have low edge density, to avoid truncating periodic crystals or unit cells.
-        if not is_periodic and len(atom_positions) > 1 and volume_grid.GetPointData().HasArray("Electron Density"):
+        # Note: vtkStructuredGrid lacks a 0-arg GetDimensions() in Python VTK bindings, and
+        # vtkExtractVOI only operates on vtkImageData anyway, so gate on IsA("vtkImageData").
+        if (
+            not is_periodic
+            and len(atom_positions) > 1
+            and volume_grid.IsA("vtkImageData")
+            and volume_grid.GetPointData().HasArray("Electron Density")
+        ):
             dims = volume_grid.GetDimensions()
             dens_arr = volume_grid.GetPointData().GetArray("Electron Density")
             nx, ny, nz = dims
@@ -2068,7 +2075,7 @@ def populate_dataset_pipeline(vtm_path: str, renderer: vtkRenderer, pipeline_dat
             ]
             max_edge_dens = max(float(dens_arr.GetTuple1(pid)) for pid in sample_ids if 0 <= pid < dens_arr.GetNumberOfTuples())
 
-            if max_edge_dens < 0.001 and volume_grid.IsA("vtkImageData"):
+            if max_edge_dens < 0.001:
                 pad = 2.0
                 xs = [p[0] for p in atom_positions]
                 ys = [p[1] for p in atom_positions]

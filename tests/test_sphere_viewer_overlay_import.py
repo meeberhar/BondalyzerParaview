@@ -702,11 +702,11 @@ class TestOverlaySurvivesThePipeline:
     def test_the_overlay_is_not_a_pipeline_cache(self) -> None:
         """The layer lives OUTSIDE the caches the rebuild resets.
 
-        ``update_topology`` clears the vertex/refinement caches; if the overlay
-        were stored with them, switching field would drop it, which is the
-        behaviour the whole feature replaces.
+        ``update_basin_discovery`` clears the vertex/refinement caches; if the
+        overlay were stored with them, switching field would drop it, which is
+        the behaviour the whole feature replaces.
         """
-        topology = _viewer_action("update_topology")
+        topology = _viewer_action("update_basin_discovery")
         text = ast.unparse(topology)
 
         assert "runtime_overlay" not in text

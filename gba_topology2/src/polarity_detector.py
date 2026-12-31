@@ -186,6 +186,67 @@ def evaluate_spherical_radial_slope(
     return slope, confidence
 
 
+_PROMINENCE_DOMINANCE_RATIO = 4.0
+
+
+def _interior_prominence_override(
+    cluster: MicroCluster,
+    mesh_pts: npt.NDArray[np.floating[Any]],
+    f_vals: npt.NDArray[np.floating[Any]],
+    inner_radius_rad: float,
+    outer_radius_rad: float,
+    dominance_ratio: float = _PROMINENCE_DOMINANCE_RATIO,
+) -> tuple[str, float] | None:
+    """Detect when a mixed-polarity cluster is dominated by an interior peak or pit.
+
+    When a cluster contains both maxima and minima (for example, a sharp central
+    peak surrounded by a shallow numerical moat whose outer rim rises gently
+    toward neighboring features), the outer annular radial slope can reflect the
+    far-field rise rather than the dominant interior feature.  Comparing the
+    interior peak prominence (``max_member - f_ring``) against the interior pit
+    depth (``f_ring - min_member``) relative to the annular baseline ``f_ring``
+    resolves such cases cleanly.
+
+    Returns ``("E-MAX", max_val)`` or ``("E-MIN", min_val)`` when one side's
+    positive prominence exceeds the other's (or ``0`` when negative) by at
+    least ``dominance_ratio``, and ``None`` otherwise (letting the caller fall
+    back to the outer radial slope).
+    """
+    if not (cluster.n_maxima > 0 and cluster.n_minima > 0 and cluster.members):
+        return None
+
+    c_u = np.array(cluster.centroid_unit, dtype=np.float64)
+    norm_c = float(np.linalg.norm(c_u))
+    if norm_c > 1e-12:
+        c_u /= norm_c
+    else:
+        return None
+
+    pts = np.asarray(mesh_pts, dtype=np.float64)
+    f = np.asarray(f_vals, dtype=np.float64)
+    norms = np.linalg.norm(pts, axis=1, keepdims=True)
+    norms = np.where(norms < 1e-12, 1.0, norms)
+    pts_u = pts / norms
+
+    thetas = np.arccos(np.clip(np.dot(pts_u, c_u), -1.0, 1.0))
+    mask = (thetas >= inner_radius_rad) & (thetas <= outer_radius_rad)
+    if np.any(mask):
+        f_ring = float(np.median(f[mask]))
+    else:
+        f_ring = float(np.median([m.value for m in cluster.members]))
+
+    max_val = max(m.value for m in cluster.members)
+    min_val = min(m.value for m in cluster.members)
+    peak_prom = max_val - f_ring
+    pit_depth = f_ring - min_val
+
+    if peak_prom > 0.0 and peak_prom >= dominance_ratio * max(pit_depth, 0.0):
+        return ("E-MAX", max_val)
+    if pit_depth > 0.0 and pit_depth >= dominance_ratio * max(peak_prom, 0.0):
+        return ("E-MIN", min_val)
+    return None
+
+
 def classify_cluster_polarity(
     cluster: MicroCluster,
     mesh_pts: npt.NDArray[np.floating[Any]],
@@ -224,10 +285,20 @@ def classify_cluster_polarity(
         sphere_radius=sphere_radius,
     )
 
-    # Determine polarity
-    # If slope < 0, field drops radially outward -> Peak (E-MAX)
-    # If slope > 0, field rises radially outward -> Basin (E-MIN)
-    if slope < -1e-12:
+    # If the cluster contains both maxima and minima, check whether a dominant
+    # interior peak or pit overwhelms the opposite polarity relative to the
+    # annular baseline (e.g. a sharp peak inside a shallow numerical moat whose
+    # outer rim rises gently).
+    prominence_override = _interior_prominence_override(
+        cluster=cluster,
+        mesh_pts=mesh_pts,
+        f_vals=f_vals,
+        inner_radius_rad=inner_r,
+        outer_radius_rad=outer_r,
+    )
+    if prominence_override is not None:
+        ext_type, eff_val = prominence_override
+    elif slope < -1e-12:
         ext_type = "E-MAX"
         # Representative value: maximum scalar among constituent members
         eff_val = max(m.value for m in cluster.members) if cluster.members else 0.0
